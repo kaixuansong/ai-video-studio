@@ -121,7 +121,7 @@ apps/api
 /explore
 ```
 
-- `/create` 是统一生成页，通过创作草稿的 `mode` 区分文生视频、图生视频和 Agent 模式；Agent 不设置独立侧栏入口或独立 `/agent-create` 路由。
+- `/create` 是统一生成页，创作草稿用 `mode` 区分 Agent 模式和直接视频生成；两种模式都允许上传可选参考图片，没有图片时使用纯文本，有图片时文本和图片共同作为输入。Agent 不设置独立侧栏入口或独立 `/agent-create` 路由。
 
 - `/login`、`/projects` 在第2周业务开始时创建。
 - `/works/:workId`、`/profile` 在第7周创建。
