@@ -9,6 +9,7 @@ type ComposerSubmitData={
   prompt:string
   mode:'agent'|'video'
   image:File|null
+  ratio: '16:9' | '9:16' | '1:1'
 }
 
 function startCreation(data:ComposerSubmitData) {
@@ -18,7 +19,8 @@ function startCreation(data:ComposerSubmitData) {
       prompt:data.prompt,
       mode:data.mode,
       hasImage:Boolean(data.image),
-      imageName:data.image?.name ?? ''
+      imageName:data.image?.name ?? '',
+      ratio: data.ratio
     })
   )
   void router.push('/create')

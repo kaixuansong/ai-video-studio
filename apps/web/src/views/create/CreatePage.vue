@@ -33,14 +33,26 @@
                   <span>视频生成任务</span>
                   <span class="task-status">{{getStatusText(message.status)}}</span>
                 </div>
-                <div class="video-placeholder">
+                <div class="video-placeholder"
+                :class="getRatioClass(message.ratio)">
                   <span v-if="message.status==='queued'">任务排队中，请稍候...</span>
                   <span v-else-if="message.status==='generating'">视频正在生成，请稍候...</span>
-                  <span v-else>视频生成完成</span>
+                  <video 
+                    v-else-if="message.status==='completed'" 
+                    src="/mock/demo-video.mp4"
+                    class="generated-video"
+                    controls
+                  ></video>
+                  <span v-else>已取消生成</span>
                 </div>
                 <div class="task-footer">
-                  <span>16:9 · 15秒</span>
-                  <button type="button">取消生成</button>
+                  <span>{{ message.ratio }} · 15秒</span>
+                  <button 
+                  v-if="message.status==='queued' || message.status === 'generating'" 
+                  type="button"
+                  @click="cancelTask(message.id)">
+                  取消生成
+                  </button>
                 </div>
                </div>
             </div>
@@ -66,6 +78,7 @@ type submitData={
   prompt:string
   mode:'agent'|'video'
   image:File|null
+  ratio: VideoRatio
 }
 type userMessage={
   id:number
@@ -73,24 +86,42 @@ type userMessage={
   imageUrl:string
   mode:'agent'|'video'
   status:taskStatus
+  ratio: VideoRatio
 }
-type taskStatus='queued' | 'generating' | 'completed'
+type taskStatus='queued' | 'generating' | 'completed' | 'cancelled'
+type VideoRatio = '16:9' | '9:16' | '1:1'
 
 const userMessages=ref<userMessage[]>([])
 // 状态文字函数
 function getStatusText(status:taskStatus){
     if(status==='queued') return '排队中'
     if(status==='generating') return '生成中'
-    return '已完成'
+    if(status==='completed') return '已完成'
+    return '已取消'
 }
 // 更新状态函数
 function updateTaskStatus(id:number,status:taskStatus){
     const message=userMessages.value.find((item)=>item.id===id)
 
-    if(message){
+    if(message&& message.status!=='cancelled'){
       message.status=status
     }
 }
+// 取消函数
+function cancelTask(id: number) {
+  const message = userMessages.value.find((item) => item.id === id)
+
+  if (message) {
+    message.status = 'cancelled'
+  }
+}
+
+function getRatioClass(ratio: VideoRatio) {
+  if (ratio === '9:16') return 'ratio-portrait'
+  if (ratio === '1:1') return 'ratio-square'
+  return 'ratio-landscape'
+}
+
 function handleSubmit(data:submitData){
   const id=Date.now()
 
@@ -99,7 +130,8 @@ function handleSubmit(data:submitData){
     content:data.prompt,
     mode:data.mode,
     imageUrl:data.image? URL.createObjectURL(data.image):'',
-    status:'queued'
+    status:'queued',
+    ratio: data.ratio,
   })
   window.setTimeout(()=>{
     updateTaskStatus(id,'generating')
@@ -234,12 +266,29 @@ onBeforeUnmount(()=>{
 }
 .video-placeholder{
   display: flex;
-  height: 240px;
+  max-width: 100%;
+  /* height: 240px; */
+  /* aspect-ratio: 16/9;*用于定义元素的宽高比。 */
   align-items: center;
   justify-content: center;
   color: #667085;
   font-size: 14px;
   background-color: #eaf6fc;
+  margin: 0 auto;
+}
+.ratio-landscape {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+}
+
+.ratio-square {
+  width: 400px;
+  aspect-ratio: 1 / 1;
+}
+
+.ratio-portrait {
+  width: 225px;
+  aspect-ratio: 9 / 16;
 }
 .task-footer{
   display: flex;
@@ -255,5 +304,10 @@ onBeforeUnmount(()=>{
   background: white;
   border: 1px solid #dcdfe5;
   border-radius: 3px;
+}
+.generated-video{
+  width: 100%;
+  height: 100%;
+  /* object-fit: contain; */
 }
 </style>

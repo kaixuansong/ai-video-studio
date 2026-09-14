@@ -13,6 +13,9 @@ const canSubmit = computed(
     () => Boolean(prompt.value.trim()),
 )
 
+type VideoRatio='16:9'| '9:16' | '1:1'
+const videoRatio=ref<VideoRatio>('16:9')
+
 function removeImage() {
     if (imageUrl.value) URL.revokeObjectURL(imageUrl.value)
     imageUrl.value = ''
@@ -69,6 +72,7 @@ const emit=defineEmits<{
             prompt:string
             mode:'agent'|'video'
             image:File | null
+            ratio:VideoRatio
         }
     ]
 }>()
@@ -79,7 +83,8 @@ function submitCreation(){
     emit('submit',{
         prompt:prompt.value.trim(),
         mode:creationMode.value,
-        image:selectedImage.value
+        image:selectedImage.value,
+        ratio:videoRatio.value
     })
 }
 
@@ -141,6 +146,11 @@ onBeforeUnmount(removeImage)
                         </ElDropdownMenu>
                     </template>
                 </ElDropdown>
+                <select v-model="videoRatio" class="ratio-select">
+                    <option value="16:9">16:9 </option>
+                    <option value="9:16">9:16 </option>
+                    <option value="1:1">1:1 </option>
+                </select>
                 <span v-if="creationMode==='agent'" class="setting-chip">自动规划分镜</span>
             </div>
 
@@ -391,5 +401,15 @@ onBeforeUnmount(removeImage)
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
+}
+.ratio-select{
+  height: 36px;
+  padding: 0 10px;
+  color: #4b5563;
+  font-size: 13px;
+  background: #f0f3f5;
+  border: 0;
+  border-radius: 8px;
+  outline: none;
 }
 </style>
