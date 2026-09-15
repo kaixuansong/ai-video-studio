@@ -43,16 +43,51 @@
                     class="generated-video"
                     controls
                   ></video>
+                  <span
+                    v-else-if="message.status === 'failed'"
+                    class="failed-message"
+                  >
+                    视频生成失败，请稍后重试
+                  </span>
                   <span v-else>已取消生成</span>
                 </div>
                 <div class="task-footer">
                   <span>{{ message.ratio }} · 15秒</span>
+                  <!-- 情况一：任务在执行，显示取消生成按钮 -->
                   <button 
-                  v-if="message.status==='queued' || message.status === 'generating'" 
-                  type="button"
-                  @click="cancelTask(message.id)">
-                  取消生成
+                    v-if="message.status==='queued' || message.status === 'generating'" 
+                    type="button"
+                    @click="cancelTask(message.id)"
+                  >
+                    取消生成
                   </button>
+                  <!-- 情况二：任务生成失败，显示重新生成按钮 -->
+                  <button
+                    v-if="message.status === 'failed'"
+                    type="button"
+                    @click="retryTask(message.id)"
+                  >
+                    重新生成
+                  </button>
+                  <!-- 任务完成，显示重新生成和进入编辑器 -->
+                  <div
+                    v-else-if="message.status === 'completed'"
+                    class="task-actions"
+                  >
+                  <button
+                    type="button"
+                    @click="retryTask(message.id)"
+                  >
+                    重新生成
+                  </button>
+                   <button
+                    class="edit-button"
+                    type="button"
+                    @click="openEditor(message.id)"
+                  >
+                    进入编辑器
+                  </button>
+                  </div>
                 </div>
                </div>
             </div>
@@ -69,10 +104,12 @@
 </template>
 
 <script setup lang="ts">
-import { ref,onBeforeUnmount,nextTick } from 'vue';
+import { ref,onBeforeUnmount,nextTick,onMounted } from 'vue';
 import AppSidebar from '@/components/AppSidebar.vue';
 import CreationHistoryPanel from '@/components/CreationHistoryPanel.vue';
 import InputComposer from '@/components/InputComposer.vue';
+import { useCreationDraftStore } from '@/stores/creationDraft';
+import { useRouter } from 'vue-router';
 
 type submitData={
   prompt:string
@@ -88,9 +125,11 @@ type userMessage={
   status:taskStatus
   ratio: VideoRatio
 }
-type taskStatus='queued' | 'generating' | 'completed' | 'cancelled'
+type taskStatus='queued' | 'generating' | 'completed' | 'cancelled'|'failed'
 type VideoRatio = '16:9' | '9:16' | '1:1'
 
+const router=useRouter()
+const creationDraftStore=useCreationDraftStore()
 const userMessages=ref<userMessage[]>([])
 // 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
 const generationArea=ref<HTMLElement | null>(null)
@@ -100,6 +139,7 @@ function getStatusText(status:taskStatus){
     if(status==='queued') return '排队中'
     if(status==='generating') return '生成中'
     if(status==='completed') return '已完成'
+    if(status==='failed') return'生成失败'
     return '已取消'
 }
 // 更新状态函数
@@ -118,6 +158,33 @@ function cancelTask(id: number) {
     message.status = 'cancelled'
   }
 }
+// 重新生成函数
+function retryTask(id:number){
+  const message=userMessages.value.find((item)=>item.id===id)
+  if(!message) return
+  if(message.status === 'queued' || message.status === 'generating'){//任务在进行中，直接退出
+    return
+  }
+  message.status='queued'
+  startMockTask(id,false)
+}
+// 抽取启动Mock任务函数
+function startMockTask(id:number,shouldFail:boolean){
+  const generatingTimerId = window.setTimeout(() => {
+    updateTaskStatus(id, 'generating')
+  }, 1500)
+
+  const completedTimerId = window.setTimeout(() => {
+    if (shouldFail) {
+      updateTaskStatus(id, 'failed')
+    } else {
+      updateTaskStatus(id, 'completed')
+    }
+  }, 5000)
+
+  mockTimerIds.push(generatingTimerId, completedTimerId)
+}
+
 
 function getRatioClass(ratio: VideoRatio) {
   if (ratio === '9:16') return 'ratio-portrait'
@@ -127,6 +194,7 @@ function getRatioClass(ratio: VideoRatio) {
 
 async function handleSubmit(data:submitData){
   const id=Date.now()
+  const shouldFail = data.prompt.includes('失败')
   userMessages.value.push({
     id,
     content:data.prompt,
@@ -135,15 +203,7 @@ async function handleSubmit(data:submitData){
     status:'queued',
     ratio: data.ratio,
   })
-  const generatingTimerId = window.setTimeout(() => {
-    updateTaskStatus(id, 'generating')
-  }, 1500)
-
-  const completedTimerId = window.setTimeout(() => {
-    updateTaskStatus(id, 'completed')
-  }, 5000)
-
-mockTimerIds.push(generatingTimerId, completedTimerId)
+  startMockTask(id,shouldFail)
 
   await nextTick()
   if(generationArea.value){
@@ -151,6 +211,16 @@ mockTimerIds.push(generatingTimerId, completedTimerId)
     generationArea.value.scrollTop=generationArea.value.scrollHeight
   }
 }
+function openEditor(id:number){
+  void router.push(`/projects/mock-${id}/editor`)
+}
+
+onMounted(async()=>{
+  const draft=creationDraftStore.takeDraft()
+  if(draft){
+    await handleSubmit(draft)
+  }
+})
 
 onBeforeUnmount(()=>{
   mockTimerIds.forEach((timerId) => {
@@ -322,5 +392,17 @@ onBeforeUnmount(()=>{
   width: 100%;
   height: 100%;
   object-fit: contain;
+}
+.failed-message {
+  color: #d92d20;
+}
+.task-actions{
+  display: flex;
+  gap: 8px;
+}
+.task-footer .edit-button{
+  color: white;
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
 }
 </style>

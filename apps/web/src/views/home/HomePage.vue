@@ -2,8 +2,11 @@
 import { useRouter } from 'vue-router'
 import AppSidebar from '@/components/AppSidebar.vue'
 import InputComposer from '@/components/InputComposer.vue'
+import { useCreationDraftStore } from '@/stores/creationDraft'
+
 
 const router = useRouter()
+const creationDraftStore=useCreationDraftStore()
 
 type ComposerSubmitData={
   prompt:string
@@ -13,16 +16,7 @@ type ComposerSubmitData={
 }
 
 function startCreation(data:ComposerSubmitData) {
-  sessionStorage.setItem(
-    'create-draft',
-    JSON.stringify({
-      prompt:data.prompt,
-      mode:data.mode,
-      hasImage:Boolean(data.image),
-      imageName:data.image?.name ?? '',
-      ratio: data.ratio
-    })
-  )
+ creationDraftStore.saveDraft(data)
   void router.push('/create')
 }
 
