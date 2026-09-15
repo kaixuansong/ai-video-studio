@@ -3,7 +3,7 @@
     <AppSidebar/>
     <CreationHistoryPanel></CreationHistoryPanel>
     <main class="create-content">
-      <section class="generation-area">
+      <section class="generation-area" ref="generationArea">
         <div class="generation-stream">
           <!-- 每个输入输出区域 -->
           <div v-for="message in userMessages" :key="message.id" class="conversation">
@@ -69,7 +69,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref,onBeforeUnmount } from 'vue';
+import { ref,onBeforeUnmount,nextTick } from 'vue';
 import AppSidebar from '@/components/AppSidebar.vue';
 import CreationHistoryPanel from '@/components/CreationHistoryPanel.vue';
 import InputComposer from '@/components/InputComposer.vue';
@@ -92,6 +92,9 @@ type taskStatus='queued' | 'generating' | 'completed' | 'cancelled'
 type VideoRatio = '16:9' | '9:16' | '1:1'
 
 const userMessages=ref<userMessage[]>([])
+// 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
+const generationArea=ref<HTMLElement | null>(null)
+const mockTimerIds: number[] = []
 // 状态文字函数
 function getStatusText(status:taskStatus){
     if(status==='queued') return '排队中'
@@ -122,9 +125,8 @@ function getRatioClass(ratio: VideoRatio) {
   return 'ratio-landscape'
 }
 
-function handleSubmit(data:submitData){
+async function handleSubmit(data:submitData){
   const id=Date.now()
-
   userMessages.value.push({
     id,
     content:data.prompt,
@@ -133,16 +135,27 @@ function handleSubmit(data:submitData){
     status:'queued',
     ratio: data.ratio,
   })
-  window.setTimeout(()=>{
-    updateTaskStatus(id,'generating')
-  },1500)
+  const generatingTimerId = window.setTimeout(() => {
+    updateTaskStatus(id, 'generating')
+  }, 1500)
 
-  window.setTimeout(()=>{
-    updateTaskStatus(id,'completed')
-  },5000)
+  const completedTimerId = window.setTimeout(() => {
+    updateTaskStatus(id, 'completed')
+  }, 5000)
+
+mockTimerIds.push(generatingTimerId, completedTimerId)
+
+  await nextTick()
+  if(generationArea.value){
+    //scrollHeight：内容的总高度,scrollTop：滚动条当前的位置,把滚动条的位置设置到最底部，确保用户能看到最新发送的消息。
+    generationArea.value.scrollTop=generationArea.value.scrollHeight
+  }
 }
 
 onBeforeUnmount(()=>{
+  mockTimerIds.forEach((timerId) => {
+    window.clearTimeout(timerId)
+  })
   userMessages.value.forEach((message)=>{
     if(message.imageUrl){
       URL.revokeObjectURL(message.imageUrl)
@@ -308,6 +321,6 @@ onBeforeUnmount(()=>{
 .generated-video{
   width: 100%;
   height: 100%;
-  /* object-fit: contain; */
+  object-fit: contain;
 }
 </style>

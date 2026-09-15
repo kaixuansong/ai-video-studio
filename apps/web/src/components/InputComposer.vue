@@ -86,6 +86,8 @@ function submitCreation(){
         image:selectedImage.value,
         ratio:videoRatio.value
     })
+    prompt.value=''
+    removeImage()
 }
 
 //这样传在组件销毁时执行
