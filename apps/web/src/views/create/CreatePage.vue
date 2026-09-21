@@ -1,7 +1,7 @@
 <template>
   <div class="create-page">
     <AppSidebar/>
-    <CreationHistoryPanel></CreationHistoryPanel>
+    <CreationHistoryPanel @new-chat="startNewChat" @select-chat="selectChat"></CreationHistoryPanel>
     <main class="create-content">
       <section class="generation-area" ref="generationArea">
         <div class="generation-stream">
@@ -110,6 +110,7 @@ import CreationHistoryPanel from '@/components/CreationHistoryPanel.vue';
 import InputComposer from '@/components/InputComposer.vue';
 import { useCreationDraftStore } from '@/stores/creationDraft';
 import { useRouter } from 'vue-router';
+import { useCreationHistoryStore } from '@/stores/creationHistory';
 
 type submitData={
   prompt:string
@@ -130,6 +131,7 @@ type VideoRatio = '16:9' | '9:16' | '1:1'
 
 const router=useRouter()
 const creationDraftStore=useCreationDraftStore()
+const creationHistoryStore = useCreationHistoryStore()
 const userMessages=ref<userMessage[]>([])
 // 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
 const generationArea=ref<HTMLElement | null>(null)
@@ -203,6 +205,7 @@ async function handleSubmit(data:submitData){
     status:'queued',
     ratio: data.ratio,
   })
+  creationHistoryStore.saveCurrentConversation(userMessages.value)
   startMockTask(id,shouldFail)
 
   await nextTick()
@@ -215,7 +218,37 @@ function openEditor(id:number){
   void router.push(`/projects/mock-${id}/editor`)
 }
 
+function startNewChat(){
+  creationHistoryStore.saveCurrentConversation(userMessages.value)
+  // 表示接下来要创建一条新对话
+  creationHistoryStore.startNewConversation()
+  // 清空页面显示
+  userMessages.value = []
+
+  // 停止旧对话的 Mock 定时器
+  mockTimerIds.forEach((timerId) => {
+    window.clearTimeout(timerId)
+  })
+
+  mockTimerIds.length = 0
+}
+
+function selectChat(id:number){
+  // 先保存当前页面里的对话
+  creationHistoryStore.saveCurrentConversation(userMessages.value)
+  // 修改当前选中的对话ID
+  creationHistoryStore.selectConversation(id)
+  // 读取选中对话的消息并显示
+  const selectedMessages=creationHistoryStore.getCurrentMessages()
+  userMessages.value=[...selectedMessages]
+}
+
+
 onMounted(async()=>{
+  const savedMessages = creationHistoryStore.getCurrentMessages()
+  if (savedMessages.length > 0) {
+    userMessages.value = [...savedMessages]
+  }
   const draft=creationDraftStore.takeDraft()
   if(draft){
     await handleSubmit(draft)
@@ -223,14 +256,16 @@ onMounted(async()=>{
 })
 
 onBeforeUnmount(()=>{
+  creationHistoryStore.saveCurrentConversation(userMessages.value)
+
   mockTimerIds.forEach((timerId) => {
     window.clearTimeout(timerId)
   })
-  userMessages.value.forEach((message)=>{
-    if(message.imageUrl){
-      URL.revokeObjectURL(message.imageUrl)
-    }
-  })
+  // userMessages.value.forEach((message)=>{
+  //   if(message.imageUrl){
+  //     URL.revokeObjectURL(message.imageUrl)
+  //   }
+  // })
 })
 
 </script>

@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import {ref} from 'vue'
+import { useCreationHistoryStore } from '@/stores/creationHistory';
+const creationHistoryStore=useCreationHistoryStore()
 
 const isCollapsed=ref(false)
-const histories=[
-    {id:1,title:'生成噜噜视频'},
-    {id:2,title:'生成噜噜视频2'},
-    {id:3,title:'生成15秒喵喵视频'}
-]
-const activeHistoryId = ref(3)
+// const histories=[
+//     {id:1,title:'生成噜噜视频'},
+//     {id:2,title:'生成噜噜视频2'},
+//     {id:3,title:'生成15秒喵喵视频'}
+// ]
+// const activeHistoryId = ref(3)
+
+const emit=defineEmits(['new-chat','select-chat'])
+
 </script>
 
 <template>
@@ -25,14 +30,15 @@ const activeHistoryId = ref(3)
           </button>
         </div>
         <div class="history-content">
-          <button class="new-chat">
+          <button class="new-chat" @click="emit('new-chat')">
           新对话
           </button>
           <p class="history-label">最近</p>
           <button class="history-item" 
-            v-for="item in histories" 
+            v-for="item in creationHistoryStore.conversations" 
             :key="item.id" 
-            :class="{'history-item-active':item.id===activeHistoryId}"
+            :class="{'history-item-active':item.id===creationHistoryStore.activeConversationId}"
+            @click="emit('select-chat',item.id)"
           >
           {{ item.title }}
           </button>
@@ -103,12 +109,16 @@ const activeHistoryId = ref(3)
   background-color: rgb(236, 234, 234);
 }
 .collapse-btn{
-width: 32px;
-height: 32px;
-padding: 0;
-background: var(--color-bg-hover);
-border: 0;
-border-radius: 8px;
-font-size: 22px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  background: var(--color-bg-hover);
+  border: 0;
+  border-radius: 8px;
+  font-size: 22px;
+}
+.history-item-active {
+  color: var(--color-primary);
+  background-color: #eaf7fc;
 }
 </style>
