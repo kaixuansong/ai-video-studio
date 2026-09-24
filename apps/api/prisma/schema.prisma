@@ -1,0 +1,50 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+enum GenerationTaskStatus {
+  queued
+  running
+  cancelled
+  succeeded
+  failed
+}
+
+enum VideoProvider {
+  mock
+  ark
+}
+
+enum GenerationKind {
+  video
+  music
+}
+
+model GenerationTask {
+  id             String               @id @default(cuid())
+  providerTaskId String?              @unique
+  prompt         String               @db.Text
+  status         GenerationTaskStatus @default(queued)
+  provider       VideoProvider
+  ratio          String
+  duration       Int                  @default(5)
+  resolution     String               @default("720p")
+  seed           Int                  @default(-1)
+  videoUrl       String?              @db.Text
+  errorMessage   String?              @db.Text
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  kind           GenerationKind       @default(video)
+
+  @@map("generation_tasks")
+}

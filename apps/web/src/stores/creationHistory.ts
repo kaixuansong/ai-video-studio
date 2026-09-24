@@ -3,11 +3,17 @@ import { defineStore } from 'pinia'
 
 
 type StoredMessage = {
-  id: number
+  id: string
   content: string
   imageUrl: string
+  videoUrl: string
   mode: 'agent' | 'video'
-  status: 'queued' | 'generating' | 'completed' | 'cancelled' | 'failed'
+  status:
+  | 'queued'
+  | 'running'
+  | 'cancelled'
+  | 'succeeded'
+  | 'failed'
   ratio: '16:9' | '9:16' | '1:1'
 }
 type Conversation={
@@ -71,7 +77,7 @@ export const useCreationHistoryStore = defineStore(
         if(!conversation) return
         activeConversationId.value=id
     }
-    function getMessageById(id:number){
+    function getMessageById(id:string){
       for(const conversation of conversations.value){
         const message=conversation.messages.find((item)=>item.id===id)
         if(message){

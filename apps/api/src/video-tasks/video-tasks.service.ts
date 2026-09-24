@@ -1,0 +1,242 @@
+import { BadRequestException,Injectable,InternalServerErrorException ,BadGatewayException,NotFoundException} from "@nestjs/common";
+import { ConfigService } from "@nestjs/config";
+import { PrismaService } from '../prisma/prisma.service.js'
+
+type VideoRatio = '16:9' | '9:16' | '1:1'
+export type CreateVideoTaskInput={
+    prompt:string
+    ratio:VideoRatio
+}
+type ArkCreateTaskResponse={
+    id:string
+}
+type VideoTaskStatus =
+  | 'queued'
+  | 'running'
+  | 'cancelled'
+  | 'succeeded'
+  | 'failed'
+
+
+type ArkGetTaskResponse = {
+  id: string
+  status: VideoTaskStatus
+  content?: {
+    video_url?: string
+  }
+  error?: {
+    message?: string
+  }
+}
+
+@Injectable()
+export class VideoTasksService{
+    //在创建这个服务时，请自动把配置服务（ConfigService）交给我
+    constructor(private readonly configService:ConfigService,
+    private readonly prisma: PrismaService,){}
+    
+    async create(input:CreateVideoTaskInput){
+        if(!input.prompt?.trim()){
+            throw new BadRequestException('视频描述不能为空')
+        }
+        const supportedRatios=['16:9','9:16','1:1']
+        if(!supportedRatios.includes(input.ratio)){
+            throw new BadRequestException('不支持该视频比例')
+        }
+        const provider=this.configService.get<string>('VIDEO_PROVIDER')||'mock'
+
+        if(provider==='mock'){
+            return this.createMockTask(input)
+        }
+        if(provider==='ark'){
+            return this.createArkTask(input)
+        }
+        throw new InternalServerErrorException(
+        'VIDEO_PROVIDER 只能是 mock 或 ark',
+        )
+
+    }
+    async get(taskId: string) {
+        if (!taskId) {
+            throw new BadRequestException('ID不能为空')
+        }
+
+        const task = await this.prisma.generationTask.findUnique({
+            where: {
+            id: taskId,
+            },
+        })
+
+        if (!task) {
+            throw new NotFoundException('视频任务不存在')
+        }
+        //把修改后的记录返回,这个返回对象被赋值给completedTask
+        if (task.provider === 'mock') {
+            const completedTask =
+            task.status === 'queued'
+                ? await this.prisma.generationTask.update({
+                    where: {
+                    id: task.id,
+                    },
+                    data: {
+                    status: 'succeeded',
+                    videoUrl: '/mock/demo-video.mp4',
+                    },
+                })
+                : task
+
+            return {
+            taskId: completedTask.id,
+            status: completedTask.status,
+            source: completedTask.provider,
+            ratio: completedTask.ratio,
+            duration: completedTask.duration,
+            resolution: completedTask.resolution,
+            seed: completedTask.seed,
+            videoUrl: completedTask.videoUrl,
+            errorMessage: completedTask.errorMessage,
+            }
+        }
+
+        if (!task.providerTaskId) {
+            throw new InternalServerErrorException('方舟任务缺少 Provider 任务 ID')
+        }
+
+        return this.getArkTask(task.id, task.providerTaskId)
+    }
+    private async createMockTask(input: CreateVideoTaskInput) {
+        const task = await this.prisma.generationTask.create({
+            data: {
+            prompt: input.prompt.trim(),
+            provider: 'mock',
+            kind: 'video',
+            ratio: input.ratio,
+            },
+        })
+
+        return {
+            taskId: task.id,
+            status: task.status,
+        }
+    }
+    private async createArkTask(input:CreateVideoTaskInput){
+        const apiKey = this.configService.get<string>('ARK_API_KEY')
+        const baseUrl = this.configService.get<string>('ARK_BASE_URL')
+        const model = this.configService.get<string>('ARK_VIDEO_MODEL')
+        if (!apiKey || !baseUrl || !model) {
+            throw new InternalServerErrorException(
+                '方舟环境变量配置不完整',
+            )
+        }
+        let response:Response
+        try{
+            response=await fetch(
+                `${baseUrl}/contents/generations/tasks`,
+                {
+                    method:'POST',
+                    headers:{
+                        Authorization:`Bearer ${apiKey}`,
+                        'Content-Type':'application/json',
+                    },
+                    body:JSON.stringify({
+                        model,
+                        content:[
+                            {
+                                type:'text',
+                                text:input.prompt.trim()
+                            }
+                        ],
+                        resolution:'720p',
+                        ratio: input.ratio,
+                        duration: 5,
+                        seed: -1,
+                        camera_fixed: false,
+                        watermark: false,
+                    })
+                }
+            )
+        }catch{
+            throw new BadGatewayException('无法连接火山方舟')
+        }
+        if(!response.ok){
+            const errorText=await response.text()
+            throw new BadGatewayException(
+                `方舟创建视频任务失败：${response.status} ${errorText}`,
+            )
+        }
+        const result = (await response.json()) as ArkCreateTaskResponse
+        if (!result.id) {
+            throw new BadGatewayException(
+                '方舟没有返回视频任务 ID',
+            )
+        }
+         const task = await this.prisma.generationTask.create({
+            data: {
+                providerTaskId: result.id,
+                prompt: input.prompt.trim(),
+                provider: 'ark',
+                kind: 'video',
+                ratio: input.ratio,
+                duration: 5,
+                resolution: '720p',
+                seed: -1,
+            },
+            })
+
+            return {
+                taskId: task.id,
+                status: task.status
+            }
+        
+    }
+    private async getArkTask(taskId:string,providerTaskId: string,){
+        const apiKey=this.configService.get<string>('ARK_API_KEY')
+        const baseUrl =this.configService.get<string>('ARK_BASE_URL')
+        if (!apiKey || !baseUrl) {
+            throw new InternalServerErrorException(
+                '方舟环境变量配置不完整',
+            )
+        }
+        let response: Response
+        try{
+            response=await fetch(`${baseUrl}/contents/generations/tasks/${encodeURIComponent(providerTaskId)}`,
+                {
+                    headers:{
+                        Authorization: `Bearer ${apiKey}`,
+                    }
+                }
+            )
+        }
+        catch{
+            throw new BadGatewayException('无法连接火山方舟')
+        }
+        if(!response.ok){
+            const errorText=await response.text()
+            throw new BadGatewayException(
+                `查询方舟视频任务失败：${response.status} ${errorText}`,
+            )
+        }
+        const result =(await response.json()) as ArkGetTaskResponse
+        const updatedTask = await this.prisma.generationTask.update({
+            where: {
+            id: taskId,
+            },
+            data: {
+            status: result.status,
+            videoUrl: result.content?.video_url ?? null,
+            errorMessage: result.error?.message ?? null,
+            },
+        })
+        return {
+            taskId: updatedTask.id,
+            status: updatedTask.status,
+            source: 'real',
+            ratio: updatedTask.ratio,
+            duration: updatedTask.duration,
+            resolution: updatedTask.resolution,
+            seed: updatedTask.seed,
+            videoUrl: updatedTask.videoUrl,
+            errorMessage: updatedTask.errorMessage,
+        }
+    }
+}

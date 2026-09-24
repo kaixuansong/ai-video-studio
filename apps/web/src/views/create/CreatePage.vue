@@ -36,10 +36,10 @@
                 <div class="video-placeholder"
                 :class="getRatioClass(message.ratio)">
                   <span v-if="message.status==='queued'">任务排队中，请稍候...</span>
-                  <span v-else-if="message.status==='generating'">视频正在生成，请稍候...</span>
+                  <span v-else-if="message.status==='running'">视频正在生成，请稍候...</span>
                   <video 
-                    v-else-if="message.status==='completed'" 
-                    src="/mock/demo-video.mp4"
+                    v-else-if="message.status==='succeeded'" 
+                    :src="message.videoUrl || '/mock/demo-video.mp4'"
                     class="generated-video"
                     controls
                   ></video>
@@ -55,7 +55,7 @@
                   <span>{{ message.ratio }} · 15秒</span>
                   <!-- 情况一：任务在执行，显示取消生成按钮 -->
                   <button 
-                    v-if="message.status==='queued' || message.status === 'generating'" 
+                    v-if="message.status==='queued' || message.status === 'running'" 
                     type="button"
                     @click="cancelTask(message.id)"
                   >
@@ -71,7 +71,7 @@
                   </button>
                   <!-- 任务完成，显示重新生成和进入编辑器 -->
                   <div
-                    v-else-if="message.status === 'completed'"
+                    v-else-if="message.status === 'succeeded'"
                     class="task-actions"
                   >
                   <button
@@ -111,6 +111,7 @@ import InputComposer from '@/components/InputComposer.vue';
 import { useCreationDraftStore } from '@/stores/creationDraft';
 import { useRouter } from 'vue-router';
 import { useCreationHistoryStore } from '@/stores/creationHistory';
+import { createVideoTask,getVideoTask } from '@/shared/api/videoTasks';
 
 type submitData={
   prompt:string
@@ -119,14 +120,20 @@ type submitData={
   ratio: VideoRatio
 }
 type userMessage={
-  id:number
+  id:string
   content:string
   imageUrl:string
+  videoUrl: string
   mode:'agent'|'video'
   status:taskStatus
   ratio: VideoRatio
 }
-type taskStatus='queued' | 'generating' | 'completed' | 'cancelled'|'failed'
+type taskStatus =
+  | 'queued'
+  | 'running'
+  | 'cancelled'
+  | 'succeeded'
+  | 'failed'
 type VideoRatio = '16:9' | '9:16' | '1:1'
 
 const router=useRouter()
@@ -136,16 +143,25 @@ const userMessages=ref<userMessage[]>([])
 // 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
 const generationArea=ref<HTMLElement | null>(null)
 const mockTimerIds: number[] = []
+// 真实后端任务查询使用
+const pollingTimerIds:number[]=[]
+
+function clearPollingTimers(){
+  pollingTimerIds.forEach((timerId)=>{
+    window.clearTimeout(timerId)
+  })
+  pollingTimerIds.length=0
+}
 // 状态文字函数
 function getStatusText(status:taskStatus){
     if(status==='queued') return '排队中'
-    if(status==='generating') return '生成中'
-    if(status==='completed') return '已完成'
+    if(status==='running') return '生成中'
+    if(status==='succeeded') return '已完成'
     if(status==='failed') return'生成失败'
     return '已取消'
 }
 // 更新状态函数
-function updateTaskStatus(id:number,status:taskStatus){
+function updateTaskStatus(id:string,status:taskStatus){
     const message=userMessages.value.find((item)=>item.id===id)
 
     if(message&& message.status!=='cancelled'){
@@ -153,7 +169,7 @@ function updateTaskStatus(id:number,status:taskStatus){
     }
 }
 // 取消函数
-function cancelTask(id: number) {
+function cancelTask(id: string) {
   const message = userMessages.value.find((item) => item.id === id)
 
   if (message) {
@@ -161,30 +177,57 @@ function cancelTask(id: number) {
   }
 }
 // 重新生成函数
-function retryTask(id:number){
+async function retryTask(id:string){
   const message=userMessages.value.find((item)=>item.id===id)
   if(!message) return
-  if(message.status === 'queued' || message.status === 'generating'){//任务在进行中，直接退出
+  if(message.status === 'queued' || message.status === 'running'){//任务在进行中，直接退出
     return
   }
   message.status='queued'
-  startMockTask(id,false)
+  message.videoUrl = ''
+  // Agent 目前继续使用页面 Mock
+  if (message.mode === 'agent') {
+    startMockTask(message.id, false)
+    return
+  }
+  try {
+    const task = await createVideoTask({
+      prompt: message.content,
+      ratio: message.ratio,
+    })
+    // 使用新任务的 ID 替换旧任务 ID
+    message.id = task.taskId
+    message.status = task.status
+    creationHistoryStore.saveCurrentConversation(
+      userMessages.value,
+    )
+    await pollVideoTask(task.taskId)
+
+  }catch(error) {
+    message.status = 'failed'
+
+    creationHistoryStore.saveCurrentConversation(
+      userMessages.value,
+    )
+
+    console.error('重新生成视频失败', error)
+  }
 }
 // 抽取启动Mock任务函数
-function startMockTask(id:number,shouldFail:boolean){
-  const generatingTimerId = window.setTimeout(() => {
-    updateTaskStatus(id, 'generating')
+function startMockTask(id:string,shouldFail:boolean){
+  const runningTimerId = window.setTimeout(() => {
+    updateTaskStatus(id, 'running')
   }, 1500)
 
-  const completedTimerId = window.setTimeout(() => {
+  const succeededTimerId = window.setTimeout(() => {
     if (shouldFail) {
       updateTaskStatus(id, 'failed')
     } else {
-      updateTaskStatus(id, 'completed')
+      updateTaskStatus(id, 'succeeded')
     }
   }, 5000)
 
-  mockTimerIds.push(generatingTimerId, completedTimerId)
+  mockTimerIds.push(runningTimerId, succeededTimerId)
 }
 
 
@@ -194,27 +237,93 @@ function getRatioClass(ratio: VideoRatio) {
   return 'ratio-landscape'
 }
 
-async function handleSubmit(data:submitData){
-  const id=Date.now()
-  const shouldFail = data.prompt.includes('失败')
-  userMessages.value.push({
-    id,
-    content:data.prompt,
-    mode:data.mode,
-    imageUrl:data.image? URL.createObjectURL(data.image):'',
-    status:'queued',
-    ratio: data.ratio,
-  })
-  creationHistoryStore.saveCurrentConversation(userMessages.value)
-  startMockTask(id,shouldFail)
+// 单词查询函数
+async function pollVideoTask(id:string) {
+  
+  let message = userMessages.value.find(
+    (item) => item.id === id,
+  )
+  // 消息不存在或者已经取消，就不要发送请求
+  if(!message||message.status==='cancelled'){
+    return
+  }
+  try{
+    const task = await getVideoTask(id)
+    // 请求期间，用户可能已经取消任务,如果不再次检查，晚到的响应就会把“已取消”重新改成“已完成”。
+    message = userMessages.value.find(
+      (item) => item.id === id,
+    )
+    if (!message || message.status === 'cancelled') {
+      return
+    }
+    message.status = task.status
+    message.videoUrl = task.videoUrl || ''
+    creationHistoryStore.saveCurrentConversation(
+      userMessages.value,
+    )
+     // 只有未结束状态才继续查询
+    if (
+      task.status === 'queued' ||
+      task.status === 'running'
+    ) {
+      const timerId = window.setTimeout(() => {
+        void pollVideoTask(id)
+      }, 3000)
 
-  await nextTick()
-  if(generationArea.value){
-    //scrollHeight：内容的总高度,scrollTop：滚动条当前的位置,把滚动条的位置设置到最底部，确保用户能看到最新发送的消息。
-    generationArea.value.scrollTop=generationArea.value.scrollHeight
+      pollingTimerIds.push(timerId)
+    }
+  }catch(error){
+    console.log('查询视频任务失败',error)
+  }
+  
+}
+
+// 提交表单
+async function handleSubmit(data:submitData){
+  try{
+    let id=String(Date.now())
+    let status:taskStatus='queued'
+    if (data.mode === 'video') {
+      const task = await createVideoTask({
+        prompt: data.prompt,
+        ratio: data.ratio,
+      })
+      id = task.taskId
+      status = task.status
+    }
+    userMessages.value.push({
+      id,
+      content: data.prompt,
+      mode: data.mode,
+      imageUrl: data.image
+        ? URL.createObjectURL(data.image)
+        : '',
+      videoUrl: '',
+      status,
+      ratio: data.ratio,
+    })
+    creationHistoryStore.saveCurrentConversation(
+      userMessages.value,
+    )
+    // Agent 暂时继续使用页面 Mock
+    if (data.mode === 'agent') {
+      const shouldFail = data.prompt.includes('失败')
+      startMockTask(id, shouldFail)
+    }
+    if (data.mode === 'video') {
+      await pollVideoTask(id)
+    }
+    await nextTick()
+    if (generationArea.value) {
+      generationArea.value.scrollTop =
+        generationArea.value.scrollHeight
+    }
+  }catch(error){
+    console.error('创建视频任务失败', error)
   }
 }
-function openEditor(id:number){
+
+function openEditor(id:string){
   void router.push(`/projects/mock-${id}/editor`)
 }
 
@@ -231,6 +340,7 @@ function startNewChat(){
   })
 
   mockTimerIds.length = 0
+  clearPollingTimers()
 }
 
 function selectChat(id:number){
@@ -261,11 +371,7 @@ onBeforeUnmount(()=>{
   mockTimerIds.forEach((timerId) => {
     window.clearTimeout(timerId)
   })
-  // userMessages.value.forEach((message)=>{
-  //   if(message.imageUrl){
-  //     URL.revokeObjectURL(message.imageUrl)
-  //   }
-  // })
+  clearPollingTimers()
 })
 
 </script>
