@@ -4,6 +4,7 @@ import { AppService } from './app.service.js';
 import { ConfigModule } from '@nestjs/config';
 import { VideoTasksModule } from './video-tasks/video-tasks.module.js';
 import { PrismaModule } from './prisma/prisma.module.js'
+import { ConversationsModule } from './conversations/conversations.module.js'
 
 @Module({
   imports: [
@@ -12,7 +13,8 @@ import { PrismaModule } from './prisma/prisma.module.js'
       envFilePath:'.env'
     }),
     PrismaModule,
-    VideoTasksModule
+    VideoTasksModule,
+    ConversationsModule
   ],
   controllers: [AppController],
   providers: [AppService],

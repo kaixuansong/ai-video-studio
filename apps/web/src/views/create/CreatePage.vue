@@ -122,6 +122,7 @@ type submitData={
 type userMessage={
   id:string
   content:string
+  turnId: string | null
   imageUrl:string
   videoUrl: string
   mode:'agent'|'video'
@@ -301,6 +302,7 @@ async function handleSubmit(data:submitData){
       videoUrl: '',
       status,
       ratio: data.ratio,
+      turnId: null,
     })
     creationHistoryStore.saveCurrentConversation(
       userMessages.value,
@@ -343,18 +345,31 @@ function startNewChat(){
   clearPollingTimers()
 }
 
-function selectChat(id:number){
-  // 先保存当前页面里的对话
-  creationHistoryStore.saveCurrentConversation(userMessages.value)
-  // 修改当前选中的对话ID
-  creationHistoryStore.selectConversation(id)
-  // 读取选中对话的消息并显示
-  const selectedMessages=creationHistoryStore.getCurrentMessages()
-  userMessages.value=[...selectedMessages]
+async function selectChat(id: string) {
+  // 场景：离开当前对话前，先保留当前页面内的数据
+  creationHistoryStore.saveCurrentConversation(
+    userMessages.value,
+  )
+
+  // 场景：切换对话后，旧对话不应继续在后台轮询
+  clearPollingTimers()
+
+  try {
+    // 从数据库读取被点击对话的完整内容
+    const selectedMessages =
+      await creationHistoryStore.loadConversation(id)
+
+    userMessages.value = [...selectedMessages]
+  } catch (error) {
+    console.error('读取历史对话失败', error)
+  }
 }
 
 
 onMounted(async()=>{
+  // 场景：刷新页面后，从数据库恢复左侧历史标题
+  await creationHistoryStore.loadConversations()
+
   const savedMessages = creationHistoryStore.getCurrentMessages()
   if (savedMessages.length > 0) {
     userMessages.value = [...savedMessages]

@@ -30,6 +30,11 @@ enum GenerationKind {
   music
 }
 
+enum CreationMode {
+  agent
+  video
+}
+
 model GenerationTask {
   id             String               @id @default(cuid())
   providerTaskId String?              @unique
@@ -45,6 +50,34 @@ model GenerationTask {
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @updatedAt
   kind           GenerationKind       @default(video)
+  turnId         String?
+  turn           CreationTurn?        @relation(fields: [turnId], references: [id], onDelete: SetNull)
 
+  @@index([turnId])
   @@map("generation_tasks")
+}
+
+model Conversation {
+  id        String         @id @default(cuid())
+  title     String
+  turns     CreationTurn[]
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  @@map("conversations")
+}
+
+model CreationTurn {
+  id              String           @id @default(cuid())
+  conversationId  String
+  prompt          String           @db.Text
+  mode            CreationMode
+  ratio           String
+  conversation    Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  generationTasks GenerationTask[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  @@index([conversationId, createdAt])
+  @@map("creation_turns")
 }

@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service.js'
 
 type VideoRatio = '16:9' | '9:16' | '1:1'
 export type CreateVideoTaskInput={
+    turnId?: string
     prompt:string
     ratio:VideoRatio
 }
@@ -29,6 +30,8 @@ type ArkGetTaskResponse = {
   }
 }
 
+
+
 @Injectable()
 export class VideoTasksService{
     //在创建这个服务时，请自动把配置服务（ConfigService）交给我
@@ -42,6 +45,20 @@ export class VideoTasksService{
         const supportedRatios=['16:9','9:16','1:1']
         if(!supportedRatios.includes(input.ratio)){
             throw new BadRequestException('不支持该视频比例')
+        }
+        if (input.turnId) {
+            const turn = await this.prisma.creationTurn.findUnique({
+                where: {
+                    id: input.turnId,
+                },
+                select: {
+                    id: true,
+                },
+        })
+
+        if (!turn) {
+                throw new BadRequestException('创作轮次不存在')
+            }
         }
         const provider=this.configService.get<string>('VIDEO_PROVIDER')||'mock'
 
@@ -111,6 +128,7 @@ export class VideoTasksService{
             provider: 'mock',
             kind: 'video',
             ratio: input.ratio,
+            turnId: input.turnId || null,
             },
         })
 
@@ -180,8 +198,9 @@ export class VideoTasksService{
                 duration: 5,
                 resolution: '720p',
                 seed: -1,
+                turnId: input.turnId || null,
             },
-            })
+        })
 
             return {
                 taskId: task.id,
