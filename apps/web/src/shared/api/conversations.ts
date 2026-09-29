@@ -37,6 +37,38 @@ export type ConversationDetail = {
   updatedAt: string
   turns: ConversationTurn[]
 }
+// 创建对话、追加轮次时提交的数据
+export type SaveConversationInput = {
+  prompt: string
+  mode: CreationMode
+  ratio: VideoRatio
+}
+
+// 第一次提交后，后端返回的新对话
+export type CreateConversationResponse = {
+  id: string
+  title: string
+  updatedAt: string
+  turns: {
+    id: string
+    prompt: string
+    mode: CreationMode
+    ratio: VideoRatio
+    createdAt: string
+  }[]
+}
+
+// 在已有对话中继续提交后，后端返回的新轮次
+export type AddConversationTurnResponse = {
+  id: string
+  conversationId: string
+  prompt: string
+  mode: CreationMode
+  ratio: VideoRatio
+  createdAt: string
+  updatedAt: string
+}
+
 // 场景：创建页打开或刷新时，读取左侧历史列表
 export async function getConversationList():Promise<ConversationSummary[]>{
     const response = await fetch('/api/conversations')
@@ -52,6 +84,62 @@ export async function getConversationList():Promise<ConversationSummary[]>{
     await response.json()
   ) as ConversationSummary[]
 }
+// 场景：用户点击“新对话”后第一次提交内容
+export async function createConversation(
+  input: SaveConversationInput,
+): Promise<CreateConversationResponse> {
+  const response = await fetch('/api/conversations', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(input),
+  })
+
+  if (!response.ok) {
+    const errorText = await response.text()
+
+    throw new Error(
+      errorText ||
+      `创建对话失败：${response.status}`,
+    )
+  }
+
+  return (
+    await response.json()
+  ) as CreateConversationResponse
+}
+
+// 场景：当前已经有对话，用户继续提交下一条内容
+export async function addConversationTurn(
+  conversationId: string,
+  input: SaveConversationInput,
+): Promise<AddConversationTurnResponse> {
+  const response = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(input),
+    },
+  )
+
+  if (!response.ok) {
+    const errorText = await response.text()
+
+    throw new Error(
+      errorText ||
+      `添加对话轮次失败：${response.status}`,
+    )
+  }
+
+  return (
+    await response.json()
+  ) as AddConversationTurnResponse
+}
+
 // 场景：用户点击历史记录后，读取该对话的全部内容
 export async function getConversationDetail(
   conversationId: string,

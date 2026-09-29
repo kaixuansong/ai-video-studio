@@ -10,6 +10,7 @@ export type VideoTaskStatus =
 export type CreateVideoTaskInput = {
   prompt: string
   ratio: VideoRatio
+  turnId: string
 }
 
 export type CreateVideoTaskResponse = {

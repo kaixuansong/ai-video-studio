@@ -15,13 +15,13 @@
       </aside>
       <main class="preview-panel">
         <video 
-          src="/mock/demo-video.mp4"
-          v-if="selectedMessage"
+          v-if="selectedTask?.videoUrl"
+          :src="selectedTask.videoUrl"
           class="preview-video"
           controls
         >
         </video>
-        <span v-else>暂未找到对应的视频</span>
+        <span v-else>{{ loadError || '暂未找到对应的视频' }}</span>
       </main>
       <aside class="property-panel">
         属性设置区
@@ -34,19 +34,28 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { onMounted, ref } from 'vue';
 import { useRouter ,useRoute} from 'vue-router';
-import { useCreationHistoryStore } from '@/stores/creationHistory';
+import {
+  getVideoTask,
+  type GetVideoTaskResponse,
+} from '@/shared/api/videoTasks';
 const router=useRouter()
 const route=useRoute()
-const creationHistoryStore=useCreationHistoryStore()
 const projectId=String(route.params.projectId)
-const messageId = Number(projectId.replace('mock-', ''))
+const taskId = projectId.replace('mock-', '')
+const selectedTask=ref<GetVideoTaskResponse | null>(null)
+const loadError=ref('')
 
-const selectedMessage=computed(()=>{
-  //当 Store 中对应消息变化时，selectedMessage 会自动更新。
-  // “Store 提供查询方法，组件负责展示”的模式是前端开发的标准规范。
-  return creationHistoryStore.getMessageById(messageId)
+onMounted(async()=>{
+  try {
+    // 场景：用户直接打开或刷新编辑器，
+    // 根据 URL 中的任务 ID 从后端重新读取视频。
+    selectedTask.value=await getVideoTask(taskId)
+  } catch (error) {
+    loadError.value='读取视频任务失败'
+    console.error('读取编辑器视频失败',error)
+  }
 })
 
 

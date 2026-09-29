@@ -46,6 +46,7 @@ export class VideoTasksService{
         if(!supportedRatios.includes(input.ratio)){
             throw new BadRequestException('不支持该视频比例')
         }
+        // 作用是验证 turnId 是否存在于数据库中。
         if (input.turnId) {
             const turn = await this.prisma.creationTurn.findUnique({
                 where: {

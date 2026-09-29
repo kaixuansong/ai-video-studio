@@ -6,7 +6,7 @@
       <section class="generation-area" ref="generationArea">
         <div class="generation-stream">
           <!-- 每个输入输出区域 -->
-          <div v-for="message in userMessages" :key="message.id" class="conversation">
+          <div v-for="message in userMessages" :key="message.turnId" class="conversation">
             <!-- 用户输入区域 -->
             <div class="user-message-row">
               <div class="user-message-content">
@@ -57,7 +57,7 @@
                   <button 
                     v-if="message.status==='queued' || message.status === 'running'" 
                     type="button"
-                    @click="cancelTask(message.id)"
+                    @click="cancelTask(message.turnId)"
                   >
                     取消生成
                   </button>
@@ -65,7 +65,7 @@
                   <button
                     v-if="message.status === 'failed'"
                     type="button"
-                    @click="retryTask(message.id)"
+                    @click="retryTask(message.turnId)"
                   >
                     重新生成
                   </button>
@@ -76,14 +76,15 @@
                   >
                   <button
                     type="button"
-                    @click="retryTask(message.id)"
+                    @click="retryTask(message.turnId)"
                   >
                     重新生成
                   </button>
                    <button
+                    v-if="message.taskId"
                     class="edit-button"
                     type="button"
-                    @click="openEditor(message.id)"
+                    @click="openEditor(message.taskId)"
                   >
                     进入编辑器
                   </button>
@@ -112,6 +113,11 @@ import { useCreationDraftStore } from '@/stores/creationDraft';
 import { useRouter } from 'vue-router';
 import { useCreationHistoryStore } from '@/stores/creationHistory';
 import { createVideoTask,getVideoTask } from '@/shared/api/videoTasks';
+import {
+  createConversation,
+  addConversationTurn,
+} from '@/shared/api/conversations'
+
 
 type submitData={
   prompt:string
@@ -120,9 +126,9 @@ type submitData={
   ratio: VideoRatio
 }
 type userMessage={
-  id:string
+  turnId: string
+  taskId: string | null
   content:string
-  turnId: string | null
   imageUrl:string
   videoUrl: string
   mode:'agent'|'video'
@@ -162,24 +168,24 @@ function getStatusText(status:taskStatus){
     return '已取消'
 }
 // 更新状态函数
-function updateTaskStatus(id:string,status:taskStatus){
-    const message=userMessages.value.find((item)=>item.id===id)
+function updateTaskStatus(turnId:string,status:taskStatus){
+    const message=userMessages.value.find((item)=>item.turnId===turnId)
 
     if(message&& message.status!=='cancelled'){
       message.status=status
     }
 }
 // 取消函数
-function cancelTask(id: string) {
-  const message = userMessages.value.find((item) => item.id === id)
+function cancelTask(turnId: string) {
+  const message = userMessages.value.find((item) => item.turnId === turnId)
 
   if (message) {
     message.status = 'cancelled'
   }
 }
 // 重新生成函数
-async function retryTask(id:string){
-  const message=userMessages.value.find((item)=>item.id===id)
+async function retryTask(turnId:string){
+  const message=userMessages.value.find((item)=>item.turnId===turnId)
   if(!message) return
   if(message.status === 'queued' || message.status === 'running'){//任务在进行中，直接退出
     return
@@ -188,43 +194,38 @@ async function retryTask(id:string){
   message.videoUrl = ''
   // Agent 目前继续使用页面 Mock
   if (message.mode === 'agent') {
-    startMockTask(message.id, false)
+    startMockTask(message.turnId, false)
     return
   }
   try {
     const task = await createVideoTask({
       prompt: message.content,
       ratio: message.ratio,
+      turnId: message.turnId,
     })
     // 使用新任务的 ID 替换旧任务 ID
-    message.id = task.taskId
+    message.taskId = task.taskId
     message.status = task.status
-    creationHistoryStore.saveCurrentConversation(
-      userMessages.value,
-    )
     await pollVideoTask(task.taskId)
 
   }catch(error) {
     message.status = 'failed'
-
-    creationHistoryStore.saveCurrentConversation(
-      userMessages.value,
-    )
-
     console.error('重新生成视频失败', error)
   }
 }
+
+
 // 抽取启动Mock任务函数
-function startMockTask(id:string,shouldFail:boolean){
+function startMockTask(turnId:string,shouldFail:boolean){
   const runningTimerId = window.setTimeout(() => {
-    updateTaskStatus(id, 'running')
+    updateTaskStatus(turnId, 'running')
   }, 1500)
 
   const succeededTimerId = window.setTimeout(() => {
     if (shouldFail) {
-      updateTaskStatus(id, 'failed')
+      updateTaskStatus(turnId, 'failed')
     } else {
-      updateTaskStatus(id, 'succeeded')
+      updateTaskStatus(turnId, 'succeeded')
     }
   }, 5000)
 
@@ -238,37 +239,34 @@ function getRatioClass(ratio: VideoRatio) {
   return 'ratio-landscape'
 }
 
-// 单词查询函数
-async function pollVideoTask(id:string) {
+// 单次查询函数
+async function pollVideoTask(taskId:string) {
   
   let message = userMessages.value.find(
-    (item) => item.id === id,
+    (item) => item.taskId === taskId,
   )
   // 消息不存在或者已经取消，就不要发送请求
   if(!message||message.status==='cancelled'){
     return
   }
   try{
-    const task = await getVideoTask(id)
+    const task = await getVideoTask(taskId)
     // 请求期间，用户可能已经取消任务,如果不再次检查，晚到的响应就会把“已取消”重新改成“已完成”。
     message = userMessages.value.find(
-      (item) => item.id === id,
+      (item) => item.taskId === taskId,
     )
     if (!message || message.status === 'cancelled') {
       return
     }
     message.status = task.status
     message.videoUrl = task.videoUrl || ''
-    creationHistoryStore.saveCurrentConversation(
-      userMessages.value,
-    )
      // 只有未结束状态才继续查询
     if (
       task.status === 'queued' ||
       task.status === 'running'
     ) {
       const timerId = window.setTimeout(() => {
-        void pollVideoTask(id)
+        void pollVideoTask(taskId)
       }, 3000)
 
       pollingTimerIds.push(timerId)
@@ -280,57 +278,111 @@ async function pollVideoTask(id:string) {
 }
 
 // 提交表单
-async function handleSubmit(data:submitData){
-  try{
-    let id=String(Date.now())
-    let status:taskStatus='queued'
-    if (data.mode === 'video') {
-      const task = await createVideoTask({
-        prompt: data.prompt,
-        ratio: data.ratio,
-      })
-      id = task.taskId
-      status = task.status
+async function handleSubmit(data: submitData) {
+  let newMessage: userMessage | null = null
+
+  try {
+    let turnId = ''
+
+    const conversationInput = {
+      prompt: data.prompt,
+      mode: data.mode,
+      ratio: data.ratio,
     }
-    userMessages.value.push({
-      id,
+
+    if (creationHistoryStore.activeConversationId) {
+      // 场景：当前已经打开了一条对话
+      // 只需要在该对话中增加一个新轮次
+      const newTurn = await addConversationTurn(
+        creationHistoryStore.activeConversationId,
+        conversationInput,
+      )
+
+      turnId = newTurn.id
+
+      // 这次提交会更新对话时间，
+      // 重新读取列表后，最近使用的对话会排在前面。
+      await creationHistoryStore.loadConversations()
+    } else {
+      // 场景：用户点击“新对话”后第一次提交
+      // 后端需要同时创建对话和第一个轮次
+      const newConversation = await createConversation(
+        conversationInput,
+      )
+
+      const firstTurn = newConversation.turns[0]
+
+      if (!firstTurn) {
+        throw new Error('后端没有返回新建的对话轮次')
+      }
+
+      turnId = firstTurn.id
+
+      // 重新读取左侧历史列表，让新对话马上显示出来
+      await creationHistoryStore.loadConversations()
+
+      // 将刚创建的数据库对话设置为当前对话
+      creationHistoryStore.activeConversationId =
+        newConversation.id
+    }
+
+    // 先把本轮用户消息显示到页面中
+    newMessage = {
+      turnId,
+      taskId: null,
       content: data.prompt,
       mode: data.mode,
       imageUrl: data.image
         ? URL.createObjectURL(data.image)
         : '',
       videoUrl: '',
-      status,
+      status: 'queued',
       ratio: data.ratio,
-      turnId: null,
-    })
-    creationHistoryStore.saveCurrentConversation(
-      userMessages.value,
-    )
-    // Agent 暂时继续使用页面 Mock
+    }
+
+    userMessages.value.push(newMessage)
+
+    if (data.mode === 'video') {
+      // 创建视频任务时，把刚取得的 turnId 传给后端，作用是验证 turnId 是否存在于数据库中。
+      const task = await createVideoTask({
+        prompt: data.prompt,
+        ratio: data.ratio,
+        turnId,
+      })
+
+      newMessage.taskId = task.taskId
+      newMessage.status = task.status
+
+      await pollVideoTask(task.taskId)
+    }
+
     if (data.mode === 'agent') {
       const shouldFail = data.prompt.includes('失败')
-      startMockTask(id, shouldFail)
+      startMockTask(newMessage.turnId, shouldFail)
     }
-    if (data.mode === 'video') {
-      await pollVideoTask(id)
-    }
+
     await nextTick()
+
     if (generationArea.value) {
       generationArea.value.scrollTop =
         generationArea.value.scrollHeight
     }
-  }catch(error){
-    console.error('创建视频任务失败', error)
+  } catch (error) {
+    // 如果轮次已经创建，但视频任务创建失败，
+    // 页面仍然保留用户消息，并显示生成失败
+    if (newMessage) {
+      newMessage.status = 'failed'
+    }
+
+    console.error('提交创作内容失败', error)
   }
 }
 
-function openEditor(id:string){
-  void router.push(`/projects/mock-${id}/editor`)
+function openEditor(taskId:string){
+  void router.push(`/projects/mock-${taskId}/editor`)
 }
 
 function startNewChat(){
-  creationHistoryStore.saveCurrentConversation(userMessages.value)
   // 表示接下来要创建一条新对话
   creationHistoryStore.startNewConversation()
   // 清空页面显示
@@ -346,11 +398,6 @@ function startNewChat(){
 }
 
 async function selectChat(id: string) {
-  // 场景：离开当前对话前，先保留当前页面内的数据
-  creationHistoryStore.saveCurrentConversation(
-    userMessages.value,
-  )
-
   // 场景：切换对话后，旧对话不应继续在后台轮询
   clearPollingTimers()
 
@@ -363,6 +410,7 @@ async function selectChat(id: string) {
   } catch (error) {
     console.error('读取历史对话失败', error)
   }
+    console.log(userMessages.value)
 }
 
 
@@ -370,19 +418,30 @@ onMounted(async()=>{
   // 场景：刷新页面后，从数据库恢复左侧历史标题
   await creationHistoryStore.loadConversations()
 
-  const savedMessages = creationHistoryStore.getCurrentMessages()
-  if (savedMessages.length > 0) {
-    userMessages.value = [...savedMessages]
+  // 场景：从编辑器返回创作页。
+  // Pinia 只记住当前对话 ID，消息内容仍从数据库重新读取。
+  const activeConversationId =
+    creationHistoryStore.activeConversationId
+
+  if (activeConversationId) {
+    try {
+      userMessages.value =
+        await creationHistoryStore.loadConversation(
+          activeConversationId,
+        )
+    } catch (error) {
+      console.error('恢复当前对话失败', error)
+    }
   }
+
   const draft=creationDraftStore.takeDraft()
   if(draft){
     await handleSubmit(draft)
   }
+
 })
 
 onBeforeUnmount(()=>{
-  creationHistoryStore.saveCurrentConversation(userMessages.value)
-
   mockTimerIds.forEach((timerId) => {
     window.clearTimeout(timerId)
   })

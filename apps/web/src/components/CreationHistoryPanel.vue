@@ -40,7 +40,19 @@ const emit=defineEmits(['new-chat','select-chat'])
             :class="{'history-item-active':item.id===creationHistoryStore.activeConversationId}"
             @click="emit('select-chat',item.id)"
           >
-          {{ item.title }}
+          <!-- 如果标题长度大于12个字符就要滚动样式，如果小于12个字符则直接显示,也就是跑马灯效果 -->
+            <span v-if="item.title.length>12" class="history-title-track">
+              <span class="history-title-text">
+                {{ item.title }}
+              </span>
+              <span class="history-title-text">
+                {{ item.title }}
+              </span>
+            </span>
+
+            <span v-else>
+              {{ item.title }}
+            </span>
           </button>
         </div>
     </div>
@@ -102,11 +114,34 @@ const emit=defineEmits(['new-chat','select-chat'])
   text-align: left;
   height: 30px;
   transition: all 0.2s ease;
+  overflow: hidden;
+  white-space: nowrap;
+  padding: 0 8px;
+  box-sizing: border-box;
+
+  /* 控制title的字数，超出的部分显示省略号 */
+  /* white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis; */
 }
-.history-item:hover{
+.history-title-track{
+  display: inline-flex;
+  width: max-content;
+}
+.history-title-text{
+  flex-shrink: 0;
+  padding-right: 32px;
+}
+
+.history-item:hover .history-title-track{
   /* margin-bottom: 5px; */
   /* border: 1px solid rgb(218, 215, 215); */
   background-color: rgb(236, 234, 234);
+  animation: history-title-scroll 6s linear infinite;
+}
+@keyframes history-title-scroll{
+  from{transform: translateX(0);}
+  to{transform: translateX(-50%);}
 }
 .collapse-btn{
   width: 32px;
