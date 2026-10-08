@@ -20,6 +20,7 @@ export type ConversationMessage = {
     | 'succeeded'
     | 'failed'
   ratio: '16:9' | '9:16' | '1:1'
+  duration: number | null
 }
 
 export const useCreationHistoryStore = defineStore(
@@ -66,6 +67,7 @@ export const useCreationHistoryStore = defineStore(
           // generationTasks 可能是空数组，页面允许用户重新生成。
           status: latestTask?.status || 'failed',
           ratio: turn.ratio,
+          duration: latestTask?.duration ?? null,
         }
       })
 

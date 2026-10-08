@@ -14,4 +14,8 @@ export class VideoTasksController{
     getVideoTask(@Param('id') id:string){
         return this.videoTasksService.get(id)
     }
+    @Post(':id/cancel')
+    cancelVideoTask(@Param('id') id: string) {
+    return this.videoTasksService.cancel(id)
+    }
 }

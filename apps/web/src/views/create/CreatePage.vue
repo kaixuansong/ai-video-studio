@@ -52,10 +52,10 @@
                   <span v-else>已取消生成</span>
                 </div>
                 <div class="task-footer">
-                  <span>{{ message.ratio }} · 15秒</span>
+                  <span>{{ message.ratio }} · {{message.duration===null?'读取中':`${message.duration}秒`}}</span>
                   <!-- 情况一：任务在执行，显示取消生成按钮 -->
                   <button 
-                    v-if="message.status==='queued' || message.status === 'running'" 
+                    v-if="message.status==='queued' &&message.taskId" 
                     type="button"
                     @click="cancelTask(message.turnId)"
                   >
@@ -74,21 +74,31 @@
                     v-else-if="message.status === 'succeeded'"
                     class="task-actions"
                   >
-                  <button
-                    type="button"
-                    @click="retryTask(message.turnId)"
-                  >
-                    重新生成
-                  </button>
-                   <button
-                    v-if="message.taskId"
-                    class="edit-button"
-                    type="button"
-                    @click="openEditor(message.taskId)"
-                  >
-                    进入编辑器
-                  </button>
+                    <button
+                      type="button"
+                      @click="retryTask(message.turnId)"
+                    >
+                      重新生成
+                    </button>
+                    <button
+                      v-if="message.taskId"
+                      class="edit-button"
+                      type="button"
+                      @click="openEditor(message.taskId)"
+                    >
+                      进入编辑器
+                    </button>
                   </div>
+                  <button
+                    v-if="message.status==='succeeded'||
+                    message.status==='failed'||
+                    message.status==='cancelled'"
+                    class="delete-button"
+                    type="button"
+                    @click="handleDeleteTurn(message.turnId)"
+                    >
+                    删除本轮
+                    </button>
                 </div>
                </div>
             </div>
@@ -112,10 +122,11 @@ import InputComposer from '@/components/InputComposer.vue';
 import { useCreationDraftStore } from '@/stores/creationDraft';
 import { useRouter } from 'vue-router';
 import { useCreationHistoryStore } from '@/stores/creationHistory';
-import { createVideoTask,getVideoTask } from '@/shared/api/videoTasks';
+import { createVideoTask,getVideoTask,cancelVideoTask } from '@/shared/api/videoTasks';
 import {
   createConversation,
   addConversationTurn,
+  deleteConversationTurn
 } from '@/shared/api/conversations'
 
 
@@ -134,6 +145,7 @@ type userMessage={
   mode:'agent'|'video'
   status:taskStatus
   ratio: VideoRatio
+  duration: number | null
 }
 type taskStatus =
   | 'queued'
@@ -176,12 +188,33 @@ function updateTaskStatus(turnId:string,status:taskStatus){
     }
 }
 // 取消函数
-function cancelTask(turnId: string) {
+async function cancelTask(turnId: string) {
   const message = userMessages.value.find((item) => item.turnId === turnId)
 
-  if (message) {
-    message.status = 'cancelled'
+  if (
+    !message ||
+    !message.taskId ||
+    message.status !== 'queued'
+  ) {
+    return
   }
+   try {
+    const cancelledTask = await cancelVideoTask(
+      message.taskId,
+    )
+
+    // 后端和数据库确认取消成功后，再更新页面
+    message.status = cancelledTask.status
+  } catch (error) {
+    console.error('取消视频任务失败', error)
+
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : '取消视频任务失败',
+    )
+  }
+
 }
 // 重新生成函数
 async function retryTask(turnId:string){
@@ -241,7 +274,7 @@ function getRatioClass(ratio: VideoRatio) {
 
 // 单次查询函数
 async function pollVideoTask(taskId:string) {
-  
+  //message 不是副本，而是 直接指向 userMessages 数组里的那个对象。
   let message = userMessages.value.find(
     (item) => item.taskId === taskId,
   )
@@ -260,6 +293,7 @@ async function pollVideoTask(taskId:string) {
     }
     message.status = task.status
     message.videoUrl = task.videoUrl || ''
+    message.duration = task.duration || null//修改 message.duration 会触发响应式更新
      // 只有未结束状态才继续查询
     if (
       task.status === 'queued' ||
@@ -338,6 +372,7 @@ async function handleSubmit(data: submitData) {
       videoUrl: '',
       status: 'queued',
       ratio: data.ratio,
+      duration:null
     }
 
     userMessages.value.push(newMessage)
@@ -380,6 +415,28 @@ async function handleSubmit(data: submitData) {
 
 function openEditor(taskId:string){
   void router.push(`/projects/mock-${taskId}/editor`)
+}
+
+// 删除对话
+async function handleDeleteTurn(turnId:string){
+  const conversationId=creationHistoryStore.activeConversationId
+  if(!conversationId) return
+  const confirmed=window.confirm('确定删除这条创作内容吗？删除后无法恢复。')
+  if (!confirmed) {
+    return
+  }
+  try{
+    await deleteConversationTurn(conversationId,turnId)
+    // 删除成功后重新查询数据库
+    userMessages.value=await creationHistoryStore.loadConversation(conversationId)
+  }catch(error){
+    console.error('删除创作内容失败', error)
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : '删除创作内容失败',
+    )
+  }
 }
 
 function startNewChat(){
@@ -619,5 +676,8 @@ onBeforeUnmount(()=>{
   color: white;
   background-color: var(--color-primary);
   border-color: var(--color-primary);
+}
+.delete-button {
+  color: #e5484d;
 }
 </style>

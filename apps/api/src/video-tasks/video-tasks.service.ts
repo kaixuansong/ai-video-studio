@@ -259,4 +259,101 @@ export class VideoTasksService{
             errorMessage: updatedTask.errorMessage,
         }
     }
+    // 取消或删除视频生成任务
+    async removeExternalTask(taskId:string){
+        const task=await this.prisma.generationTask.findUnique({
+            where:{
+                id:taskId
+            }
+        })
+          if (!task) {
+            throw new NotFoundException('视频任务不存在')
+        }
+         // 方舟不允许取消或删除 running 任务。
+           if (task.status === 'running') {
+            throw new BadRequestException(
+            '任务正在生成，完成后才能删除对话内容',
+            )
+        }
+          // Mock 没有外部记录，后面直接删除本地数据库记录。
+            if (task.provider === 'mock') {
+                return
+            }
+          // cancelled 不支持再次调用方舟 DELETE，
+            // 清空对话时只删除本地记录。
+            if (task.status === 'cancelled') {
+                return
+            }
+        const apiKey=this.configService.get<string>('ARK_API_KEY')
+        const baseUrl=this.configService.get<string>('ARK_BASE_URL')
+        if (!apiKey || !baseUrl) {
+            throw new InternalServerErrorException(
+            '方舟环境变量配置不完整',
+            )
+        }
+        const providerTaskId = task.providerTaskId
+
+        if (!providerTaskId) {
+            throw new InternalServerErrorException(
+                '方舟任务缺少 Provider 任务 ID',
+            )
+        }
+        let response:Response
+        try{
+            response=await fetch(
+                 `${baseUrl}/contents/generations/tasks/${encodeURIComponent(providerTaskId)}`,
+                 {
+                    method:'DELETE',
+                    headers:{
+                        Authorization:`Bearer ${apiKey}`
+                    }
+                 }
+            )
+        }catch{
+            throw new BadGatewayException('无法连接火山方舟')
+        }
+          if (!response.ok) {
+            const errorText = await response.text()
+
+            throw new BadGatewayException(
+            `删除方舟任务失败：${response.status} ${errorText}`,
+            )
+        }
+    }
+    async cancel(taskId: string) {
+        const task =
+            await this.prisma.generationTask.findUnique({
+            where: {
+                id: taskId,
+            },
+            })
+
+        if (!task) {
+            throw new NotFoundException('视频任务不存在')
+        }
+
+        if (task.status !== 'queued') {
+            throw new BadRequestException(
+            '只有排队中的任务可以取消',
+            )
+        }
+
+        // 复用已经写好的方舟 DELETE 请求
+        await this.removeExternalTask(task.id)
+
+        const cancelledTask =
+            await this.prisma.generationTask.update({
+            where: {
+                id: task.id,
+            },
+            data: {
+                status: 'cancelled',
+            },
+            })
+
+        return {
+            taskId: cancelledTask.id,
+            status: cancelledTask.status,
+        }
+    }
 }

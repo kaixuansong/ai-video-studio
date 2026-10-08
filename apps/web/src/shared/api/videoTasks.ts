@@ -22,7 +22,13 @@ export type GetVideoTaskResponse ={
     status:VideoTaskStatus
     videoUrl: string | null
     errorMessage: string | null
+    duration: number
 }
+export type CancelVideoTaskResponse = {
+  taskId: string
+  status: 'cancelled'
+}
+
 export async function createVideoTask(input: CreateVideoTaskInput): Promise<CreateVideoTaskResponse> {
     const response=await fetch('/api/video-tasks',{
         method:'POST',
@@ -55,4 +61,27 @@ export async function getVideoTask(
   }
 
   return (await response.json()) as GetVideoTaskResponse
+}
+export async function cancelVideoTask(
+  taskId: string,
+): Promise<CancelVideoTaskResponse> {
+  const response = await fetch(
+    `/api/video-tasks/${encodeURIComponent(taskId)}/cancel`,
+    {
+      method: 'POST',
+    },
+  )
+
+  if (!response.ok) {
+    const errorText = await response.text()
+
+    throw new Error(
+      errorText ||
+      `取消视频任务失败：${response.status}`,
+    )
+  }
+
+  return (
+    await response.json()
+  ) as CancelVideoTaskResponse
 }

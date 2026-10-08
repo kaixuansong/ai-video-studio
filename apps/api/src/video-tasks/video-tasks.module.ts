@@ -6,5 +6,7 @@ import { PrismaModule } from '../prisma/prisma.module.js'
     imports: [PrismaModule],
     controllers:[VideoTasksController],
     providers:[VideoTasksService],
+    // 允许 ConversationsService 使用任务清理能力
+    exports: [VideoTasksService],
 })
 export class VideoTasksModule{}

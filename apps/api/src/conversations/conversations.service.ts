@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { VideoTasksService } from '../video-tasks/video-tasks.service.js';
 
 export type CreateConversationInput = {
   prompt: string;
@@ -13,7 +14,7 @@ export type CreateConversationInput = {
 
 @Injectable()
 export class ConversationsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly videoTasksService: VideoTasksService,) {}
 
   private validateInput(input: CreateConversationInput) {
     const prompt = input.prompt?.trim();
@@ -164,5 +165,67 @@ export class ConversationsService {
       throw new NotFoundException('对话不存在');
     }
     return conversation;
+  }
+  async deleteTurn(conversationId:string,turnId: string,){
+    // 第一步：找到对话中的所有生成任务。
+    const turn=await this.prisma.creationTurn.findFirst({
+      where:{
+        id:turnId,
+        conversationId:conversationId
+      },
+      select:{
+        id:true,
+        generationTasks:{
+          select:{
+            id:true,
+            status:true
+          }
+        }
+      }
+    })
+    if (!turn) {
+      throw new NotFoundException(
+        '创作内容不存在',
+      )
+    }
+    // 检查是一个turn中是否有running中的task
+     const hasRunningTask =
+      turn.generationTasks.some(
+        (task) => task.status === 'running',
+      )
+
+    if (hasRunningTask) {
+      throw new BadRequestException(
+        '该内容还有正在生成的任务，暂时不能删除',
+      )
+    }
+    // 清理目标 Turn 关联的 Provider 任务,也就是调用火山引擎的取消任务接口
+    for(const task of turn.generationTasks){
+      await this.videoTasksService.removeExternalTask(
+        task.id,
+      )
+    }
+    const taskIds = turn.generationTasks.map(
+      (task) => task.id,
+    )
+    // 删除目标 Turn 的任务和目标 Turn。
+    // 用事务保证turn和对应的tasks都删掉
+    await this.prisma.$transaction([
+      // 删除多条数据
+      this.prisma.generationTask.deleteMany({
+        where:{
+          id:{
+            in:taskIds
+          }
+        }
+      }),
+      this.prisma.creationTurn.delete({
+        where:{
+          id:turnId
+        }
+      }),
+
+
+    ])
   }
 }

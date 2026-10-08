@@ -160,3 +160,16 @@ export async function getConversationDetail(
     await response.json()
   ) as ConversationDetail
 }
+export async function deleteConversationTurn(conversationId:string,turnId:string):Promise<void>{
+  // 这里返回 Promise<void>，是因为后端成功后返回的是 204 No Content，没有 JSON 数据需要解析。
+  const response=await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}`,
+    {
+      method:'DELETE'
+    }
+  )
+  if(!response.ok){
+    const errorText=await response.text()
+    throw new Error(errorText||`删除创作内容失败：${response.status}`)
+  }
+}
