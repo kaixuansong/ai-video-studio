@@ -1,6 +1,7 @@
 import { BadRequestException,Injectable,InternalServerErrorException ,BadGatewayException,NotFoundException} from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { PrismaService } from '../prisma/prisma.service.js'
+import { AssetsService } from '../assets/assets.service.js'
 
 type VideoRatio = '16:9' | '9:16' | '1:1'
 export type CreateVideoTaskInput={
@@ -36,7 +37,8 @@ type ArkGetTaskResponse = {
 export class VideoTasksService{
     //在创建这个服务时，请自动把配置服务（ConfigService）交给我
     constructor(private readonly configService:ConfigService,
-    private readonly prisma: PrismaService,){}
+    private readonly prisma: PrismaService,
+    private readonly assetsService: AssetsService,){}
     
     async create(input:CreateVideoTaskInput){
         if(!input.prompt?.trim()){
@@ -247,6 +249,27 @@ export class VideoTasksService{
             errorMessage: result.error?.message ?? null,
             },
         })
+        let assetId: string | null = null
+
+        if (
+            updatedTask.status === 'succeeded' &&
+            updatedTask.videoUrl
+        ) {
+        try {
+            const asset =
+            await this.assetsService.saveGeneratedVideo({
+                generationTaskId: updatedTask.id,
+                sourceUrl: updatedTask.videoUrl,
+                name: updatedTask.prompt,
+                ratio: updatedTask.ratio,
+                duration: updatedTask.duration,
+            })
+
+            assetId = asset.id
+        } catch (error) {
+            console.error('永久保存视频失败', error)
+            }
+        }
         return {
             taskId: updatedTask.id,
             status: updatedTask.status,
@@ -256,6 +279,8 @@ export class VideoTasksService{
             resolution: updatedTask.resolution,
             seed: updatedTask.seed,
             videoUrl: updatedTask.videoUrl,
+            // 本系统永久资产 ID
+            assetId,
             errorMessage: updatedTask.errorMessage,
         }
     }

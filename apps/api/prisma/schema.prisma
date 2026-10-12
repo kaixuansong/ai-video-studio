@@ -52,6 +52,7 @@ model GenerationTask {
   kind           GenerationKind       @default(video)
   turnId         String?
   turn           CreationTurn?        @relation(fields: [turnId], references: [id], onDelete: SetNull)
+  asset          Asset?
 
   @@index([turnId])
   @@map("generation_tasks")
@@ -80,4 +81,26 @@ model CreationTurn {
 
   @@index([conversationId, createdAt])
   @@map("creation_turns")
+}
+
+enum AssetType {
+  video
+  image
+  audio
+}
+
+model Asset {
+  id               String         @id @default(cuid())
+  name             String
+  type             AssetType      @default(video)
+  storageKey       String         @unique
+  mimeType         String
+  ratio            String?
+  duration         Int?
+  generationTaskId String         @unique
+  generationTask   GenerationTask @relation(fields: [generationTaskId], references: [id], onDelete: Cascade)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+
+  @@map("assets")
 }

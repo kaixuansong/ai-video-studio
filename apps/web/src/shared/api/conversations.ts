@@ -19,6 +19,9 @@ export type ConversationTask = {
   videoUrl: string | null
   errorMessage: string | null
   createdAt: string
+  asset: {
+    id: string
+  } | null
 }
 // 用户的一次提交
 export type ConversationTurn = {

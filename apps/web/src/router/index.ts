@@ -3,6 +3,12 @@ import { createRouter, createWebHistory } from 'vue-router'
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes: [
+    // 独立实验仅在开发环境开放，不改变正式编辑器和侧栏。
+    ...(import.meta.env.DEV ? [{
+      path: '/labs/media-frame',
+      name: 'media-frame-lab',
+      component: () => import('@/views/media-lab/MediaFrameLab.vue'),
+    }] : []),
     {
       path: '/',
       name: 'home',
@@ -19,8 +25,8 @@ const router = createRouter({
       component: () => import('@/views/assets/AssetsPage.vue'),
     },
     {
-      path: '/projects/:projectId/editor',
-      name: 'project-editor',
+      path: '/editor/:taskId',
+      name: 'video-editor',
       component: () => import('@/views/editor/EditorPage.vue'),
     },
     {

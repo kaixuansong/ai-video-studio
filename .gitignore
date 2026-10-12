@@ -36,3 +36,6 @@ coverage/
 # 本地项目规划和协作文档
 /AGENTS.md
 /docs/
+
+# 本地永久资产文件
+/apps/api/storage/

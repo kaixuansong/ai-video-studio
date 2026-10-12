@@ -292,7 +292,12 @@ async function pollVideoTask(taskId:string) {
       return
     }
     message.status = task.status
-    message.videoUrl = task.videoUrl || ''
+    if(task.assetId){
+        message.videoUrl =`/api/assets/${encodeURIComponent(task.assetId)}/file`
+    }else{
+        message.videoUrl = task.videoUrl || ''
+    }
+  
     message.duration = task.duration || null//修改 message.duration 会触发响应式更新
      // 只有未结束状态才继续查询
     if (
@@ -414,7 +419,12 @@ async function handleSubmit(data: submitData) {
 }
 
 function openEditor(taskId:string){
-  void router.push(`/projects/mock-${taskId}/editor`)
+   void router.push({
+    name: 'video-editor',
+    params: {
+      taskId,
+    },
+  })
 }
 
 // 删除对话

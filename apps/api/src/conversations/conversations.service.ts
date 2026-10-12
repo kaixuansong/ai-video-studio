@@ -154,6 +154,11 @@ export class ConversationsService {
                 videoUrl: true,
                 errorMessage: true,
                 createdAt: true,
+                asset: {
+                  select: {
+                    id: true,
+                  },
+                },
               },
             },
           },

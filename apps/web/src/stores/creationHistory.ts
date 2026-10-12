@@ -60,7 +60,9 @@ export const useCreationHistoryStore = defineStore(
           // 参考图片还没有持久化地址，刷新后暂时无法恢复。
           imageUrl: '',
 
-          videoUrl: latestTask?.videoUrl || '',
+          videoUrl: latestTask?.asset
+            ? `/api/assets/${encodeURIComponent(latestTask.asset.id)}/file`
+            : latestTask?.videoUrl || '',
           mode: turn.mode,
 
           // 轮次已保存但生成任务创建失败时，

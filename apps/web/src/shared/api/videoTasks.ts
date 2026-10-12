@@ -23,6 +23,7 @@ export type GetVideoTaskResponse ={
     videoUrl: string | null
     errorMessage: string | null
     duration: number
+    assetId: string | null
 }
 export type CancelVideoTaskResponse = {
   taskId: string
