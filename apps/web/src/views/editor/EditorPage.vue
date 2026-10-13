@@ -74,6 +74,8 @@
             <button type="button" :disabled="!!trimDrag" @click="resetTrim">
               恢复完整范围
             </button>
+            <button type="button" :disabled="!canUndo" @click="undoTrim">撤销裁剪</button>
+            <button type="button" :disabled="!canRedo" @click="redoTrim">重做裁剪裁剪</button>
             <button v-if="!isPreviewing" type="button" :disabled="!!trimDrag" @click="previewTrimRange">
               预览所选区间
             </button>
@@ -193,6 +195,12 @@ const trimEnd = ref(0)
 const trimError = ref('')
 
 type TrimRange = { start: number; end: number }
+
+type TrimChange={
+  before:TrimRange
+  after:TrimRange
+}
+
 type TrimDrag = {
   edge: 'start' | 'end'
   pointerId: number
@@ -214,6 +222,30 @@ const displayedRange = computed(() => trimDraft.value ?? {
   end: trimEnd.value,
 })
 const minimumClipDuration = computed(() => Math.min(0.1, totalDuration.value))
+
+// 添加撤销和重做记录
+// 撤销栈：记录每次修改的"前后状态"
+const undoStack=ref<TrimChange[]>([])
+//  重做栈：记录被撤销的修改
+const redoStack=ref<TrimChange[]>([])
+// 尚未加载视频，或者正在拖动时，不允许撤销和重做,撤销的条件
+const canUndo=computed(()=>{
+  return (
+    isMediaReady.value &&
+    !trimDrag.value &&
+    undoStack.value.length > 0
+  )
+})
+const canRedo=computed(()=>{
+    return (
+    isMediaReady.value &&
+    !trimDrag.value &&
+    redoStack.value.length > 0
+  )
+})
+
+
+
 
 // 播放状态与裁剪数据分开：停止预览不会清空用户选好的范围。
 const isPreviewing = ref(false)
@@ -320,24 +352,27 @@ function handleLoadedMetadata() {
   // 只有读到真实时长后才能初始化，不能用生成请求中填写的时长代替。
   trimStart.value = 0
   trimEnd.value = video.duration
+  // 初始化媒体时，从完整范围开始，不沿用之前的裁剪历史
+  undoStack.value = []
+  redoStack.value = []
   trimError.value = ''
   isMediaReady.value = true
 }
 
 // 所有修改范围的入口共用这套校验，后续拖拽手柄也可以调用。
 // 校验全部通过后才提交两个边界，失败时保留用户之前的有效选择。
-function setTrimRange(start: number, end: number) {
+function setTrimRange(start: number, end: number,recordHistory = true,) {
   if (!isMediaReady.value || trimDrag.value) {
     return
   }
 
   trimError.value = ''
-// 类型校验
+ // 校验时间是否有效
   if (!Number.isFinite(start) || !Number.isFinite(end)) {
     trimError.value = '裁剪时间无效'
     return
   }
-// 边界校验
+  // 校验范围是否超出视频
   if (start < 0 || end > totalDuration.value) {
     trimError.value = '裁剪范围不能超出原视频'
     return
@@ -358,9 +393,65 @@ function setTrimRange(start: number, end: number) {
     return
   }
 
+   // 修改前的正式范围，先记录下来
+   const before:TrimRange={
+    start:trimStart.value,
+    end:trimEnd.value
+   }
+  //若之前的范围和现在新设的start或end不相等，说明修改了
+  const hasChanged=before.start!==start||before.end!==end
+
+// 修改正式范围
   trimStart.value = start
   trimEnd.value = end
-  stopRangePreview()
+  stopRangePreview()//关闭预览
+  // 如果明确了要记录历史并且传入的数据和上一次的不一样，推入撤销栈
+  if(recordHistory&&hasChanged){
+    undoStack.value.push({
+      before,
+      after:{start,end}
+    })
+    // // 撤销后又进行了新修改，就不能重做旧分支了
+    redoStack.value = []
+  }
+  return true
+}
+
+// 撤销逻辑
+function undoTrim(){
+  if(!canUndo.value)return
+  // 先读取最后一次修改，不急着删除记录
+  const change =undoStack.value[undoStack.value.length - 1]
+  if (!change) return
+  videoElement.value?.pause()
+
+  // 恢复修改前的范围，不产生新的历史记录
+  const success = setTrimRange(
+    change.before.start,
+    change.before.end,
+    false,
+  )
+  if (!success) return
+  // 应用成功后，把记录从撤销列表移到重做列表
+  undoStack.value.pop()
+  redoStack.value.push(change)
+}
+
+// 重做逻辑
+function redoTrim(){
+  if(!canRedo.value)return
+  const change=redoStack.value[redoStack.value.length-1]
+   if (!change) return
+   videoElement.value?.pause()
+    // 恢复修改后的范围，不产生新的历史记录
+  const success = setTrimRange(
+    change.after.start,
+    change.after.end,
+    false,
+  )
+  if (!success) return
+  redoStack.value.pop()
+  undoStack.value.push(change)
 }
 
 function setTrimStart() {
