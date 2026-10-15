@@ -34,4 +34,15 @@ export class ConversationsController{
             turnId,
         )
     }
+    @Post(':conversationId/turns/:turnId/reply')
+    @HttpCode(HttpStatus.OK)
+    replyToTurn(
+    @Param('conversationId') conversationId: string,
+    @Param('turnId') turnId: string,
+    ) {
+    return this.conversationsService.replyToTurn(
+        conversationId,
+        turnId,
+    );
+    }
 }

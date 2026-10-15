@@ -6,6 +6,8 @@ import {
   type ConversationSummary,
 } from '@/shared/api/conversations'
 
+
+
 export type ConversationMessage = {
   turnId: string
   taskId: string | null
@@ -19,8 +21,24 @@ export type ConversationMessage = {
     | 'cancelled'
     | 'succeeded'
     | 'failed'
+    | null
   ratio: '16:9' | '9:16' | '1:1'
   duration: number | null
+  agentDraft: {
+    prompt: string
+    ratio: '16:9' | '9:16' | '1:1'
+  } | null
+
+  isCreatingTask: boolean
+  requestError: string
+  // 真正用于展示的模型回复。
+  assistantContent: string | null
+
+  // 当前浏览器是否正在等待这轮回复。
+  isReplying: boolean
+
+  // 文字回复请求失败，不等于视频生成失败。
+  replyError: string
 }
 
 export const useCreationHistoryStore = defineStore(
@@ -56,6 +74,12 @@ export const useCreationHistoryStore = defineStore(
           turnId: turn.id,
           taskId: latestTask?.id || null,
           content: turn.prompt,
+          assistantContent: turn.assistantContent ?? null,
+
+          // 历史接口只告诉我们已保存的内容，
+          // 不能据此判断上一次浏览器请求是否仍在进行。
+          isReplying: false,
+          replyError: '',
 
           // 参考图片还没有持久化地址，刷新后暂时无法恢复。
           imageUrl: '',
@@ -67,9 +91,22 @@ export const useCreationHistoryStore = defineStore(
 
           // 轮次已保存但生成任务创建失败时，
           // generationTasks 可能是空数组，页面允许用户重新生成。
-          status: latestTask?.status || 'failed',
+          // 没有任务，只能说明暂无任务，不能推断为生成失败
+          status: latestTask?.status ?? null,
           ratio: turn.ratio,
           duration: latestTask?.duration ?? null,
+          // 没有任务的 Agent 轮次，从原始输入重建用户草稿
+          // 处理 agent 模式下 generationTask 还没创建的过渡状态
+          agentDraft:
+            turn.mode === 'agent' && !latestTask
+              ? {
+                  prompt: turn.prompt,
+                  ratio: turn.ratio,
+                }
+              : null,
+
+          isCreatingTask: false,
+          requestError: '',
         }
       })
 

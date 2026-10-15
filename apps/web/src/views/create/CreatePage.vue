@@ -16,19 +16,93 @@
             </div>
             <!-- 模型回复区域 -->
             <div class="model-res">
-              <p class="model-reply">{{ message.mode==='agent' ? '已收到创作需求，正在规划视频...':'已提交视频生成任务，正在等待生成...' }}</p>
-              <!-- 后续放agent规划 -->
-               <div class="agent-plan" v-if="message.mode==='agent'">
-                <div class="agent-plan-title">Agent 执行计划</div>
-                <ol>
-                  <li>分析创作目标和视频风格</li>
-                  <li>规划视频分镜</li>
-                  <li>生成视频片段</li>
-                  <li>生成并匹配背景音乐</li>
-                </ol>
-               </div>
+              <p class="model-reply">
+                {{
+                  message.taskId
+                    ? `视频任务：${getStatusText(message.status)}`
+                    : message.mode === 'agent'
+                      ? '创作沟通与建议见下方 Agent 卡片。'
+                      : '已保存创作需求，尚未取得视频任务。'
+                }}
+              </p>
+
+              <!-- 规划与视频结果分别展示；有视频后也保留规划记录。 -->
+              <div
+                v-if="message.mode === 'agent'"
+                class="agent-plan"
+              >
+                <div class="agent-plan-title">Agent 规划沟通</div>
+
+                <p
+                  v-if="message.isReplying"
+                  class="agent-note"
+                >
+                  正在结合当前需求与历史对话整理回复……
+                </p>
+
+                <div
+                  v-else-if="message.replyError"
+                  class="agent-error"
+                >
+                  {{ message.replyError }}
+                </div>
+
+                <div
+                  v-else-if="message.assistantContent !== null"
+                  class="agent-reply-content"
+                >{{ message.assistantContent }}</div>
+
+                <p v-else class="agent-note">
+                  本轮需求已保存，尚未取得 Agent 回复。
+                </p>
+
+                <!-- 已保存的回复不重复请求；旧轮次不补发过期回复。 -->
+                <button
+                  v-if="
+                    message.assistantContent === null &&
+                    message.turnId === latestAgentTurnId
+                  "
+                  type="button"
+                  :disabled="isPageBusy"
+                  @click="requestAgentReply(message.turnId)"
+                >
+                  {{
+                    message.isReplying
+                      ? '等待回复中……'
+                      : message.replyError
+                        ? '重试本轮回复'
+                        : '请求本轮回复'
+                  }}
+                </button>
+
+                <p class="agent-note agent-followup-hint">
+                  请先检查上面的内容是否为完整画面描述。
+                  可以继续输入修改要求，也可以按此描述生成。
+                </p>
+                <!-- 只允许使用最新一轮描述首次生成。 -->
+                <button
+                  v-if="
+                    message.assistantContent &&
+                    message.turnId === latestAgentTurnId &&
+                    !message.taskId
+                  "
+                  type="button"
+                  :disabled="isPageBusy || Boolean(message.requestError)"
+                  @click="generateFromAgent(message.turnId)"
+                >
+                  {{
+                    message.isCreatingTask
+                      ? '正在提交……'
+                      : `按此描述生成 · 5秒 · ${message.ratio}`
+                  }}
+                </button>
+
+                <p v-if="message.requestError" class="agent-error">
+                  {{ message.requestError }}
+                </p>
+              </div>
                <!-- 后续放视频生成任务和生成结果 -->
-               <div class="generation-result">
+               <div  v-if="message.taskId && message.status !== null" class="generation-result">
                 <div class="task-header">
                   <span>视频生成任务</span>
                   <span class="task-status">{{getStatusText(message.status)}}</span>
@@ -63,7 +137,7 @@
                   </button>
                   <!-- 情况二：任务生成失败，显示重新生成按钮 -->
                   <button
-                    v-if="message.status === 'failed'"
+                    v-if="message.status === 'failed'&& message.mode === 'video'"
                     type="button"
                     @click="retryTask(message.turnId)"
                   >
@@ -71,7 +145,7 @@
                   </button>
                   <!-- 任务完成，显示重新生成和进入编辑器 -->
                   <div
-                    v-else-if="message.status === 'succeeded'"
+                    v-else-if="message.status === 'succeeded'&& message.mode === 'video'"
                     class="task-actions"
                   >
                     <button
@@ -106,7 +180,7 @@
         </div>
       </section>
       <div class="inputComposer-area">
-        <InputComposer @submit="handleSubmit"></InputComposer>
+        <InputComposer :disabled="isPageBusy" @submit="handleSubmit"></InputComposer>
       </div>
 
     </main>
@@ -115,7 +189,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref,onBeforeUnmount,nextTick,onMounted } from 'vue';
+import { ref,onBeforeUnmount,nextTick,onMounted ,computed} from 'vue';
 import AppSidebar from '@/components/AppSidebar.vue';
 import CreationHistoryPanel from '@/components/CreationHistoryPanel.vue';
 import InputComposer from '@/components/InputComposer.vue';
@@ -126,7 +200,8 @@ import { createVideoTask,getVideoTask,cancelVideoTask } from '@/shared/api/video
 import {
   createConversation,
   addConversationTurn,
-  deleteConversationTurn
+  deleteConversationTurn,
+  requestConversationReply
 } from '@/shared/api/conversations'
 
 
@@ -143,9 +218,26 @@ type userMessage={
   imageUrl:string
   videoUrl: string
   mode:'agent'|'video'
-  status:taskStatus
+  // null：当前还没有视频任务
+  // 不给方舟的任务状态增加“等待确认”等内容
+  status: taskStatus | null
   ratio: VideoRatio
   duration: number | null
+  agentDraft: AgentDraft | null
+
+  // 创建请求是否正在进行，不等于视频正在生成
+  isCreatingTask: boolean
+
+  // 请求失败与方舟任务失败分开
+  requestError: string
+  // 真正用于展示的模型回复。
+  assistantContent: string | null
+
+  // 当前浏览器是否正在等待这轮回复。
+  isReplying: boolean
+
+  // 文字回复请求失败，不等于视频生成失败。
+  replyError: string
 }
 type taskStatus =
   | 'queued'
@@ -154,11 +246,40 @@ type taskStatus =
   | 'succeeded'
   | 'failed'
 type VideoRatio = '16:9' | '9:16' | '1:1'
+// 保存用户正在修改的草稿。
+type AgentDraft={
+  prompt:string
+  ratio:VideoRatio
+}
 
 const router=useRouter()
 const creationDraftStore=useCreationDraftStore()
 const creationHistoryStore = useCreationHistoryStore()
 const userMessages=ref<userMessage[]>([])
+const isSubmitting = ref(false)
+const isLoadingHistory = ref(true)
+
+// 当前这一步先串行处理提交、回复和历史读取，
+// 防止上一轮还没回复，就把下一轮提交给模型。
+const isPageBusy = computed(() => {
+  return (
+    isSubmitting.value ||
+    isLoadingHistory.value ||
+    userMessages.value.some(
+      (message) => message.isReplying || message.isCreatingTask,
+    ) 
+  )
+})
+
+// 后端只允许对最新的未回复 Agent 轮次请求回复。
+// 前端按钮也遵守同样的规则。
+const latestAgentTurnId = computed(() => {
+  const agentMessages = userMessages.value.filter(
+    (message) => message.mode === 'agent',
+  )
+
+  return agentMessages[agentMessages.length - 1]?.turnId ?? null
+})
 // 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
 const generationArea=ref<HTMLElement | null>(null)
 const mockTimerIds: number[] = []
@@ -172,7 +293,8 @@ function clearPollingTimers(){
   pollingTimerIds.length=0
 }
 // 状态文字函数
-function getStatusText(status:taskStatus){
+function getStatusText(status:taskStatus|null){
+    if (status === null) return '尚未创建视频任务'
     if(status==='queued') return '排队中'
     if(status==='running') return '生成中'
     if(status==='succeeded') return '已完成'
@@ -316,8 +438,113 @@ async function pollVideoTask(taskId:string) {
   
 }
 
+async function requestAgentReply(turnId: string) {
+  const conversationId = creationHistoryStore.activeConversationId
+
+  // 从响应式数组中取得消息，后面修改它就会更新页面。
+  const message = userMessages.value.find(
+    (item) => item.turnId === turnId,
+  )
+
+  if (
+    !conversationId ||
+    !message ||
+    message.mode !== 'agent' ||
+    message.isReplying ||
+    message.assistantContent !== null ||
+    turnId !== latestAgentTurnId.value
+  ) {
+    return
+  }
+
+  message.isReplying = true
+  message.replyError = ''
+
+  try {
+    // 等待卡片更新到 DOM 后，将当前轮次滚入视野。
+    await nextTick()
+
+    if (generationArea.value) {
+      generationArea.value.scrollTop =
+        generationArea.value.scrollHeight
+    }
+
+    const reply = await requestConversationReply(
+      conversationId,
+      turnId,
+    )
+
+    message.assistantContent = reply.assistantContent
+  } catch (error) {
+    message.replyError =
+      error instanceof Error
+        ? error.message
+        : 'Agent 回复失败，请稍后重试'
+  } finally {
+    // 无论成功还是失败，都结束等待状态。
+    message.isReplying = false
+  }
+}
+
+// 增加连接现有接口的函数
+async function generateFromAgent(turnId: string) {
+  if (isPageBusy.value) return
+
+  // 从页面数组中找到这轮消息，修改它会更新界面。
+  const message = userMessages.value.find(
+    (item) => item.turnId === turnId,
+  )
+
+  if (
+    !message ||
+    message.mode !== 'agent' ||
+    message.turnId !== latestAgentTurnId.value ||
+    message.taskId ||
+    message.isCreatingTask ||
+    message.requestError
+  ) {
+    return
+  }
+
+  // 使用模型整理的描述，而不是用户最初的简短输入。
+  const prompt = message.assistantContent?.trim()
+  if (!prompt) return
+
+  message.isCreatingTask = true
+  message.requestError = ''
+
+  try {
+    // 复用已有视频接口，不再创建新的用户轮次。
+    const task = await createVideoTask({
+      prompt,
+      ratio: message.ratio,
+      turnId: message.turnId,
+    })
+
+    // 收到真实任务后才展示排队/生成状态。
+    message.taskId = task.taskId
+    message.status = task.status
+
+    // 复用已有轮询：查询状态、更新视频地址和时长。
+    await pollVideoTask(task.taskId)
+  } catch (error) {
+    const reason =
+      error instanceof Error ? error.message : '提交失败'
+
+    // 请求失败不代表方舟任务一定失败。
+    // 特别是网络中断时，不自动再次创建，避免重复扣费。
+    message.requestError =
+      `${reason}。请先刷新并检查历史任务，确认结果后再处理。`
+  } finally {
+    message.isCreatingTask = false
+  }
+}
+
 // 提交表单
 async function handleSubmit(data: submitData) {
+  if (isPageBusy.value) return
+  isSubmitting.value = true
+
   let newMessage: userMessage | null = null
 
   try {
@@ -375,9 +602,22 @@ async function handleSubmit(data: submitData) {
         ? URL.createObjectURL(data.image)
         : '',
       videoUrl: '',
-      status: 'queued',
+      status: null,
       ratio: data.ratio,
-      duration:null
+      duration:null,
+      agentDraft:
+      data.mode === 'agent'
+        ? {
+            prompt: data.prompt,
+            ratio: data.ratio,
+          }
+        : null,
+
+      isCreatingTask: false,
+      requestError: '',
+      assistantContent: null,
+      isReplying: false,
+      replyError: '',
     }
 
     userMessages.value.push(newMessage)
@@ -397,8 +637,7 @@ async function handleSubmit(data: submitData) {
     }
 
     if (data.mode === 'agent') {
-      const shouldFail = data.prompt.includes('失败')
-      startMockTask(newMessage.turnId, shouldFail)
+      await requestAgentReply(turnId)
     }
 
     await nextTick()
@@ -408,13 +647,15 @@ async function handleSubmit(data: submitData) {
         generationArea.value.scrollHeight
     }
   } catch (error) {
-    // 如果轮次已经创建，但视频任务创建失败，
-    // 页面仍然保留用户消息，并显示生成失败
-    if (newMessage) {
-      newMessage.status = 'failed'
-    }
+     console.error('提交创作内容失败', error)
 
-    console.error('提交创作内容失败', error)
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : '提交创作内容失败',
+    )
+  }finally {
+    isSubmitting.value = false
   }
 }
 
@@ -429,6 +670,10 @@ function openEditor(taskId:string){
 
 // 删除对话
 async function handleDeleteTurn(turnId:string){
+  if (isPageBusy.value) {
+    window.alert('请等待当前请求完成')
+    return
+  }
   const conversationId=creationHistoryStore.activeConversationId
   if(!conversationId) return
   const confirmed=window.confirm('确定删除这条创作内容吗？删除后无法恢复。')
@@ -450,6 +695,10 @@ async function handleDeleteTurn(turnId:string){
 }
 
 function startNewChat(){
+  if (isPageBusy.value) {
+    window.alert('请等待当前请求完成')
+    return
+  }
   // 表示接下来要创建一条新对话
   creationHistoryStore.startNewConversation()
   // 清空页面显示
@@ -465,47 +714,58 @@ function startNewChat(){
 }
 
 async function selectChat(id: string) {
-  // 场景：切换对话后，旧对话不应继续在后台轮询
+  if (isPageBusy.value) {
+    window.alert('请等待当前请求完成')
+    return
+  }
+
+  isLoadingHistory.value = true
   clearPollingTimers()
 
   try {
-    // 从数据库读取被点击对话的完整内容
-    const selectedMessages =
+    userMessages.value =
       await creationHistoryStore.loadConversation(id)
-
-    userMessages.value = [...selectedMessages]
   } catch (error) {
-    console.error('读取历史对话失败', error)
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : '读取历史对话失败',
+    )
+  } finally {
+    isLoadingHistory.value = false
   }
-    console.log(userMessages.value)
 }
 
 
-onMounted(async()=>{
-  // 场景：刷新页面后，从数据库恢复左侧历史标题
-  await creationHistoryStore.loadConversations()
+onMounted(async () => {
+  try {
+    await creationHistoryStore.loadConversations()
 
-  // 场景：从编辑器返回创作页。
-  // Pinia 只记住当前对话 ID，消息内容仍从数据库重新读取。
-  const activeConversationId =
-    creationHistoryStore.activeConversationId
+    const conversationId =
+      creationHistoryStore.activeConversationId
 
-  if (activeConversationId) {
-    try {
+    if (conversationId) {
       userMessages.value =
-        await creationHistoryStore.loadConversation(
-          activeConversationId,
-        )
-    } catch (error) {
-      console.error('恢复当前对话失败', error)
+        await creationHistoryStore.loadConversation(conversationId)
     }
+  } catch (error) {
+    window.alert(
+      error instanceof Error
+        ? error.message
+        : '恢复历史记录失败',
+    )
+
+    return
+  } finally {
+    isLoadingHistory.value = false
   }
 
-  const draft=creationDraftStore.takeDraft()
-  if(draft){
+  // 历史读取完成后，再处理从首页带过来的输入。
+  const draft = creationDraftStore.takeDraft()
+
+  if (draft) {
     await handleSubmit(draft)
   }
-
 })
 
 onBeforeUnmount(()=>{
@@ -689,5 +949,48 @@ onBeforeUnmount(()=>{
 }
 .delete-button {
   color: #e5484d;
+}
+.agent-note {
+  margin: 0 0 12px;
+  color: #727d89;
+  font-size: 13px;
+}
+
+.agent-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+  font-size: 14px;
+}
+
+.agent-field textarea,
+.agent-field select {
+  padding: 8px 10px;
+  border: 1px solid #dcdfe5;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.agent-field textarea {
+  resize: vertical;
+}
+.agent-reply-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.8;
+  color: #1f2329;
+}
+
+.agent-error {
+  margin-bottom: 12px;
+  color: #d92d20;
+  white-space: pre-wrap;
+}
+
+.agent-followup-hint {
+  margin-top: 12px;
+  margin-bottom: 0;
 }
 </style>

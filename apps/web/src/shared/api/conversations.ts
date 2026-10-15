@@ -27,6 +27,11 @@ export type ConversationTask = {
 export type ConversationTurn = {
   id: string
   prompt: string
+
+  // 从历史接口读取已经保存的模型回复。
+  // null 表示这轮还没有保存回复。
+  assistantContent: string | null
+
   mode: CreationMode
   ratio: VideoRatio
   createdAt: string
@@ -174,5 +179,48 @@ export async function deleteConversationTurn(conversationId:string,turnId:string
   if(!response.ok){
     const errorText=await response.text()
     throw new Error(errorText||`删除创作内容失败：${response.status}`)
+  }
+}
+export type ConversationReply = {
+  turnId: string
+  assistantContent: string
+}
+
+// 为已经保存的轮次请求回复，不重复创建用户消息。
+export async function requestConversationReply(
+  conversationId: string,
+  turnId: string,
+): Promise<ConversationReply> {
+  const response = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/reply`,
+    {
+      method: 'POST',
+    },
+  )
+
+  const data = await response.json().catch(() => null)
+
+  if (!response.ok) {
+    const errorMessage = data?.message
+
+    throw new Error(
+      typeof errorMessage === 'string'
+        ? errorMessage
+        : `请求 Agent 回复失败：${response.status}`,
+    )
+  }
+
+  // 检查返回内容，避免空回复或错误轮次的数据进入页面。
+  if (
+    data?.turnId !== turnId ||
+    typeof data?.assistantContent !== 'string' ||
+    !data.assistantContent.trim()
+  ) {
+    throw new Error('后端返回的 Agent 回复格式不正确')
+  }
+
+  return {
+    turnId: data.turnId,
+    assistantContent: data.assistantContent,
   }
 }

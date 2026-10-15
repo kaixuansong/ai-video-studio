@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
+const props = defineProps<{
+  disabled?: boolean
+}>()
 const prompt = ref('')
 const creationMode = ref<'agent' | 'video'>('agent')//创作模式，默认 Agent 模式
 const selectedImage=ref<File|null>(null)//提交给后端的文件
@@ -10,7 +13,7 @@ const imageName = ref('')//页面显示的文件名
 const imageError = ref('')
 const canSubmit = computed(
     //有文本且有图片 或者 有文本且是文生视频
-    () => Boolean(prompt.value.trim()),
+    () => !props.disabled && Boolean(prompt.value.trim())
 )
 
 type VideoRatio='16:9'| '9:16' | '1:1'
