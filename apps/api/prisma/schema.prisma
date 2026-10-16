@@ -69,22 +69,40 @@ model Conversation {
 }
 
 model CreationTurn {
-  id               String  @id @default(cuid())
-  conversationId   String
-  prompt           String  @db.Text
-  // 模型的正式回复，对应响应中的 message.content。
-  // 用于页面展示，以及后续请求的历史上下文。
-  assistantContent String? @db.LongText
+  // 1. 用户提交：一条记录对应一次输入，不等于一次视频生成。
+  id             String       @id @default(cuid())
+  conversationId String
+  prompt         String       @db.Text
+  mode           CreationMode
+  ratio          String
 
-  // 保存模型返回的 reasoning_content（如果有）。
-  // 与正式回复分开，后续是否回传遵循所用模型的协议。
-  assistantReasoningContent String?          @db.LongText
-  mode                      CreationMode
-  ratio                     String
-  conversation              Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  generationTasks           GenerationTask[]
-  createdAt                 DateTime         @default(now())
-  updatedAt                 DateTime         @updatedAt
+  // 2. 页面与执行参数：回复可以是追问/提交说明，不能直接当视频描述。
+  assistantContent String? @db.LongText
+  // 当前确认、生成服务统一读取此字段；普通沟通为 null。
+  // 与 agentDecision.decision.prompt 同时保存，暂保留这处明确的兼容副本。
+  generationPrompt String? @db.Text
+
+  // 3. Agent 记录：历史命名保留；实际保存决策、原生调用和两阶段说明。
+  // JSON 结构见 AgentToolRecord；任务状态不再复制到 JSON.result，统一查 GenerationTask。
+  agentDecision Json?
+
+  // 4. 执行控制：这些由程序维护，不是模型可以授予自己的权限。
+  // 用户从已告知单次生成范围的输入区发送时记录，不由模型填写。
+  generationConsent  Boolean   @default(false)
+  // 原子占用一次执行机会；提交超时也保留，避免远端已创建却再次提交。
+  executionClaimedAt DateTime?
+  // 还没有本地任务也可能提交失败；与 GenerationTask.errorMessage 分开。
+  executionError     String?   @db.Text
+
+  // 5. 时间与关系：下面两个关联字段不是额外的 MySQL 列。
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  conversation    Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  generationTasks GenerationTask[]
+
+  // 旧版遗留：当前不读取/写入，但本地有历史内容，暂不删物理列。
+  // @ignore 将它排除出生成的 Prisma Client；不是 DROP COLUMN，也不影响旧数据。
+  assistantReasoningContent String? @ignore @db.LongText
 
   @@index([conversationId, createdAt])
   @@map("creation_turns")

@@ -1,6 +1,8 @@
 import { Controller,Get ,Body,Post,Param,Delete,HttpCode,HttpStatus } from "@nestjs/common";
 import { ConversationsService } from "./conversations.service.js";
 import type { CreateConversationInput } from './conversations.service.js'
+import { Headers, Res, HttpException } from '@nestjs/common';
+import type { Response } from 'express';
 
 @Controller('conversations')
 export class ConversationsController{
@@ -34,15 +36,130 @@ export class ConversationsController{
             turnId,
         )
     }
-    @Post(':conversationId/turns/:turnId/reply')
+    // 仅用于用户主动确认方案；自动生成由replyToTurn在后端完成。
+    @Post(':conversationId/turns/:turnId/generate')
     @HttpCode(HttpStatus.OK)
-    replyToTurn(
-    @Param('conversationId') conversationId: string,
-    @Param('turnId') turnId: string,
+    confirmGeneration(
+      @Param('conversationId') conversationId: string,
+      @Param('turnId') turnId: string,
     ) {
-    return this.conversationsService.replyToTurn(
-        conversationId,
-        turnId,
-    );
+      return this.conversationsService.confirmGeneration(conversationId, turnId);
     }
+    // 只总结数据库里的真实终态，不接受客户端传来的成功/失败，不创建视频。
+    @Post(':conversationId/turns/:turnId/result')
+    @HttpCode(HttpStatus.OK)
+    summarizeResult(
+      @Param('conversationId') conversationId: string,
+      @Param('turnId') turnId: string,
+    ) {
+      return this.conversationsService.summarizeResult(conversationId, turnId);
+    }
+ @Post(':conversationId/turns/:turnId/reply')
+@HttpCode(HttpStatus.OK)
+async replyToTurn(
+  @Param('conversationId') conversationId: string,
+  @Param('turnId') turnId: string,
+  @Headers('accept') accept: string | undefined,
+  @Res() response: Response,
+) {
+  // Apifox可使用JSON查看完整结果；页面沿用SSE连接。
+  if (!accept?.includes('text/event-stream')) {
+    const reply = await this.conversationsService.replyToTurn(
+      conversationId,
+      turnId,
+      () => {}, // 只等待完整结果，不逐段发送。
+    );
+
+    response.status(HttpStatus.OK).json(reply);
+    return;
+  }
+
+  let disconnected = false;
+
+  const markDisconnected = () => {
+    // 浏览器关闭，只停止发送。
+    // Service 仍继续读取模型回复并保存。
+    disconnected = true;
+  };
+// 浏览器关闭，response 触发 'close' 事件
+  response.on('close', markDisconnected);
+
+  // 统一发送一个 SSE 事件。
+  const sendEvent = (
+    event: 'delta' | 'done' | 'error',
+    data: unknown,
+  ) => {
+    if (
+      disconnected ||
+      response.destroyed ||
+      response.writableEnded
+    ) {
+      return;
+    }
+
+    try {
+      // SSE 使用空行分隔事件。
+      // JSON.stringify 会处理正文中的换行等字符。
+      response.write(
+        `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+      );
+    } catch {
+      // 浏览器发送失败，不应打断 Service 的保存流程。
+      disconnected = true;
+    }
+  };
+
+  try {
+    response.status(HttpStatus.OK);
+
+    response.setHeader(
+      'Content-Type',
+      'text/event-stream; charset=utf-8',
+    );
+    response.setHeader(
+      'Cache-Control',
+      'no-cache, no-transform',
+    );
+    response.setHeader('X-Accel-Buffering', 'no');
+
+    // 先发送响应头，客户端随后持续接收正文。// 立即发送响应头，不等 body
+    response.flushHeaders();
+      // 调用 Service，传入真实的 onDelta
+    const reply = await this.conversationsService.replyToTurn(
+      conversationId,
+      turnId,
+
+      // 这就是 Service 中 onDelta 对应的函数。
+      // Service 每调用一次，就向浏览器发送一段正文。
+      (text) => {
+        sendEvent('delta', {
+          turnId,
+          text,
+        });
+      },
+    );
+
+    // await 返回时，Service 已保存完整回复。
+    // 已保存的历史回复也可以直接返回 done。
+    // 此时reply中是turnId和完整的回复正文
+    sendEvent('done', reply);
+  } catch (error) {
+    console.error('Agent 回复失败', error);
+
+    // 流已经开始，通过 error 事件通知客户端。
+    sendEvent('error', {
+      turnId,
+      message:
+        error instanceof HttpException
+          ? error.message
+          : 'Agent 回复异常，请稍后查看历史记录',
+    });
+  } finally {
+    response.off('close', markDisconnected);
+
+    if (!response.destroyed && !response.writableEnded) {
+      response.end();
+    }
+  }
+}
 }

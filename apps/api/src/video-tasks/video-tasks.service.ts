@@ -40,7 +40,7 @@ export class VideoTasksService{
     private readonly prisma: PrismaService,
     private readonly assetsService: AssetsService,){}
     
-    async create(input:CreateVideoTaskInput){
+    async create(input:CreateVideoTaskInput, options?: { agentExecution: boolean }){
         if(!input.prompt?.trim()){
             throw new BadRequestException('视频描述不能为空')
         }
@@ -56,11 +56,26 @@ export class VideoTasksService{
                 },
                 select: {
                     id: true,
+                    mode: true,
+                    ratio: true,
+                    generationPrompt: true,
                 },
         })
 
         if (!turn) {
                 throw new BadRequestException('创作轮次不存在')
+            }
+
+            // 隐藏前端按钮不等于后端校验。Agent只接受已保存的有效描述，
+            // 防止手工请求把追问、旧描述或修改后的比例直接提交为视频任务。
+            // 直接视频模式仍允许用户自行填写提示词。
+            if (turn.mode === 'agent' && (
+                !options?.agentExecution ||
+                !turn.generationPrompt ||
+                input.prompt.trim() !== turn.generationPrompt ||
+                input.ratio !== turn.ratio
+            )) {
+                throw new BadRequestException('请从Agent执行入口提交有效方案，不能绕过授权和去重')
             }
         }
         const provider=this.configService.get<string>('VIDEO_PROVIDER')||'mock'
@@ -173,7 +188,9 @@ export class VideoTasksService{
                         seed: -1,
                         camera_fixed: false,
                         watermark: false,
-                    })
+                    }),
+                    // 超时可能已在Provider创建成功；Agent保留一次性占用，不自动重发。
+                    signal: AbortSignal.timeout(30_000),
                 }
             )
         }catch{

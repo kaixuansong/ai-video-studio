@@ -10,20 +10,18 @@
     "test:unit": "vitest",
     "build-only": "vite build",
     "typecheck": "vue-tsc --build",
-
     "lint": "run-s lint:oxlint lint:eslint",
     "lint:oxlint": "oxlint . --fix",
     "lint:eslint": "eslint . --fix --cache",
-
     "lint:check": "run-s \"lint:check:*\"",
     "lint:check:oxlint": "oxlint .",
     "lint:check:eslint": "eslint .",
-
     "format": "prettier --write --experimental-cli src/",
     "format:check": "prettier --check src/"
   },
   "dependencies": {
     "element-plus": "^2.14.5",
+    "eventsource-parser": "^3.1.1",
     "mediabunny": "^1.61.3",
     "pinia": "^4.0.2",
     "vue": "^3.5.40",

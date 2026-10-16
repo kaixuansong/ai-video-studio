@@ -33,26 +33,54 @@
               >
                 <div class="agent-plan-title">Agent 规划沟通</div>
 
-                <p
-                  v-if="message.isReplying"
-                  class="agent-note"
-                >
-                  正在结合当前需求与历史对话整理回复……
+                <p v-if="message.isReplying" class="agent-note">
+                  {{ message.replyDraft ? '正在接收回复并处理本轮请求……' : '正在理解需求并整理方案……' }}
                 </p>
 
+                <!-- delta只更新草稿；收到done后用正式结果替换，不重复追加全文。 -->
                 <div
-                  v-else-if="message.replyError"
-                  class="agent-error"
-                >
+                  v-if="message.assistantContent !== null || message.replyDraft"
+                  class="agent-reply-content"
+                >{{ message.assistantContent ?? message.replyDraft }}</div>
+
+                <!-- 工具终态说明与原创作方案分开；说明失败不影响已生成的视频。 -->
+                <p v-if="message.isSummarizingResult" class="agent-note">Agent 正在根据真实任务结果整理说明……</p>
+                <div v-if="message.resultSummary" class="agent-reply-content">{{ message.resultSummary }}</div>
+                <p v-if="message.resultSummaryError" class="agent-error">{{ message.resultSummaryError }}</p>
+                <p v-if="message.resultSummaryState === 'processing' && !message.isSummarizingResult" class="agent-note">
+                  结果说明正在后端处理中，稍后重新打开此对话查看。
+                </p>
+                <!-- 历史读取不自动调用模型；离页后完成的任务可由用户主动请求说明。 -->
+                <button
+                  v-if="message.canSummarizeResult && message.taskId && isTerminalStatus(message.status) && message.resultSummaryState === 'idle'"
+                  type="button"
+                  :disabled="isPageBusy"
+                  @click="summarizeAgentResult(message)"
+                >让 Agent 总结结果</button>
+
+                <!-- 沟通文案和真正的视频描述分开，确认时可以核对执行内容。 -->
+                <div
+                  v-if="message.generationPrompt && message.generationPrompt !== message.assistantContent"
+                  class="agent-reply-content"
+                >{{ message.generationPrompt }}</div>
+
+                <!-- 发生错误时，片段和错误提示同时保留。 -->
+                <div v-if="message.replyError" class="agent-error">
                   {{ message.replyError }}
                 </div>
+                <p v-if="message.replyError && message.replyDraft && message.assistantContent === null" class="agent-note">
+                  上方为尚未确认完成的回复片段，不代表生成已执行。请重新读取本轮结果。
+                </p>
 
-                <div
-                  v-else-if="message.assistantContent !== null"
-                  class="agent-reply-content"
-                >{{ message.assistantContent }}</div>
-
-                <p v-else class="agent-note">
+                <p
+                  v-if="
+                    !message.isReplying &&
+                    message.assistantContent === null &&
+                    !message.replyDraft &&
+                    !message.replyError
+                  "
+                  class="agent-note"
+                >
                   本轮需求已保存，尚未取得 Agent 回复。
                 </p>
 
@@ -75,14 +103,21 @@
                   }}
                 </button>
 
-                <p class="agent-note agent-followup-hint">
-                  请先检查上面的内容是否为完整画面描述。
-                  可以继续输入修改要求，也可以按此描述生成。
+                <p
+                  v-if="message.assistantContent !== null"
+                  class="agent-note agent-followup-hint"
+                >
+                  {{ message.taskId ? '任务已提交，下方显示实际生成状态。'
+                    : message.executionState === 'unconfirmed' ? '提交结果待确认，系统不会重复生成。'
+                    : message.generationPrompt ? '方案尚未执行，可以继续修改，或确认生成。'
+                    : '可以在下方继续沟通；需要生成时请明确说明。' }}
                 </p>
-                <!-- 只允许使用最新一轮描述首次生成。 -->
+                <!-- 有经后端校验的生成提议才显示按钮，普通追问不显示。 -->
                 <button
                   v-if="
-                    message.assistantContent &&
+                    message.generationPrompt &&
+                    (message.action === 'prepare_video' || message.action === 'generate_video') &&
+                    message.executionState === 'idle' &&
                     message.turnId === latestAgentTurnId &&
                     !message.taskId
                   "
@@ -145,11 +180,11 @@
                   </button>
                   <!-- 任务完成，显示重新生成和进入编辑器 -->
                   <div
-                    v-else-if="message.status === 'succeeded'&& message.mode === 'video'"
+                    v-else-if="message.status === 'succeeded'"
                     class="task-actions"
                   >
                     <button
-                      type="button"
+                      type="button" v-if="message.mode === 'video'"
                       @click="retryTask(message.turnId)"
                     >
                       重新生成
@@ -201,7 +236,13 @@ import {
   createConversation,
   addConversationTurn,
   deleteConversationTurn,
-  requestConversationReply
+  requestConversationReply,
+  confirmAgentGeneration,
+  requestAgentResult,
+  type ConversationReply,
+  type AgentAction,
+  type AgentExecutionState,
+  type AgentResultState,
 } from '@/shared/api/conversations'
 
 
@@ -232,7 +273,18 @@ type userMessage={
   requestError: string
   // 真正用于展示的模型回复。
   assistantContent: string | null
+  // 有值表示模型提出了有效的生成提议，不代表已经确认或执行。
+  generationPrompt: string | null
+  action: AgentAction | null
+  executionState: AgentExecutionState
+  resultSummary: string | null
+  resultSummaryError: string
+  resultSummaryState: AgentResultState
+  canSummarizeResult: boolean
+  isSummarizingResult: boolean
 
+  // 正在接收的文字，尚未得到保存完成确认。
+  replyDraft: string
   // 当前浏览器是否正在等待这轮回复。
   isReplying: boolean
 
@@ -256,6 +308,8 @@ const router=useRouter()
 const creationDraftStore=useCreationDraftStore()
 const creationHistoryStore = useCreationHistoryStore()
 const userMessages=ref<userMessage[]>([])
+// 保存当前浏览器读取连接的控制器，离开页面时释放。
+let replyController: AbortController | null = null
 const isSubmitting = ref(false)
 const isLoadingHistory = ref(true)
 
@@ -266,7 +320,7 @@ const isPageBusy = computed(() => {
     isSubmitting.value ||
     isLoadingHistory.value ||
     userMessages.value.some(
-      (message) => message.isReplying || message.isCreatingTask,
+      (message) => message.isReplying || message.isCreatingTask || message.isSummarizingResult,
     ) 
   )
 })
@@ -291,6 +345,15 @@ function clearPollingTimers(){
     window.clearTimeout(timerId)
   })
   pollingTimerIds.length=0
+}
+
+// 回到历史对话时只恢复已有任务的查询，不重发模型请求或创建视频。
+function resumeVisibleVideoTasks() {
+  for (const message of userMessages.value) {
+    if (message.taskId && (message.status === 'queued' || message.status === 'running')) {
+      void pollVideoTask(message.taskId)
+    }
+  }
 }
 // 状态文字函数
 function getStatusText(status:taskStatus|null){
@@ -395,7 +458,7 @@ function getRatioClass(ratio: VideoRatio) {
 }
 
 // 单次查询函数
-async function pollVideoTask(taskId:string) {
+async function pollVideoTask(taskId:string, summarizeWhenDone = false) {
   //message 不是副本，而是 直接指向 userMessages 数组里的那个对象。
   let message = userMessages.value.find(
     (item) => item.taskId === taskId,
@@ -427,10 +490,13 @@ async function pollVideoTask(taskId:string) {
       task.status === 'running'
     ) {
       const timerId = window.setTimeout(() => {
-        void pollVideoTask(taskId)
+        void pollVideoTask(taskId, summarizeWhenDone)
       }, 3000)
 
       pollingTimerIds.push(timerId)
+    } else if (summarizeWhenDone && message.mode === 'agent' && message.canSummarizeResult) {
+      // 只有本次主动生成的任务链自动总结。恢复历史只查状态，不隐式调用模型。
+      await summarizeAgentResult(message)
     }
   }catch(error){
     console.log('查询视频任务失败',error)
@@ -438,10 +504,36 @@ async function pollVideoTask(taskId:string) {
   
 }
 
+function isTerminalStatus(status: taskStatus | null) {
+  return status === 'succeeded' || status === 'failed' || status === 'cancelled'
+}
+
+async function summarizeAgentResult(message: userMessage) {
+  const conversationId = creationHistoryStore.activeConversationId
+  const taskId = message.taskId
+  if (!conversationId || !taskId || !message.canSummarizeResult ||
+      !isTerminalStatus(message.status) || message.resultSummaryState !== 'idle' || message.isSummarizingResult) return
+  message.isSummarizingResult = true
+  message.resultSummaryState = 'processing'
+  try {
+    const reply = await requestAgentResult(conversationId, message.turnId)
+    // 等待期间可能切换对话：晚到的说明不能写进另一个对话。
+    if (creationHistoryStore.activeConversationId !== conversationId ||
+        !userMessages.value.includes(message) || reply.task?.taskId !== taskId) return
+    message.resultSummary = reply.resultSummary ?? null
+    message.resultSummaryError = reply.resultSummaryError ?? ''
+    message.resultSummaryState = reply.resultSummaryState ?? 'idle'
+  } catch {
+    // 文本说明异常与视频失败分开；不清空视频，不自动重试生成或文字请求。
+    message.resultSummaryState = 'failed'
+    message.resultSummaryError = '结果说明暂不可用，视频结果已保留；请稍后重新打开历史查看。'
+  } finally {
+    message.isSummarizingResult = false
+  }
+}
+
 async function requestAgentReply(turnId: string) {
   const conversationId = creationHistoryStore.activeConversationId
-
-  // 从响应式数组中取得消息，后面修改它就会更新页面。
   const message = userMessages.value.find(
     (item) => item.turnId === turnId,
   )
@@ -451,17 +543,21 @@ async function requestAgentReply(turnId: string) {
     !message ||
     message.mode !== 'agent' ||
     message.isReplying ||
+    replyController !== null ||
     message.assistantContent !== null ||
     turnId !== latestAgentTurnId.value
   ) {
     return
   }
 
+  const controller = new AbortController()
+  replyController = controller
+
   message.isReplying = true
   message.replyError = ''
+  message.replyDraft = ''
 
   try {
-    // 等待卡片更新到 DOM 后，将当前轮次滚入视野。
     await nextTick()
 
     if (generationArea.value) {
@@ -472,17 +568,59 @@ async function requestAgentReply(turnId: string) {
     const reply = await requestConversationReply(
       conversationId,
       turnId,
+      {
+        signal: controller.signal,
+
+        // API 每解析出一个 delta，就调用这个函数。
+        onDelta(text) {
+          if (controller.signal.aborted) return
+
+          // message 来自响应式数组，追加文字会更新页面。
+          message.replyDraft += text
+        },
+      },
     )
 
-    message.assistantContent = reply.assistantContent
+    if (controller.signal.aborted) return
+
+    // 只有收到 done，await 才取得最终结果。
+    await applyAgentReply(message, reply)
   } catch (error) {
+    // 主动离开页面不显示“生成失败”。
+    if (controller.signal.aborted) return
+
+    // 保留已经收到的片段，方便查看。
+    // assistantContent 仍为 null，不开放生成按钮。
     message.replyError =
       error instanceof Error
         ? error.message
-        : 'Agent 回复失败，请稍后重试'
+        : '读取回复失败'
   } finally {
-    // 无论成功还是失败，都结束等待状态。
     message.isReplying = false
+
+    if (replyController === controller) {
+      replyController = null
+    }
+  }
+}
+
+// 即时回复、主动确认共用结果映射；这里仅展示/查询任务，不创建付费任务。
+async function applyAgentReply(message: userMessage, reply: ConversationReply) {
+  message.assistantContent = reply.assistantContent
+  message.generationPrompt = reply.generationPrompt
+  message.action = reply.action
+  message.executionState = reply.executionState
+  message.resultSummary = reply.resultSummary ?? null
+  message.resultSummaryError = reply.resultSummaryError ?? ''
+  message.resultSummaryState = reply.resultSummaryState ?? 'idle'
+  message.canSummarizeResult = reply.canSummarizeResult ?? false
+  message.replyDraft = ''
+  message.requestError = reply.executionError || (reply.executionState === 'unconfirmed'
+    ? '生成提交结果待确认，系统不会自动重试。请先检查历史任务。' : '')
+  if (reply.task) {
+    message.taskId = reply.task.taskId
+    message.status = reply.task.status
+    await pollVideoTask(reply.task.taskId, true)
   }
 }
 
@@ -506,27 +644,17 @@ async function generateFromAgent(turnId: string) {
     return
   }
 
-  // 使用模型整理的描述，而不是用户最初的简短输入。
-  const prompt = message.assistantContent?.trim()
-  if (!prompt) return
+  const conversationId = creationHistoryStore.activeConversationId
+  if (!conversationId || !message.generationPrompt || message.executionState !== 'idle' ||
+      (message.action !== 'prepare_video' && message.action !== 'generate_video')) return
 
   message.isCreatingTask = true
   message.requestError = ''
 
   try {
-    // 复用已有视频接口，不再创建新的用户轮次。
-    const task = await createVideoTask({
-      prompt,
-      ratio: message.ratio,
-      turnId: message.turnId,
-    })
-
-    // 收到真实任务后才展示排队/生成状态。
-    message.taskId = task.taskId
-    message.status = task.status
-
-    // 复用已有轮询：查询状态、更新视频地址和时长。
-    await pollVideoTask(task.taskId)
+    // 方案确认走后端统一授权/去重入口，不能直接调用通用视频创建接口。
+    const reply = await confirmAgentGeneration(conversationId, message.turnId)
+    await applyAgentReply(message, reply)
   } catch (error) {
     const reason =
       error instanceof Error ? error.message : '提交失败'
@@ -554,6 +682,7 @@ async function handleSubmit(data: submitData) {
       prompt: data.prompt,
       mode: data.mode,
       ratio: data.ratio,
+      generationConsent: data.mode === 'agent' ? 'single_video_5s' as const : undefined,
     }
 
     if (creationHistoryStore.activeConversationId) {
@@ -616,8 +745,17 @@ async function handleSubmit(data: submitData) {
       isCreatingTask: false,
       requestError: '',
       assistantContent: null,
+      generationPrompt: null,
+      action: null,
+      executionState: 'idle',
+      resultSummary: null,
+      resultSummaryError: '',
+      resultSummaryState: 'idle',
+      canSummarizeResult: false,
+      isSummarizingResult: false,
       isReplying: false,
       replyError: '',
+      replyDraft: '',
     }
 
     userMessages.value.push(newMessage)
@@ -725,6 +863,7 @@ async function selectChat(id: string) {
   try {
     userMessages.value =
       await creationHistoryStore.loadConversation(id)
+    resumeVisibleVideoTasks()
   } catch (error) {
     window.alert(
       error instanceof Error
@@ -747,6 +886,7 @@ onMounted(async () => {
     if (conversationId) {
       userMessages.value =
         await creationHistoryStore.loadConversation(conversationId)
+      resumeVisibleVideoTasks()
     }
   } catch (error) {
     window.alert(
@@ -769,6 +909,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(()=>{
+    // 释放浏览器接收连接，后端仍继续生成和保存。
+  replyController?.abort()
   mockTimerIds.forEach((timerId) => {
     window.clearTimeout(timerId)
   })

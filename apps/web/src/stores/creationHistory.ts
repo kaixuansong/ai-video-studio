@@ -4,6 +4,9 @@ import {
   getConversationDetail,
   getConversationList,
   type ConversationSummary,
+  type AgentAction,
+  type AgentExecutionState,
+  type AgentResultState,
 } from '@/shared/api/conversations'
 
 
@@ -33,7 +36,15 @@ export type ConversationMessage = {
   requestError: string
   // 真正用于展示的模型回复。
   assistantContent: string | null
-
+  generationPrompt: string | null
+  action: AgentAction | null
+  executionState: AgentExecutionState
+  resultSummary: string | null
+  resultSummaryError: string
+  resultSummaryState: AgentResultState
+  canSummarizeResult: boolean
+  isSummarizingResult: boolean
+  replyDraft: string
   // 当前浏览器是否正在等待这轮回复。
   isReplying: boolean
 
@@ -75,6 +86,15 @@ export const useCreationHistoryStore = defineStore(
           taskId: latestTask?.id || null,
           content: turn.prompt,
           assistantContent: turn.assistantContent ?? null,
+          // 旧记录没有动作描述，不用普通正文兜底，防止追问被误生成。
+          generationPrompt: turn.generationPrompt ?? null,
+          action: turn.action ?? null,
+          executionState: turn.executionState ?? 'idle',
+          resultSummary: turn.resultSummary ?? null,
+          resultSummaryError: turn.resultSummaryError ?? '',
+          resultSummaryState: turn.resultSummaryState ?? 'idle',
+          canSummarizeResult: turn.canSummarizeResult ?? false,
+          isSummarizingResult: false,
 
           // 历史接口只告诉我们已保存的内容，
           // 不能据此判断上一次浏览器请求是否仍在进行。
@@ -106,7 +126,10 @@ export const useCreationHistoryStore = defineStore(
               : null,
 
           isCreatingTask: false,
-          requestError: '',
+          // 不确定的提交不可通过刷新恢复成可再次执行。
+          requestError: turn.executionError || (turn.executionState === 'unconfirmed'
+            ? '该目标已提交或结果待确认，不会自动再次生成，请稍后查看历史。' : ''),
+          replyDraft: '',
         }
       })
 

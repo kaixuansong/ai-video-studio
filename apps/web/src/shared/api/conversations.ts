@@ -2,7 +2,18 @@ import type {
   VideoRatio,
   VideoTaskStatus,
 } from './videoTasks'
+import { EventSourceParserStream } from 'eventsource-parser/stream'
 export type CreationMode = 'agent' | 'video'
+export type AgentAction = 'reply' | 'prepare_video' | 'generate_video'
+export type AgentExecutionState = 'idle' | 'submitted' | 'unconfirmed'
+export type AgentResultState = 'idle' | 'processing' | 'completed' | 'failed'
+// 可选是为了兼容旧接口/旧历史；新接口会明确返回这些字段。
+export type AgentResultFields = {
+  resultSummary?: string | null
+  resultSummaryError?: string | null
+  resultSummaryState?: AgentResultState
+  canSummarizeResult?: boolean
+}
 // 左侧历史栏只需要这些字段
 export type ConversationSummary = {
   id: string
@@ -24,13 +35,18 @@ export type ConversationTask = {
   } | null
 }
 // 用户的一次提交
-export type ConversationTurn = {
+export type ConversationTurn = AgentResultFields & {
   id: string
   prompt: string
 
   // 从历史接口读取已经保存的模型回复。
   // null 表示这轮还没有保存回复。
   assistantContent: string | null
+  // null 表示仅沟通；有值才是经过后端校验的生成描述。
+  generationPrompt: string | null
+  action: AgentAction | null
+  executionState: AgentExecutionState
+  executionError: string | null
 
   mode: CreationMode
   ratio: VideoRatio
@@ -50,6 +66,8 @@ export type SaveConversationInput = {
   prompt: string
   mode: CreationMode
   ratio: VideoRatio
+  // 只表示用户从已告知范围的界面发送；模型仍需判断是否真的要生成。
+  generationConsent?: 'single_video_5s'
 }
 
 // 第一次提交后，后端返回的新对话
@@ -181,46 +199,164 @@ export async function deleteConversationTurn(conversationId:string,turnId:string
     throw new Error(errorText||`删除创作内容失败：${response.status}`)
   }
 }
-export type ConversationReply = {
+export type ConversationReply = AgentResultFields & {
   turnId: string
   assistantContent: string
+  generationPrompt: string | null
+  action: AgentAction | null
+  executionState: AgentExecutionState
+  executionError: string | null
+  task: { taskId: string; status: VideoTaskStatus } | null
+}
+
+// SSE done和主动确认共用同一份结果校验；绝不靠正文猜动作。
+function parseConversationReply(value: unknown, turnId: string): ConversationReply {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('回复格式不正确')
+  const data = value as Record<string, unknown>
+  if (data.turnId !== turnId || typeof data.assistantContent !== 'string' || !data.assistantContent.trim()) {
+    throw new Error('回复轮次或正文不正确')
+  }
+  if (data.generationPrompt !== null && (typeof data.generationPrompt !== 'string' ||
+    !data.generationPrompt.trim() || data.generationPrompt.length > 4000)) throw new Error('生成描述格式不正确')
+  if (data.action !== null && !['reply', 'prepare_video', 'generate_video'].includes(data.action as string)) {
+    throw new Error('缺少有效动作，不能将回复直接用于生成')
+  }
+  if (!['idle', 'submitted', 'unconfirmed'].includes(data.executionState as string) ||
+      (data.executionError !== null && typeof data.executionError !== 'string')) throw new Error('执行状态不正确')
+  let task: ConversationReply['task'] = null
+  if (data.task !== null) {
+    if (!data.task || typeof data.task !== 'object') throw new Error('视频任务格式不正确')
+    const result = data.task as Record<string, unknown>
+    if (typeof result.taskId !== 'string' || !result.taskId ||
+        !['queued', 'running', 'succeeded', 'failed', 'cancelled'].includes(result.status as string)) {
+      throw new Error('视频任务格式不正确')
+    }
+    task = { taskId: result.taskId, status: result.status as VideoTaskStatus }
+  }
+  if ((data.resultSummary != null && typeof data.resultSummary !== 'string') ||
+      (data.resultSummaryError != null && typeof data.resultSummaryError !== 'string') ||
+      (data.resultSummaryState !== undefined && !['idle', 'processing', 'completed', 'failed'].includes(data.resultSummaryState as string)) ||
+      (data.canSummarizeResult !== undefined && typeof data.canSummarizeResult !== 'boolean')) {
+    throw new Error('工具结果说明格式不正确')
+  }
+  return {
+    turnId, assistantContent: data.assistantContent,
+    generationPrompt: data.generationPrompt as string | null,
+    action: data.action as AgentAction | null,
+    executionState: data.executionState as AgentExecutionState,
+    executionError: data.executionError as string | null,
+    task,
+    resultSummary: (data.resultSummary as string | null | undefined) ?? null,
+    resultSummaryError: (data.resultSummaryError as string | null | undefined) ?? null,
+    resultSummaryState: (data.resultSummaryState as AgentResultState | undefined) ?? 'idle',
+    canSummarizeResult: data.canSummarizeResult === true,
+  }
+}
+
+// 请求Agent总结真实终态。POST会调用文本模型，但绝不创建/重试视频任务。
+export async function requestAgentResult(conversationId: string, turnId: string): Promise<ConversationReply> {
+  const response = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/result`,
+    { method: 'POST' },
+  )
+  if (!response.ok) throw new Error(`请求Agent结果说明失败：${response.status}`)
+  return parseConversationReply(await response.json(), turnId)
+}
+
+// 仅用户点击确认时POST；读取历史和收到done不会调用此方法。
+export async function confirmAgentGeneration(conversationId: string, turnId: string): Promise<ConversationReply> {
+  const response = await fetch(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/generate`,
+    { method: 'POST' },
+  )
+  if (!response.ok) throw new Error(`确认生成失败：${response.status}`)
+  return parseConversationReply(await response.json(), turnId)
 }
 
 // 为已经保存的轮次请求回复，不重复创建用户消息。
 export async function requestConversationReply(
   conversationId: string,
   turnId: string,
+  options: {
+    signal: AbortSignal
+    onDelta: (text: string) => void
+  },
 ): Promise<ConversationReply> {
   const response = await fetch(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/reply`,
     {
       method: 'POST',
+      // 告诉 Controller：本次需要文字流。
+      headers: { Accept: 'text/event-stream' },
+
+      // 只控制浏览器接收连接。
+      signal: options.signal,
     },
   )
 
-  const data = await response.json().catch(() => null)
-
   if (!response.ok) {
-    const errorMessage = data?.message
-
-    throw new Error(
-      typeof errorMessage === 'string'
-        ? errorMessage
-        : `请求 Agent 回复失败：${response.status}`,
-    )
+    await response.body?.cancel().catch(() => undefined)
+    throw new Error(`请求 Agent 回复失败：${response.status}`)
   }
 
-  // 检查返回内容，避免空回复或错误轮次的数据进入页面。
   if (
-    data?.turnId !== turnId ||
-    typeof data?.assistantContent !== 'string' ||
-    !data.assistantContent.trim()
+    !response.body ||
+    !response.headers.get('content-type')?.includes('text/event-stream')
   ) {
-    throw new Error('后端返回的 Agent 回复格式不正确')
+    await response.body?.cancel().catch(() => undefined)
+    throw new Error('后端没有返回预期的文字流')
   }
 
-  return {
-    turnId: data.turnId,
-    assistantContent: data.assistantContent,
+  // 网络字节 → 文字 → 完整 SSE 事件。
+  // 库会处理一个事件被拆成多次传输等情况。
+  const reader = response.body
+    .pipeThrough(new TextDecoderStream())
+    .pipeThrough(new EventSourceParserStream({ onError: 'terminate' }))
+    .getReader()
+
+  try {
+    while (true) {
+      const { value: event, done } = await reader.read()
+      if (done) break
+
+      const data = JSON.parse(event.data) as Record<string, unknown> | null
+
+      // 检查事件确实属于当前轮次。
+      if (!data || typeof data !== 'object' || data.turnId !== turnId) {
+        throw new Error('回复事件的轮次不正确')
+      }
+
+      if (event.event === 'delta') {
+        if (typeof data.text !== 'string') {
+          throw new Error('回复片段格式不正确')
+        }
+
+        // 每收到一段文字，就通知页面。
+        // 此时 Promise 仍在等待，并没有返回最终结果。
+        options.onDelta(data.text)
+        continue
+      }
+
+      if (event.event === 'done') {
+        // 后端已保存决策；若获准直接生成，也已尝试提交并返回真实taskId。
+        return parseConversationReply(data, turnId)
+      }
+
+      if (event.event === 'error') {
+        throw new Error(
+          typeof data.message === 'string'
+            ? data.message
+            : 'Agent 回复失败，请稍后查看历史记录',
+        )
+      }
+
+      throw new Error('收到了无法识别的回复事件')
+    }
+
+    // 连接结束不代表成功，必须收到 done。
+    throw new Error('未收到回复完成确认，请稍后重新打开此对话查看结果')
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
 }

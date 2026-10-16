@@ -55,7 +55,7 @@ function handleImageError() {
 const modeLabel = computed(() => (creationMode.value === 'agent' ? 'Agent 模式' : '视频生成'))
 const placeholder = computed(() =>
     creationMode.value === 'agent'
-        ? '描述你的创意和成片目标，让 Agent 帮你规划分镜、生成视频与配乐……'
+        ? '描述想生成的视频，或说明“先给方案、暂不生成”……'
         : '描述你希望图片如何动起来，例如：镜头缓慢推进，微风吹动树叶，阳光穿过树梢……'
 )
 
@@ -125,6 +125,9 @@ onBeforeUnmount(removeImage)
             }}
         </p>
         <p v-if="imageError" class="image-error">{{ imageError }}</p>
+        <p v-if="creationMode === 'agent'" class="image-hint">
+            明确要求生成时，将直接生成1个5秒视频（比例{{ videoRatio }}，可能消耗额度）；仅看方案请说明。
+        </p>
 
         <div class="composer-toolbar">
             <div class="creation-settings">
@@ -156,7 +159,7 @@ onBeforeUnmount(removeImage)
                     <option value="9:16">9:16 </option>
                     <option value="1:1">1:1 </option>
                 </select>
-                <span v-if="creationMode==='agent'" class="setting-chip">自动规划分镜</span>
+                <span v-if="creationMode==='agent'" class="setting-chip">按需规划与生成</span>
             </div>
 
             <div class="composer-actions">
