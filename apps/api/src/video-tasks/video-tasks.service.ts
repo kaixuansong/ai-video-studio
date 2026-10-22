@@ -2,6 +2,7 @@ import { BadRequestException,Injectable,InternalServerErrorException ,BadGateway
 import { ConfigService } from "@nestjs/config";
 import { PrismaService } from '../prisma/prisma.service.js'
 import { AssetsService } from '../assets/assets.service.js'
+import type { GenerationTask } from '../generated/prisma/client.js'
 
 type VideoRatio = '16:9' | '9:16' | '1:1'
 export type CreateVideoTaskInput={
@@ -100,6 +101,13 @@ export class VideoTasksService{
             where: {
             id: taskId,
             },
+            // asset是关联记录，不是GenerationTask表里的assetId列。
+            // 一起查出来，已保存的视频就不必再依赖方舟任务是否存在。
+            include: {
+                asset: {
+                    select: { id: true },
+                },
+            },
         })
 
         if (!task) {
@@ -133,10 +141,21 @@ export class VideoTasksService{
             }
         }
 
+        // 终态已经保存在本地，不再为“读取旧结果”查询方舟。
+        // 这个判断放在providerTaskId检查前：已有资产不依赖外部任务ID。
+        if (
+            task.status === 'succeeded' ||
+            task.status === 'failed' ||
+            task.status === 'cancelled'
+        ) {
+            return this.saveVideoAndGetResult(task, task.asset?.id ?? null)
+        }
+
         if (!task.providerTaskId) {
             throw new InternalServerErrorException('方舟任务缺少 Provider 任务 ID')
         }
 
+        // queued/running还需要从方舟同步真实进度。
         return this.getArkTask(task.id, task.providerTaskId)
     }
     private async createMockTask(input: CreateVideoTaskInput) {
@@ -265,40 +284,51 @@ export class VideoTasksService{
             videoUrl: result.content?.video_url ?? null,
             errorMessage: result.error?.message ?? null,
             },
+            include: {
+                asset: {
+                    select: { id: true },
+                },
+            },
         })
-        let assetId: string | null = null
 
+        return this.saveVideoAndGetResult(updatedTask, updatedTask.asset?.id ?? null)
+    }
+
+    // 本地终态与刚从方舟同步的结果，共用保存/返回逻辑，避免两处分支漏字段。
+    // 已有资产：直接返回；生成成功但上次转存失败：仍可用已存URL尝试保存。
+    // 这里不会重新创建视频，也不会因为保存失败把生成状态改为failed。
+    private async saveVideoAndGetResult(task: GenerationTask, existingAssetId: string | null) {
+        let assetId = existingAssetId
         if (
-            updatedTask.status === 'succeeded' &&
-            updatedTask.videoUrl
+            !assetId &&
+            task.status === 'succeeded' &&
+            task.videoUrl
         ) {
-        try {
-            const asset =
-            await this.assetsService.saveGeneratedVideo({
-                generationTaskId: updatedTask.id,
-                sourceUrl: updatedTask.videoUrl,
-                name: updatedTask.prompt,
-                ratio: updatedTask.ratio,
-                duration: updatedTask.duration,
-            })
-
-            assetId = asset.id
-        } catch (error) {
-            console.error('永久保存视频失败', error)
+            try {
+                const asset = await this.assetsService.saveGeneratedVideo({
+                    generationTaskId: task.id,
+                    sourceUrl: task.videoUrl,
+                    name: task.prompt,
+                    ratio: task.ratio,
+                    duration: task.duration,
+                })
+                assetId = asset.id
+            } catch (error) {
+                console.error('永久保存视频失败', error)
             }
         }
         return {
-            taskId: updatedTask.id,
-            status: updatedTask.status,
+            taskId: task.id,
+            status: task.status,
             source: 'real',
-            ratio: updatedTask.ratio,
-            duration: updatedTask.duration,
-            resolution: updatedTask.resolution,
-            seed: updatedTask.seed,
-            videoUrl: updatedTask.videoUrl,
+            ratio: task.ratio,
+            duration: task.duration,
+            resolution: task.resolution,
+            seed: task.seed,
+            videoUrl: task.videoUrl,
             // 本系统永久资产 ID
             assetId,
-            errorMessage: updatedTask.errorMessage,
+            errorMessage: task.errorMessage,
         }
     }
     // 取消或删除视频生成任务

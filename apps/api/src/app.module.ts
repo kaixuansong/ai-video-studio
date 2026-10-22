@@ -5,6 +5,7 @@ import { ConfigModule } from '@nestjs/config';
 import { VideoTasksModule } from './video-tasks/video-tasks.module.js';
 import { PrismaModule } from './prisma/prisma.module.js'
 import { ConversationsModule } from './conversations/conversations.module.js'
+import { EditorAgentModule } from './editor-agent/editor-agent.module.js';
 
 @Module({
   imports: [
@@ -14,7 +15,8 @@ import { ConversationsModule } from './conversations/conversations.module.js'
     }),
     PrismaModule,
     VideoTasksModule,
-    ConversationsModule
+    ConversationsModule,
+    EditorAgentModule,
   ],
   controllers: [AppController],
   providers: [AppService],

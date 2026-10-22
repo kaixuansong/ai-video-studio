@@ -19,7 +19,11 @@ const promptField = { type: 'string', description: '完整中文视频画面描�
 
 // 不使用required强制调用生成：普通聊天允许只返回content。
 // prepare_video只准备方案；clarify_video只记录问题，二者都不消耗视频额度。
-export const AGENT_TOOLS = [
+export type AgentToolDefinition = {
+  type: 'function';
+  function: { name: string; description: string; parameters: Record<string, unknown> };
+};
+export const AGENT_TOOLS: AgentToolDefinition[] = [
   {
     type: 'function',
     function: {

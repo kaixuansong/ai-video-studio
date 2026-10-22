@@ -9,6 +9,9 @@ vi.mock('../assets/assets.service.js', () => ({ AssetsService: class {} }));
 
 const findUnique = vi.fn();
 const create = vi.fn();
+const findTask = vi.fn();
+const updateTask = vi.fn();
+const saveVideo = vi.fn();
 const fetchMock = vi.fn();
 let service: VideoTasksService;
 
@@ -25,13 +28,16 @@ beforeEach(() => {
   })[key] };
   service = new VideoTasksService(
     config as ConfigService,
-    { creationTurn: { findUnique }, generationTask: { create } } as unknown as PrismaService,
-    {} as AssetsService,
+    { creationTurn: { findUnique }, generationTask: { create, findUnique: findTask, update: updateTask } } as unknown as PrismaService,
+    { saveGeneratedVideo: saveVideo } as unknown as AssetsService,
   );
   vi.stubGlobal('fetch', fetchMock);
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('Agent生成描述绑定', () => {
   it.each([
@@ -62,6 +68,168 @@ describe('Agent生成描述绑定', () => {
   it('普通HTTP入口不能凭有效描述绕过Agent授权及一次性执行', async () => {
     await expect(service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }))
       .rejects.toThrow('不能绕过授权和去重');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// 仅测试读取任务所需的字段；网络、数据库和转存都用替身，不消耗真实额度。
+function storedTask() {
+  return {
+    id: 'task-1', providerTaskId: 'old-provider-task', provider: 'ark',
+    status: 'succeeded', prompt: '猫在玩球', ratio: '16:9', duration: 5,
+    resolution: '720p', seed: -1, videoUrl: 'https://test.invalid/video.mp4',
+    errorMessage: null, asset: { id: 'asset-1' },
+  };
+}
+
+describe('已保存任务与方舟进度查询分离', () => {
+  it('成功且已有资产时直接返回本地结果，不查旧方舟任务或重复保存', async () => {
+    findTask.mockResolvedValue(storedTask());
+    // 若错误地查询Provider，就会收到与本次线上现象相同的404。
+    fetchMock.mockResolvedValue(new Response('ResourceNotFound', { status: 404 }));
+
+    await expect(service.get('task-1')).resolves.toEqual({
+      taskId: 'task-1', status: 'succeeded', source: 'real',
+      ratio: '16:9', duration: 5, resolution: '720p', seed: -1,
+      videoUrl: 'https://test.invalid/video.mp4', assetId: 'asset-1', errorMessage: null,
+    });
+    expect(findTask).toHaveBeenCalledWith({
+      where: { id: 'task-1' }, include: { asset: { select: { id: true } } },
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(saveVideo).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  it('已有成功资产不依赖providerTaskId或方舟密钥', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), providerTaskId: null });
+    const configGet = vi.fn();
+    const localService = new VideoTasksService(
+      { get: configGet } as unknown as ConfigService,
+      { generationTask: { findUnique: findTask } } as unknown as PrismaService,
+      { saveGeneratedVideo: saveVideo } as unknown as AssetsService,
+    );
+
+    await expect(localService.get('task-1')).resolves.toMatchObject({ assetId: 'asset-1' });
+    expect(configGet).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['failed', 'cancelled'])('%s终态从本地读取，不因外部记录过期变成502', async status => {
+    findTask.mockResolvedValue({
+      ...storedTask(), status, asset: null, providerTaskId: null,
+      videoUrl: null, errorMessage: status === 'failed' ? '生成失败原因' : null,
+    });
+    await expect(service.get('task-1')).resolves.toMatchObject({
+      taskId: 'task-1', status, assetId: null,
+      errorMessage: status === 'failed' ? '生成失败原因' : null,
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(saveVideo).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+  });
+
+  it.each(['queued', 'running'])('%s仍然查询方舟并同步进度', async status => {
+    const task = { ...storedTask(), status, asset: null, videoUrl: null };
+    findTask.mockResolvedValue(task);
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ id: task.providerTaskId, status })));
+    updateTask.mockResolvedValue(task);
+
+    await expect(service.get('task-1')).resolves.toMatchObject({ status, assetId: null });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://test.invalid/contents/generations/tasks/old-provider-task',
+      { headers: { Authorization: 'Bearer test-only' } },
+    );
+    expect(updateTask).toHaveBeenCalledWith({
+      where: { id: 'task-1' },
+      data: { status, videoUrl: null, errorMessage: null },
+      include: { asset: { select: { id: true } } },
+    });
+    expect(saveVideo).not.toHaveBeenCalled();
+  });
+
+  it('运行中首次成功时仍然保存视频并返回资产ID', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), status: 'running', asset: null, videoUrl: null });
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({
+      id: 'old-provider-task', status: 'succeeded',
+      content: { video_url: 'https://test.invalid/video.mp4' },
+    })));
+    updateTask.mockResolvedValue({ ...storedTask(), asset: null });
+    saveVideo.mockResolvedValue({ id: 'new-asset' });
+
+    await expect(service.get('task-1')).resolves.toMatchObject({ status: 'succeeded', assetId: 'new-asset' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(saveVideo).toHaveBeenCalledExactlyOnceWith({
+      generationTaskId: 'task-1', sourceUrl: 'https://test.invalid/video.mp4',
+      name: '猫在玩球', ratio: '16:9', duration: 5,
+    });
+  });
+
+  it('同步时若发现已有资产，不再次下载文件', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), status: 'running', asset: null });
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ status: 'succeeded' })));
+    updateTask.mockResolvedValue(storedTask());
+
+    await expect(service.get('task-1')).resolves.toMatchObject({ assetId: 'asset-1' });
+    expect(saveVideo).not.toHaveBeenCalled();
+  });
+
+  it('成功但未转存时复用本地URL保存，不丢失重试保存的机会', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), asset: null });
+    saveVideo.mockResolvedValue({ id: 'recovered-asset' });
+
+    await expect(service.get('task-1')).resolves.toMatchObject({ status: 'succeeded', assetId: 'recovered-asset' });
+    expect(saveVideo).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('转存失败时保持生成成功，下一次读取仍可重试转存', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), asset: null });
+    const failure = new Error('临时视频地址已失效');
+    saveVideo.mockRejectedValueOnce(failure).mockResolvedValueOnce({ id: 'retry-asset' });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(service.get('task-1')).resolves.toMatchObject({ status: 'succeeded', assetId: null, errorMessage: null });
+    expect(log).toHaveBeenCalledWith('永久保存视频失败', failure);
+    await expect(service.get('task-1')).resolves.toMatchObject({ status: 'succeeded', assetId: 'retry-asset' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('成功但无资产也无源URL时明确返回assetId为空，不伪造地址或重新生成', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), asset: null, videoUrl: null });
+    await expect(service.get('task-1')).resolves.toMatchObject({ status: 'succeeded', assetId: null, videoUrl: null });
+    expect(saveVideo).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('运行中查询失败仍报告上游异常，不把本地任务更新为failed', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), status: 'running', asset: null });
+    fetchMock.mockResolvedValue(new Response('ResourceNotFound', { status: 404 }));
+    await expect(service.get('task-1')).rejects.toThrow('查询方舟视频任务失败：404');
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(saveVideo).not.toHaveBeenCalled();
+  });
+
+  it('运行中缺少providerTaskId仍然阻断，不返回假进度', async () => {
+    findTask.mockResolvedValue({ ...storedTask(), status: 'queued', providerTaskId: null, asset: null });
+    await expect(service.get('task-1')).rejects.toThrow('方舟任务缺少 Provider 任务 ID');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('本地任务不存在时返回本地404，不查询方舟', async () => {
+    findTask.mockResolvedValue(null);
+    await expect(service.get('missing')).rejects.toThrow('视频任务不存在');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('空任务编号仍然校验', async () => {
+    await expect(service.get('')).rejects.toThrow('ID不能为空');
+    expect(findTask).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

@@ -1,6 +1,6 @@
 import { BadGatewayException } from '@nestjs/common';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
-import { AGENT_TOOLS, type AgentChatMessage, type AgentToolCall } from './agent-tools.js';
+import { AGENT_TOOLS, type AgentChatMessage, type AgentToolCall, type AgentToolDefinition } from './agent-tools.js';
 
 type ModelConfig = { apiKey: string; baseUrl: string; model: string };
 
@@ -10,6 +10,8 @@ export async function requestAgentModel(
   messages: AgentChatMessage[],
   allowTools: boolean,
   onTextDelta?: (text: string) => void,
+  // 按当前页面能力提供工具。编辑器不能看到创建页的付费生成工具。
+  toolDefinitions: readonly AgentToolDefinition[] = AGENT_TOOLS,
 ): Promise<{ content: string; call: AgentToolCall | null }> {
   if (JSON.stringify(messages).length > 100_000) throw new BadGatewayException('模型上下文过长，请开启新对话');
   let response: Response;
@@ -19,7 +21,7 @@ export async function requestAgentModel(
       headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model: config.model, messages, stream: true,
-        tools: AGENT_TOOLS,
+        tools: toolDefinitions,
         // 结果总结阶段禁止继续请求工具，避免自动追加付费任务。
         tool_choice: allowTools ? 'auto' : 'none',
         thinking: { type: 'disabled' },
