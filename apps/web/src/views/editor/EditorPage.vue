@@ -10,6 +10,7 @@ import {
   locateProjectTime,
   getProjectTime,
 } from './projectTimeline'
+import { useClipReorder } from './useClipReorder'
 
 const router = useRouter()
 const route = useRoute()
@@ -110,6 +111,42 @@ const trimDraft = ref<TrimRange | null>(null)
 // shallowRef只跟踪整个拖动记录的替换，不需要把DOM元素等内部字段变成响应式。
 const trimDrag = shallowRef<TrimDrag | null>(null)
 let suppressTimelineClick = false
+const clipReorder = reactive(useClipReorder({
+  canStart: () =>
+    isMediaReady.value &&
+    !!videoElement.value &&
+    !trimDrag.value,
+
+  getClips: () => projectClips.value,
+  getTimeline: () => timelineElement.value,
+  getRevision: () => editRevision.value,
+
+  prepare: id => {
+    // 必须在进入排序状态前选择，否则会被互斥判断拦住。
+    selectClip(id)
+    stopRangePreview()
+
+    const video = videoElement.value
+    video?.pause()
+
+    if (video) {
+      currentTime.value = video.currentTime
+    }
+  },
+
+  onActivate: () => {
+    // 拖动结束后，浏览器可能补发click。
+    // 不能让这个click又触发一次时间线定位。
+    suppressTimelineClick = true
+  },
+
+  commit: moveClipTo,
+}))
+
+// 裁剪与排序都属于一次尚未结束的时间线交互。
+const isTimelineInteracting = computed(() =>
+  !!trimDrag.value || clipReorder.isPending,
+)
 const displayedRange = computed(() => trimDraft.value ?? {
   start: trimStart.value,
   end: trimEnd.value,
@@ -125,26 +162,62 @@ const redoStack=ref<EditorChange[]>([])
 const canUndo=computed(()=>{
   return (
     isMediaReady.value &&
-    !trimDrag.value &&
+    !isTimelineInteracting.value &&
     undoStack.value.length > 0
   )
 })
 const canRedo=computed(()=>{
     return (
     isMediaReady.value &&
-    !trimDrag.value &&
+    !isTimelineInteracting.value &&
     redoStack.value.length > 0
   )
 })
 
+// 当前选中片段在数组中的位置。
+// 没有找到时，findIndex返回-1。
+const selectedClipIndex = computed(() => {
+  return editorState.value.clips.findIndex(
+    clip => clip.id === editorState.value.selectedClipId,
+  )
+})
 
+// 不是第一段时，才可以前移。
+const canMoveClipEarlier = computed(() => {
+  return (
+    isMediaReady.value &&
+    !isTimelineInteracting.value &&
+    selectedClipIndex.value > 0
+  )
+})
+
+// 存在选中片段，并且不是最后一段时，才可以后移。
+const canMoveClipLater = computed(() => {
+  const index = selectedClipIndex.value
+
+  return (
+    isMediaReady.value &&
+    !isTimelineInteracting.value &&
+    index >= 0 &&
+    index < editorState.value.clips.length - 1
+  )
+})
 
 
 // 播放状态与裁剪数据分开：停止预览不会清空用户选好的范围。
 const isPreviewing = ref(false)
 // 播放约束与正式裁剪分离，AI建议可以试听，但不能先改正式数据再假装“只是预览”。
 const activePreviewRange = shallowRef<TrimRange | null>(null)
-const previewSource = ref<'selection' | 'agent' | null>(null)
+const previewSource = ref<
+  'selection' | 'agent' | 'project' | null
+>(null)
+
+// 本次播放的片段快照与当前索引。
+// 这是播放状态，不是编辑内容，不进入撤销历史。
+const projectPreview = shallowRef<{
+  clips: VideoClip[]
+  index: number
+} | null>(null)
 const previewError = ref('')
 let previewFrameId: number | null = null
 // play()是异步的；用编号避免上一次播放的失败覆盖新一次预览。
@@ -159,7 +232,7 @@ const trimAgent = reactive(useTrimAgent({
     taskId: taskId.value, assetId: assetId.value, duration: totalDuration.value,
     revision: editRevision.value, range: { start: trimStart.value, end: trimEnd.value },
   } : null,
-  isDragging: () => !!trimDrag.value,
+  isDragging: () => isTimelineInteracting.value,
   applyRange: range => {
     videoElement.value?.pause()
     return setTrimRange(range.start, range.end)
@@ -315,6 +388,8 @@ watch(
     trimAgent.reset()
     stopRangePreview()
     clearTrimDrag()
+    // 切任务不一定卸载页面，旧排序手势也必须结束。
+    clipReorder.cancel()
     videoElement.value?.pause()
 
     isLoading.value = true
@@ -371,6 +446,7 @@ onBeforeUnmount(() => {
   // 离开编辑器后不再检查播放位置，也不让旧play()结果修改页面状态。
   stopRangePreview()
   clearTrimDrag()
+  clipReorder.cancel()
 })
 
 // 读取视频文件的真实时长
@@ -379,6 +455,7 @@ function handleLoadedMetadata() {
   stopRangePreview()
   isMediaReady.value = false
   clearTrimDrag()
+  clipReorder.cancel()
   const video = videoElement.value
 
   if (!video) {
@@ -465,7 +542,7 @@ function setTrimRange(start: number, end: number) {
   const clip = selectedClip.value
 
   // 没有准备好、正在拖动，或者没有选中片段时，不接受正式修改。
-  if (!isMediaReady.value || trimDrag.value || !clip) {
+  if (!isMediaReady.value || isTimelineInteracting.value || !clip) {
     return false
   }
 
@@ -531,7 +608,7 @@ function splitSelectedClip() {
   const clip = selectedClip.value
 
   // 函数内部也要检查，不能只依赖按钮disabled。
-  if (!video || !isMediaReady.value || trimDrag.value || !clip) {
+  if (!video || !isMediaReady.value || isTimelineInteracting.value || !clip) {
     return
   }
 
@@ -594,9 +671,61 @@ function splitSelectedClip() {
   commitEditorChange(nextState)
 }
 
+// targetIndex是移动后的最终位置。
+function moveClipTo(clipId: string, targetIndex: number) {
+  const video = videoElement.value
+
+  if (
+    !video ||
+    !isMediaReady.value ||
+    isTimelineInteracting.value
+  ) {
+    return
+  }
+
+  const index = editorState.value.clips.findIndex(
+    clip => clip.id === clipId,
+  )
+
+  if (
+    index < 0 ||
+    !Number.isInteger(targetIndex) ||
+    targetIndex < 0 ||
+    targetIndex >= editorState.value.clips.length ||
+    index === targetIndex
+  ) {
+    return
+  }
+
+  const nextState = copyEditorState(editorState.value)
+  const clip = nextState.clips[index]
+
+  if (!clip) return
+
+  nextState.clips.splice(index, 1)
+  nextState.clips.splice(targetIndex, 0, clip)
+
+  video.pause()
+  currentTime.value = video.currentTime
+
+  trimError.value = ''
+  previewError.value = ''
+
+  // 按钮移动和拖拽排序，共用历史提交。
+  commitEditorChange(nextState)
+}
+
+// 原按钮不变，只负责计算要移动到哪里。
+function moveSelectedClip(direction: -1 | 1) {
+  const id = editorState.value.selectedClipId
+  if (!id) return
+
+  moveClipTo(id, selectedClipIndex.value + direction)
+}
+
 // 片段选择函数
 function selectClip(clipId: string) {
-  if (!isMediaReady.value || trimDrag.value) return
+  if (!isMediaReady.value || isTimelineInteracting.value) return
 
   const clip = editorState.value.clips.find(item => item.id === clipId)
   const video = videoElement.value
@@ -660,7 +789,7 @@ function redoTrim() {
 
 function setTrimStart() {
   const video = videoElement.value
-  if (!video || !isMediaReady.value || trimDrag.value) {
+  if (!video || !isMediaReady.value || isTimelineInteracting.value) {
     return
   }
 
@@ -672,7 +801,7 @@ function setTrimStart() {
 
 function setTrimEnd() {
   const video = videoElement.value
-  if (!video || !isMediaReady.value || trimDrag.value) {
+  if (!video || !isMediaReady.value || isTimelineInteracting.value) {
     return
   }
 
@@ -691,7 +820,7 @@ function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
   const handle = event.currentTarget//获取当前的button，会区分左还是右
   const width = timelineElement.value?.getBoundingClientRect().width ?? 0
   // 只接受主指针的左键；第二根手指不能接管正在进行的拖动。
-  if (!video || !isMediaReady.value || trimDrag.value ||
+  if (!video || !isMediaReady.value || isTimelineInteracting.value ||
     event.button !== 0 || !event.isPrimary || width <= 0 ||
     !(handle instanceof HTMLElement)) return
 
@@ -803,6 +932,7 @@ function stopRangePreview() {
   isPreviewing.value = false
   activePreviewRange.value = null
   previewSource.value = null
+  projectPreview.value = null
   previewRequestId++
 
   if (previewFrameId !== null) {
@@ -815,6 +945,70 @@ function stopRangePreview() {
     videoElement.value?.pause()
   }
 }
+// 每次点击都从成片开头播放，暂不做暂停后续播。
+function previewProject() {
+  if (!isMediaReady.value || isTimelineInteracting.value || isPreviewing.value) return
+
+  const clips = editorState.value.clips.map(clip => ({ ...clip }))
+  if (!clips.length) return
+
+  // 当前只支持同一个资产拆出的多个片段。
+  if (clips.some(clip =>
+    clip.assetId !== assetId.value ||
+    !isValidTrimRange(
+      { start: clip.sourceStart, end: clip.sourceEnd },
+      totalDuration.value,
+    )
+  )) {
+    previewError.value = '当前成片包含无法预览的片段'
+    return
+  }
+
+  stopRangePreview()
+  previewError.value = ''
+  projectPreview.value = { clips, index: 0 }
+  previewSource.value = 'project'
+  isPreviewing.value = true
+
+  // playProjectClip在首次await前就会设置好播放范围。
+  void playProjectClip(0)
+  checkPreviewFrame()
+}
+
+// 切换到指定片段，并从它的素材起点播放。
+async function playProjectClip(index: number) {
+  const sequence = projectPreview.value
+  const video = videoElement.value
+  const clip = sequence?.clips[index]
+
+  if (!sequence || !clip || !video || previewSource.value !== 'project') return
+
+  // 先更新范围，再定位，避免媒体事件继续使用上一段的范围。
+  projectPreview.value = { ...sequence, index }
+  activePreviewRange.value = {
+    start: clip.sourceStart,
+    end: clip.sourceEnd,
+  }
+
+  if (editorState.value.selectedClipId !== clip.id) {
+    trimAgent.reset()
+    editorState.value.selectedClipId = clip.id
+  }
+
+  const requestId = ++previewRequestId
+
+  try {
+    video.currentTime = clip.sourceStart
+    currentTime.value = video.currentTime
+    await video.play()
+  } catch {
+    // 旧播放请求的失败不能中断新一次预览。
+    if (requestId !== previewRequestId) return
+
+    stopRangePreview()
+    previewError.value = '成片预览未能继续，请重新点击预览'
+  }
+}
 
 async function previewTrimRange() {
   if (isPreviewing.value) return
@@ -823,7 +1017,7 @@ async function previewTrimRange() {
 
 async function playRange(range: TrimRange, source: 'selection' | 'agent') {
   const video = videoElement.value
-  if (!video || !isMediaReady.value || trimDrag.value || !isValidTrimRange(range, totalDuration.value)) return
+  if (!video || !isMediaReady.value || isTimelineInteracting.value || !isValidTrimRange(range, totalDuration.value)) return
 
   stopRangePreview()
   previewError.value = ''
@@ -856,35 +1050,79 @@ function checkPreviewFrame() {
   }
 }
 
-// 当视频播放进度变化时触发，同步当前播放位置
-function handleTimeUpdate() {
+function handleVideoPause() {
   const video = videoElement.value
 
-  if (!video) {
+  if (
+    previewSource.value === 'project' &&
+    video &&
+    (video.ended || !video.paused)
+  ) {
+    // 原文件结束产生的pause交给ended处理。
+    // 已经恢复播放时，也忽略晚到的旧pause事件。
     return
   }
 
-  // 播放约束来自本次预览快照，可以是正式范围，也可以是尚未应用的AI建议。
+  stopRangePreview()
+}
+
+function handleVideoEnded() {
+  if (previewSource.value === 'project') {
+    // 原文件末尾不一定是最后一个编辑片段。
+    // 但晚到的旧ended事件不能再次切段。
+    if (videoElement.value?.ended) {
+      handleTimeUpdate()
+    }
+    return
+  }
+
+  stopRangePreview()
+}
+
+// 当视频播放进度变化时触发，同步当前播放位置
+function handleTimeUpdate() {
+  const video = videoElement.value
+  if (!video) return
+
   const range = activePreviewRange.value
+
   if (isPreviewing.value && range) {
-    // 如果video的当前的时间超出了裁剪区域的终点，
+    // 定位尚未完成时，不对过渡中的媒体状态重复切段。
+    if (previewSource.value === 'project' && video.seeking) {
+      currentTime.value = video.currentTime
+      return
+    }
+
     if (video.currentTime >= range.end) {
+      const sequence = projectPreview.value
+      const nextIndex = (sequence?.index ?? -1) + 1
+
+      if (
+        previewSource.value === 'project' &&
+        sequence &&
+        nextIndex < sequence.clips.length
+      ) {
+        // 例如A为源0～2，B为源3～5：
+        // A结束就跳到源3，不播放裁掉的2～3秒。
+        void playProjectClip(nextIndex)
+        return
+      }
+
+      // 单区间预览，或成片最后一段：保持原来的停止行为。
       stopRangePreview()
-      // 媒体事件可能稍晚才触发，将画面和播放头校正回选定终点。
       video.currentTime = range.end
     } else if (video.currentTime < range.start - mediaTimeTolerance) {
-      // 区间预览中拖动原生进度条时，也不能跑到起点之前。
-      // 仅在明显越界时重新定位；微小精度差不能再次触发seeking形成循环。
       video.currentTime = range.start
     }
   }
+
   currentTime.value = video.currentTime
 }
 
 // 添加点击定位函数
 function handleTimelineClick(event: MouseEvent) {
   // 拖拽松手可能额外触发click，不能误执行定位。
-  if (trimDrag.value || suppressTimelineClick) {
+  if (isTimelineInteracting.value || suppressTimelineClick) {
     suppressTimelineClick = false
     return
   }
@@ -947,6 +1185,7 @@ function handleTimelineClick(event: MouseEvent) {
 function handleVideoError() {
   trimAgent.reset()
   clearTrimDrag()
+  clipReorder.cancel()
   stopRangePreview()
   isMediaReady.value = false
   videoError.value = '视频加载失败，文件可能不存在或格式不受支持'
@@ -976,8 +1215,8 @@ function backToCreate() {
           <label for="trim-instruction">描述裁剪要求</label>
           <textarea id="trim-instruction" v-model="trimAgent.instruction" rows="4" maxlength="1000"
             placeholder="例如：只保留第1到第4秒，不要重新生成"
-            :disabled="!isMediaReady || !!trimDrag"></textarea>
-          <button type="submit" :disabled="!isMediaReady || !!trimDrag || trimAgent.isPlanning || !trimAgent.instruction.trim()">
+            :disabled="!isMediaReady || isTimelineInteracting"></textarea>
+          <button type="submit" :disabled="!isMediaReady || isTimelineInteracting || trimAgent.isPlanning || !trimAgent.instruction.trim()">
             {{ trimAgent.isPlanning ? '正在整理建议……' : '请求裁剪建议' }}
           </button>
           <p class="trim-note">请求会调用文本模型；只有点击“应用建议”才修改范围。</p>
@@ -1026,12 +1265,12 @@ function backToCreate() {
             :src="videoSrc"
             class="preview-video"
             preload="metadata"
-            :controls="!trimDrag"
+            :controls="!isTimelineInteracting && previewSource !== 'project'"
             @loadedmetadata="handleLoadedMetadata"
             @timeupdate="handleTimeUpdate"
             @seeking="handleTimeUpdate"
-            @pause="stopRangePreview"
-            @ended="stopRangePreview"
+            @pause="handleVideoPause"
+            @ended="handleVideoEnded"
             @error="handleVideoError"
           ></video>
 
@@ -1066,34 +1305,65 @@ function backToCreate() {
 
           <div class="trim-actions">
 
-            <button type="button" :disabled="!!trimDrag" @click="setTrimStart">
+            <button type="button" :disabled="isTimelineInteracting" @click="setTrimStart">
               将当前位置设为起点
             </button>
-            <button type="button" :disabled="!!trimDrag" @click="setTrimEnd">
+            <button type="button" :disabled="isTimelineInteracting" @click="setTrimEnd">
               将当前位置设为终点
             </button>
-            <button type="button" :disabled="!!trimDrag" @click="resetTrim">
+            <button type="button" :disabled="isTimelineInteracting" @click="resetTrim">
               恢复完整范围
             </button>
             <button
               type="button"
-              :disabled="!!trimDrag || !selectedClip"
+              :disabled="isTimelineInteracting || !selectedClip"
               @click="splitSelectedClip"
             >
               分割
             </button>
+            <button
+              type="button"
+              :disabled="!canMoveClipEarlier"
+              @click="moveSelectedClip(-1)"
+            >
+              前移
+            </button>
+
+            <button
+              type="button"
+              :disabled="!canMoveClipLater"
+              @click="moveSelectedClip(1)"
+            >
+              后移
+            </button>
             <button type="button" :disabled="!canUndo" @click="undoTrim">撤销编辑</button>
             <button type="button" :disabled="!canRedo" @click="redoTrim">重做编辑</button>
-            <button v-if="!isPreviewing" type="button" :disabled="!!trimDrag" @click="previewTrimRange">
-              预览所选区间
-            </button>
+            <template v-if="!isPreviewing">
+              <button
+                type="button"
+                :disabled="isTimelineInteracting"
+                @click="previewTrimRange"
+              >
+                预览所选区间
+              </button>
+
+              <button
+                type="button"
+                :disabled="isTimelineInteracting || !editorState.clips.length"
+                @click="previewProject"
+              >
+                预览成片
+              </button>
+            </template>
+
             <button v-else type="button" @click="stopRangePreview">
-              停止区间预览
+              {{ previewSource === 'project' ? '停止成片预览' : '停止区间预览' }}
             </button>
           </div>
 
           <p v-if="trimError" class="trim-error">{{ trimError }}</p>
           <p v-if="previewError" class="trim-error">{{ previewError }}</p>
+          <p v-if="clipReorder.error" class="trim-error">{{ clipReorder.error }}</p>
           <p v-if="isPreviewing && previewSource === 'agent'" class="trim-note">正在预览 AI 建议区间，正式裁剪范围未改变。</p>
           <p v-if="trimDrag" class="trim-note">正在预览调整，松手确认，按 Esc 取消。</p>
           <p class="trim-note">
@@ -1116,7 +1386,7 @@ function backToCreate() {
           type="button"
           class="clip-item"
           :class="{ 'is-selected': clip.id === editorState.selectedClipId }"
-          :disabled="!!trimDrag"
+          :disabled="isTimelineInteracting"
           @click="selectClip(clip.id)"
         >
           片段 {{ index + 1 }}：
@@ -1143,14 +1413,18 @@ function backToCreate() {
           </span>
         </div>
 
-        <!-- 刻度仍对应原素材时间；蓝色部分表示要保留的区间，不改变原文件。 -->
+        <!-- 按成片时间绘制；源范围仍保留在片段数据中，不修改原文件。 -->
         <div class="video-track">
           <div
             v-for="(clip, index) in timelineClips"
             :key="clip.id"
             class="video-clip"
-            :class="{ 'is-selected': clip.isSelected }"
+            :class="{
+              'is-selected': clip.isSelected,
+              'is-reordering': clipReorder.draggedClipId === clip.id,
+            }"
             :style="clip.style"
+            @pointerdown="clipReorder.start($event, clip.id)"
           >
             <!--
               外层对应完整的时间范围。
@@ -1189,6 +1463,12 @@ function backToCreate() {
               >│</button>
             </div>
           </div>
+          <!-- 插入线不占时间，拖动中不改变正式片段顺序。 -->
+          <div
+            v-if="clipReorder.markerPercent !== null"
+            class="clip-insert-marker"
+            :style="{ left: clipReorder.markerPercent + '%' }"
+          ></div>
         </div>
 
         <!-- 播放头 -->
@@ -1352,6 +1632,7 @@ function backToCreate() {
   padding: 0;
   background: transparent;
   cursor: pointer;
+  touch-action: none;
 }
 /* 内层：负责绘制背景，左右留出视觉缝隙。 */
 .clip-surface {
@@ -1363,6 +1644,22 @@ function backToCreate() {
   border-radius: 6px;
   background: #e2e8f0;
   color: #475569;
+  cursor: grab;
+}
+.video-clip.is-reordering .clip-surface {
+  opacity: 0.55;
+  cursor: grabbing;
+}
+
+.clip-insert-marker {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  background: #10b981;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 5;
 }
 .video-clip.is-selected .clip-surface {
   background: #dbeafe;
