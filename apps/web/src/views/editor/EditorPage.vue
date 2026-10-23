@@ -1,246 +1,3 @@
-<template>
-  <div class="editor-page">
-    <header class="editor-header">
-      <button type="button" @click="backToCreate">
-        返回创作
-      </button>
-      <span>未命名项目</span>
-      <button type="button">
-        导出
-      </button>
-    </header>
-    <div class="editor-workspace">
-      <aside class="material-panel">
-        <h3>Agent 裁剪助手</h3>
-        <p class="trim-note">只调整当前视频的保留范围，不重新生成、不修改原文件。建议与编辑结果暂不跨刷新保存。</p>
-        <form class="agent-trim-form" @submit.prevent="trimAgent.propose">
-          <label for="trim-instruction">描述裁剪要求</label>
-          <textarea id="trim-instruction" v-model="trimAgent.instruction" rows="4" maxlength="1000"
-            placeholder="例如：只保留第1到第4秒，不要重新生成"
-            :disabled="!isMediaReady || !!trimDrag"></textarea>
-          <button type="submit" :disabled="!isMediaReady || !!trimDrag || trimAgent.isPlanning || !trimAgent.instruction.trim()">
-            {{ trimAgent.isPlanning ? '正在整理建议……' : '请求裁剪建议' }}
-          </button>
-          <p class="trim-note">请求会调用文本模型；只有点击“应用建议”才修改范围。</p>
-        </form>
-        <p v-if="trimAgent.error" class="trim-error">{{ trimAgent.error }}</p>
-        <p v-if="trimAgent.message" class="agent-trim-message">{{ trimAgent.message }}</p>
-        <section v-if="trimAgent.pending" class="agent-trim-proposal">
-          <h4>裁剪建议</h4>
-          <p>原范围：{{ trimAgent.pending.snapshot.range.start.toFixed(2) }} ～ {{ trimAgent.pending.snapshot.range.end.toFixed(2) }} 秒</p>
-          <p>建议范围：{{ trimAgent.pending.proposal.range.start.toFixed(2) }} ～ {{ trimAgent.pending.proposal.range.end.toFixed(2) }} 秒</p>
-          <template v-if="trimAgent.pending.status === 'pending'">
-            <p v-if="trimAgent.isStale" class="trim-error">编辑状态已变化，旧建议已过期，请重新请求。</p>
-            <p v-else class="trim-note">尚未应用，预览不会改正式范围或增加撤销记录。</p>
-            <div class="agent-trim-actions">
-              <button type="button" :disabled="!trimAgent.canUseProposal" @click="trimAgent.preview">预览建议区间</button>
-              <button type="button" :disabled="!trimAgent.canUseProposal" @click="trimAgent.apply">应用建议</button>
-              <button type="button" @click="trimAgent.discard">放弃建议</button>
-            </div>
-          </template>
-          <p v-else-if="trimAgent.pending.status === 'discarded'" class="trim-note">已放弃，正式范围未因这条建议改变。</p>
-          <template v-else>
-            <p class="trim-note">这条建议已处理；如范围发生改变，可通过“撤销编辑”恢复。</p>
-            <p v-if="trimAgent.hasEditedAfterApply" class="trim-note">此后范围已发生变化（可能已撤销）；以下只记录那次应用的结果。</p>
-          </template>
-          <p v-if="trimAgent.isSummarizing" class="trim-note">正在根据本次执行回执整理说明……</p>
-          <p v-if="trimAgent.summary" class="agent-trim-message">{{ trimAgent.summary }}</p>
-          <p v-if="trimAgent.summaryError" class="trim-error">{{ trimAgent.summaryError }}</p>
-        </section>
-      </aside>
-      <main class="preview-panel">
-        <p v-if="isLoading">
-          正在读取视频信息...
-        </p>
-
-        <p v-else-if="loadError">
-          {{ loadError }}
-        </p>
-
-        <p v-else-if="videoError">
-          {{ videoError }}
-        </p>
-
-        <template v-else-if="videoSrc">
-          <video
-            ref="videoElement"
-            :src="videoSrc"
-            class="preview-video"
-            preload="metadata"
-            :controls="!trimDrag"
-            @loadedmetadata="handleLoadedMetadata"
-            @timeupdate="handleTimeUpdate"
-            @seeking="handleTimeUpdate"
-            @pause="stopRangePreview"
-            @ended="stopRangePreview"
-            @error="handleVideoError"
-          ></video>
-
-          <p v-if="!isMediaReady" class="preview-time">
-            正在读取视频时长...
-          </p>
-
-          <p v-else class="preview-time">
-            {{ currentTime.toFixed(1) }} 秒
-            /
-            {{ totalDuration.toFixed(1) }} 秒
-          </p>
-        </template>
-
-        <p v-else>
-          暂未找到可播放的视频
-        </p>
-      </main>
-      <aside class="property-panel">
-        <h3>裁剪范围</h3>
-
-        <template v-if="isMediaReady">
-          <p>起点：{{ displayedRange.start.toFixed(2) }} 秒</p>
-          <p>终点：{{ displayedRange.end.toFixed(2) }} 秒</p>
-          <p>保留时长：{{ clipDuration.toFixed(2) }} 秒</p>
-
-          <div class="trim-actions">
-
-            <button type="button" :disabled="!!trimDrag" @click="setTrimStart">
-              将当前位置设为起点
-            </button>
-            <button type="button" :disabled="!!trimDrag" @click="setTrimEnd">
-              将当前位置设为终点
-            </button>
-            <button type="button" :disabled="!!trimDrag" @click="resetTrim">
-              恢复完整范围
-            </button>
-            <button
-              type="button"
-              :disabled="!!trimDrag || !selectedClip"
-              @click="splitSelectedClip"
-            >
-              分割
-            </button>
-            <button type="button" :disabled="!canUndo" @click="undoTrim">撤销编辑</button>
-            <button type="button" :disabled="!canRedo" @click="redoTrim">重做编辑</button>
-            <button v-if="!isPreviewing" type="button" :disabled="!!trimDrag" @click="previewTrimRange">
-              预览所选区间
-            </button>
-            <button v-else type="button" @click="stopRangePreview">
-              停止区间预览
-            </button>
-          </div>
-
-          <p v-if="trimError" class="trim-error">{{ trimError }}</p>
-          <p v-if="previewError" class="trim-error">{{ previewError }}</p>
-          <p v-if="isPreviewing && previewSource === 'agent'" class="trim-note">正在预览 AI 建议区间，正式裁剪范围未改变。</p>
-          <p v-if="trimDrag" class="trim-note">正在预览调整，松手确认，按 Esc 取消。</p>
-          <p class="trim-note">
-            区间预览从起点播放，到终点自动停止。停止后可用原生播放器查看完整素材；刷新后范围会重置，原文件不变。
-          </p>
-        </template>
-
-        <p v-else>视频就绪后可以设置裁剪范围</p>
-      </aside>
-    </div>
-    <section class="timeline-panel">
-      <div class="timeline-header">
-        <span>片段列表与素材定位</span>
-        <span>下方显示选中片段；刻度对应原视频时间</span>
-      </div>
-      <div v-if="isMediaReady" class="clip-list">
-        <button
-          v-for="(clip, index) in editorState.clips"
-          :key="clip.id"
-          type="button"
-          class="clip-item"
-          :class="{ 'is-selected': clip.id === editorState.selectedClipId }"
-          :disabled="!!trimDrag"
-          @click="selectClip(clip.id)"
-        >
-          片段 {{ index + 1 }}：
-          {{ clip.sourceStart.toFixed(2) }}～
-          {{ clip.sourceEnd.toFixed(2) }} 秒
-        </button>
-      </div>
-      <div
-        v-if="isMediaReady"
-        ref="timelineElement"
-        class="timeline-body"
-        @pointerdown="suppressTimelineClick = false"
-        @click="handleTimelineClick"
-      >
-        <!-- 时间刻度 -->
-        <div class="timeline-ruler">
-          <span
-            v-for="mark in timelineMarks"
-            :key="mark.position"
-            class="timeline-mark"
-            :style="{ left: mark.position + '%' }"
-          >
-            {{ mark.time.toFixed(1) }}s
-          </span>
-        </div>
-
-        <!-- 刻度仍对应原素材时间；蓝色部分表示要保留的区间，不改变原文件。 -->
-        <div class="video-track">
-          <div
-            v-for="(clip, index) in timelineClips"
-            :key="clip.id"
-            class="video-clip"
-            :class="{ 'is-selected': clip.isSelected }"
-            :style="clip.style"
-            @click="selectClip(clip.id)"
-          >
-            <!--
-              外层对应完整的时间范围。
-              内层稍微向两侧缩进，只产生视觉缝隙，不改变时间数据。
-            -->
-            <div class="clip-surface">
-              <!-- 只给选中片段显示手柄，避免相邻切点堆叠多个手柄。 -->
-              <button
-                v-if="clip.isSelected"
-                class="trim-handle trim-handle-start"
-                type="button"
-                title="拖动起点"
-                @pointerdown.stop.prevent="startTrimDrag($event, 'start')"
-                @pointermove="updateTrimDrag"
-                @pointerup="finishTrimDrag"
-                @pointercancel="cancelTrimDrag"
-                @lostpointercapture="cancelTrimDrag"
-                @click.stop
-              >│</button>
-
-              <span class="clip-label">
-                片段 {{ index + 1 }} · {{ clip.duration.toFixed(2) }} 秒
-              </span>
-
-              <button
-                v-if="clip.isSelected"
-                class="trim-handle trim-handle-end"
-                type="button"
-                title="拖动终点"
-                @pointerdown.stop.prevent="startTrimDrag($event, 'end')"
-                @pointermove="updateTrimDrag"
-                @pointerup="finishTrimDrag"
-                @pointercancel="cancelTrimDrag"
-                @lostpointercapture="cancelTrimDrag"
-                @click.stop
-              >│</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 播放头 -->
-        <div
-          class="timeline-playhead"
-          :style="{ left: playheadPercent + '%' }"
-        ></div>
-      </div>
-
-      <p v-else class="timeline-empty">
-        视频就绪后显示时间线
-      </p>
-    </section>
-  </div>
-</template>
-
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
@@ -248,6 +5,11 @@ import { getVideoTask } from '@/shared/api/videoTasks'
 import { getAssetFileUrl } from '@/shared/api/assets'
 import { isValidTrimRange } from '@/shared/api/editorAgent'
 import { useTrimAgent } from './useTrimAgent'
+import {
+  buildProjectClips,
+  locateProjectTime,
+  getProjectTime,
+} from './projectTimeline'
 
 const router = useRouter()
 const route = useRoute()
@@ -334,6 +96,10 @@ type TrimDrag = {
   handle: HTMLElement
   startX: number
   timelineWidth: number
+  // 按下时，这条时间轴表示多少秒。
+  // 拖动过程中固定比例，避免手柄移动忽快忽慢。
+  // 原视频可能5秒，但成片只剩3秒。同样移动100像素，应该按照当前成片轴换算，而不是始终按照原视频5秒换算。
+  axisDuration: number
   originalRange: TrimRange
   originalTime: number
 }
@@ -404,19 +170,37 @@ const trimAgent = reactive(useTrimAgent({
 
 const clipDuration = computed(() => displayedRange.value.end - displayedRange.value.start)
 
-// 页面绘制用的数据，不是另一份正式编辑状态。
-// 正式数据仍然只保存在editorState中。
+// 正式成片布局，由正式片段数据计算。
+// 不保存另一份可修改的项目位置，避免两套数据不同步。
+const projectClips = computed(() => {
+  return buildProjectClips(editorState.value.clips)
+})
+
+// 成片总时长，等于所有保留片段的时长之和。
+const projectDuration = computed(() => {
+  const clips = projectClips.value
+  return clips[clips.length - 1]?.projectEnd ?? 0
+})
+
+// 拖动时使用按下瞬间的比例。
+// 正常状态使用最新成片总时长。
+const timelineAxisDuration = computed(() => {
+  return trimDrag.value?.axisDuration ?? projectDuration.value
+})
+// 把片段转换为可绘制的数据
 const timelineClips = computed(() => {
-  const duration = totalDuration.value
+  const axis = timelineAxisDuration.value
 
-  if (duration <= 0) return []
+  if (axis <= 0) return []
 
-  return editorState.value.clips.map(clip => {
+  // 当前选中 B，则：
+// - A：isSelected = false。
+// - B：isSelected = true。
+
+  return projectClips.value.map(clip => {
     const isSelected =
       clip.id === editorState.value.selectedClipId
-
-    // 拖拽时，只有选中片段显示草稿范围。
-    // 其他片段继续显示正式数据，不能跟着一起变化。
+// 只有正在被操作的选中片段，才使用草稿；其他片段继续显示正式数据。
     const range =
       isSelected && trimDraft.value
         ? trimDraft.value
@@ -425,93 +209,162 @@ const timelineClips = computed(() => {
             end: clip.sourceEnd,
           }
 
+    // 正常状态：range.start等于sourceStart，
+    // 所以绘制起点就是projectStart。
+    //
+    // 拖动状态：只移动当前片段的草稿边缘，
+    // 其他片段暂时不动；松手提交后再重新紧邻排列。
+    const draftStart =
+      clip.projectStart + (range.start - clip.sourceStart)
+
     return {
       id: clip.id,
       isSelected,
       duration: range.end - range.start,
 
-      // 当前仍按原素材时间绘制。
-      // 例如5秒视频分成0～2秒、2～5秒：
-      // 第一段left=0%、width=40%；
-      // 第二段left=40%、width=60%。
       style: {
-        left: `${(range.start / duration) * 100}%`,
-        width: `${((range.end - range.start) / duration) * 100}%`,
+        left: `${draftStart / axis * 100}%`,
+        width: `${(range.end - range.start) / axis * 100}%`,
         zIndex: isSelected ? 2 : 1,
       },
     }
   })
 })
 
-// 将时间线分为4段，显示5个刻度
+// 刻度改为成片时间，不再是原素材时间。
 const timelineMarks = computed(() => {
-  const marks = []
-
-  for (let index = 0; index <= 4; index++) {
-    const ratio = index / 4
-
-    marks.push({
-      position: ratio * 100,
-      time: totalDuration.value * ratio,
-    })
-  }
-
-  return marks
+  return Array.from({ length: 5 }, (_, index) => ({
+    position: index / 4 * 100,
+    time: timelineAxisDuration.value * index / 4,
+  }))
 })
 
-// 播放头在时间线上的百分比位置
+// 当前播放器位置，对应成片的哪一秒。把播放器进度转换为成片进度
+const currentProjectTime = computed<number | null>(() => {
+  const clip = projectClips.value.find(
+    item => item.id === editorState.value.selectedClipId,
+  )
+
+  if (!clip || !Number.isFinite(currentTime.value)) {
+    return null
+  }
+// 获取本次使用的有效范围
+  const range = trimDraft.value ?? {
+    start: clip.sourceStart,
+    end: clip.sourceEnd,
+  }
+
+  // 原生播放器仍能查看完整素材。
+  // 如果正在查看当前片段之外的素材，
+  // 就不存在有效的“当前片段内成片位置”。查看片段之外的原视频时，不制造假的成片位置
+  if (
+    currentTime.value < range.start - mediaTimeTolerance ||
+    currentTime.value > range.end + mediaTimeTolerance
+  ) {
+    return null
+  }
+
+  if (trimDrag.value) {
+    // 拖动中沿用原位草稿的坐标，让播放头跟随裁剪边缘。
+    return (
+      clip.projectStart +
+      currentTime.value -
+      clip.sourceStart
+    )
+  }
+
+  return getProjectTime(
+    projectClips.value,
+    clip.id,
+    currentTime.value,
+  )
+})
+
+// 查看片段外的源视频时，不显示一个假的成片播放头。
+const showProjectPlayhead = computed(() => {
+  const time = currentProjectTime.value
+
+  return (
+    time !== null &&
+    time >= 0 &&
+    time <= timelineAxisDuration.value
+  )
+})
+// 把成片时间换算为播放头的屏幕位置
 const playheadPercent = computed(() => {
-  if (totalDuration.value <= 0) {
+  const axis = timelineAxisDuration.value
+
+  if (!showProjectPlayhead.value || axis <= 0) {
     return 0
   }
 
   const percent =
-    (currentTime.value / totalDuration.value) * 100
+    (currentProjectTime.value ?? 0) / axis * 100
 
-  // 限制在0%到100%，避免播放头跑出时间线
   return Math.max(0, Math.min(100, percent))
 })
+// 首次进入编辑器，以及路由中的任务ID变化时，加载对应视频。
+watch(
+  () => route.params.taskId,
+  async () => {
+    // 每次加载使用不同编号。
+    // 如果用户切换任务，旧请求即使晚回来，也不能覆盖新任务。
+    const number = ++loadNumber
 
-// 同一个路由组件切换任务时也重置。编号阻止旧任务的加载结果覆盖新素材。
-watch(() => route.params.taskId, async () => {
-  const number = ++loadNumber
-  trimAgent.reset()
-  stopRangePreview()
-  clearTrimDrag()
-  videoElement.value?.pause()
-  isLoading.value = true
-  isMediaReady.value = false
-  loadError.value = ''
-  videoError.value = ''
-  videoSrc.value = ''
-  assetId.value = ''
-  try {
-    const task = await getVideoTask(taskId.value)
-    if (number !== loadNumber) return
+    // 清理上一个任务的建议、预览和拖拽状态。
+    trimAgent.reset()
+    stopRangePreview()
+    clearTrimDrag()
+    videoElement.value?.pause()
 
-    if (task.status !== 'succeeded') {
-      loadError.value = '视频尚未生成成功，暂时不能进入编辑'
-      return
+    isLoading.value = true
+    isMediaReady.value = false
+    loadError.value = ''
+    videoError.value = ''
+    videoSrc.value = ''
+    assetId.value = ''
+
+    try {
+      // 查询本地任务，取得状态与已保存的资产ID。
+      const task = await getVideoTask(taskId.value)
+
+      // 请求期间已经切换任务或离开页面，忽略本次结果。
+      if (number !== loadNumber) return
+
+      if (task.status !== 'succeeded') {
+        loadError.value = '视频尚未生成成功，暂时不能进入编辑'
+        return
+      }
+
+      if (!task.assetId) {
+        loadError.value = '视频已生成，但尚未保存为资产，暂时不能编辑'
+        return
+      }
+
+      assetId.value = task.assetId
+
+      // 使用已保存的本地视频，不使用方舟临时地址。
+      // 地址赋值后，video元素才开始加载媒体。
+      videoSrc.value = getAssetFileUrl(task.assetId)
+    } catch (error) {
+      if (number !== loadNumber) return
+
+      loadError.value = '读取视频任务失败，请返回后重试'
+      console.error('读取编辑器视频失败', error)
+    } finally {
+      // 成功、失败或提前return，都需要结束本次加载。
+      // 但旧请求不能关闭新请求的加载提示。
+      if (number === loadNumber) {
+        isLoading.value = false
+      }
     }
-
-    // 生成成功不一定意味着文件已经保存成功
-    if (!task.assetId) {
-      loadError.value = '视频已生成，但尚未保存为资产，暂时不能编辑'
-      return
-    }
-
-    // 只播放本系统保存的视频，不使用临时地址兜底
-    assetId.value = task.assetId
-    videoSrc.value = getAssetFileUrl(task.assetId)
-  } catch (error) {
-    if (number !== loadNumber) return
-    loadError.value = '读取视频任务失败，请返回后重试'
-    console.error('读取编辑器视频失败', error)
-  } finally {
-    // 即使上面提前 return，也会执行 finally
-    if (number === loadNumber) isLoading.value = false
-  }
-}, { immediate: true })
+  },
+  {
+    // watch默认只响应变化。
+    // 加上immediate，首次打开页面也会执行一次。
+    immediate: true,
+  },
+)
 
 onBeforeUnmount(() => {
   loadNumber++
@@ -862,6 +715,8 @@ function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
     handle,
     startX: event.clientX,
     timelineWidth: width,
+    // 固定本次手势使用的时间比例。
+    axisDuration: projectDuration.value,
     originalRange: { start: trimStart.value, end: trimEnd.value },
     originalTime: video.currentTime,
   }
@@ -879,7 +734,10 @@ function updateTrimDrag(event: PointerEvent) {
 
   // 始终基于按下时的范围计算，避免多次move累加产生漂移。
   // 例如500px表示5秒：移动100px就对应1秒，不受按在手柄哪一点影响。
-  const deltaSeconds = (event.clientX - drag.startX) / drag.timelineWidth * totalDuration.value
+  const deltaSeconds =
+  (event.clientX - drag.startX) /
+  drag.timelineWidth *
+  drag.axisDuration
   const range = { ...drag.originalRange }
   if (drag.edge === 'start') {
     range.start = Math.max(0, Math.min(range.end - minimumClipDuration.value,
@@ -1025,15 +883,15 @@ function handleTimeUpdate() {
 
 // 添加点击定位函数
 function handleTimelineClick(event: MouseEvent) {
-  // 手势结束后浏览器可能再派发click，不能把裁剪松手误当成定位播放。
-  // 下一次真正按下时间线时，模板中的pointerdown会解除这次抑制。
+  // 拖拽松手可能额外触发click，不能误执行定位。
   if (trimDrag.value || suppressTimelineClick) {
     suppressTimelineClick = false
     return
   }
+
   const video = videoElement.value
   const timeline = timelineElement.value
-  // 视频还没准备好，或点击容器不可用时，不执行跳转
+
   if (
     !video ||
     !isMediaReady.value ||
@@ -1042,28 +900,45 @@ function handleTimelineClick(event: MouseEvent) {
     return
   }
 
-  // 获取时间线在浏览器窗口中的位置和宽度
   const rect = timeline.getBoundingClientRect()
 
-  if (rect.width <= 0) {
+  if (rect.width <= 0 || projectDuration.value <= 0) {
     return
   }
 
-  // 鼠标距离时间线左边缘的距离
-  const offsetX = event.clientX - rect.left
-
-  // 将点击位置换算为0到1之间的比例
+  // 浏览器坐标 → 时间线内部比例。
   const ratio = Math.max(
     0,
-    Math.min(1, offsetX / rect.width),
+    Math.min(1, (event.clientX - rect.left) / rect.width),
   )
 
-  const targetTime = ratio * totalDuration.value
+  // 先得到成片时间，再查找对应的片段和素材时间。
+  const target = locateProjectTime(
+    projectClips.value,
+    ratio * projectDuration.value,
+  )
 
-  // 修改真实视频的播放位置
-  video.currentTime = targetTime
+  // 当前仍只处理同一个视频资产拆出的多个片段。
+  if (!target || target.assetId !== assetId.value) {
+    return
+  }
 
-  // 立即更新界面，不必等待下一次timeupdate事件
+  // 新定位需要退出旧区间预览。
+  // 否则旧片段的预览限制可能把播放位置拉回去。
+  stopRangePreview()
+  video.pause()
+
+  if (editorState.value.selectedClipId !== target.clipId) {
+    trimAgent.reset()
+    editorState.value.selectedClipId = target.clipId
+  }
+
+  trimError.value = ''
+  previewError.value = ''
+
+  // 播放器接收素材时间，不是成片时间。
+  video.currentTime = target.sourceTime
+
   handleTimeUpdate()
 }
 
@@ -1081,6 +956,255 @@ function backToCreate() {
   void router.push('/create')
 }
 </script>
+
+<template>
+  <div class="editor-page">
+    <header class="editor-header">
+      <button type="button" @click="backToCreate">
+        返回创作
+      </button>
+      <span>未命名项目</span>
+      <button type="button">
+        导出
+      </button>
+    </header>
+    <div class="editor-workspace">
+      <aside class="material-panel">
+        <h3>Agent 裁剪助手</h3>
+        <p class="trim-note">只调整当前视频的保留范围，不重新生成、不修改原文件。建议与编辑结果暂不跨刷新保存。</p>
+        <form class="agent-trim-form" @submit.prevent="trimAgent.propose">
+          <label for="trim-instruction">描述裁剪要求</label>
+          <textarea id="trim-instruction" v-model="trimAgent.instruction" rows="4" maxlength="1000"
+            placeholder="例如：只保留第1到第4秒，不要重新生成"
+            :disabled="!isMediaReady || !!trimDrag"></textarea>
+          <button type="submit" :disabled="!isMediaReady || !!trimDrag || trimAgent.isPlanning || !trimAgent.instruction.trim()">
+            {{ trimAgent.isPlanning ? '正在整理建议……' : '请求裁剪建议' }}
+          </button>
+          <p class="trim-note">请求会调用文本模型；只有点击“应用建议”才修改范围。</p>
+        </form>
+        <p v-if="trimAgent.error" class="trim-error">{{ trimAgent.error }}</p>
+        <p v-if="trimAgent.message" class="agent-trim-message">{{ trimAgent.message }}</p>
+        <section v-if="trimAgent.pending" class="agent-trim-proposal">
+          <h4>裁剪建议</h4>
+          <p>原范围：{{ trimAgent.pending.snapshot.range.start.toFixed(2) }} ～ {{ trimAgent.pending.snapshot.range.end.toFixed(2) }} 秒</p>
+          <p>建议范围：{{ trimAgent.pending.proposal.range.start.toFixed(2) }} ～ {{ trimAgent.pending.proposal.range.end.toFixed(2) }} 秒</p>
+          <template v-if="trimAgent.pending.status === 'pending'">
+            <p v-if="trimAgent.isStale" class="trim-error">编辑状态已变化，旧建议已过期，请重新请求。</p>
+            <p v-else class="trim-note">尚未应用，预览不会改正式范围或增加撤销记录。</p>
+            <div class="agent-trim-actions">
+              <button type="button" :disabled="!trimAgent.canUseProposal" @click="trimAgent.preview">预览建议区间</button>
+              <button type="button" :disabled="!trimAgent.canUseProposal" @click="trimAgent.apply">应用建议</button>
+              <button type="button" @click="trimAgent.discard">放弃建议</button>
+            </div>
+          </template>
+          <p v-else-if="trimAgent.pending.status === 'discarded'" class="trim-note">已放弃，正式范围未因这条建议改变。</p>
+          <template v-else>
+            <p class="trim-note">这条建议已处理；如范围发生改变，可通过“撤销编辑”恢复。</p>
+            <p v-if="trimAgent.hasEditedAfterApply" class="trim-note">此后范围已发生变化（可能已撤销）；以下只记录那次应用的结果。</p>
+          </template>
+          <p v-if="trimAgent.isSummarizing" class="trim-note">正在根据本次执行回执整理说明……</p>
+          <p v-if="trimAgent.summary" class="agent-trim-message">{{ trimAgent.summary }}</p>
+          <p v-if="trimAgent.summaryError" class="trim-error">{{ trimAgent.summaryError }}</p>
+        </section>
+      </aside>
+      <main class="preview-panel">
+        <p v-if="isLoading">
+          正在读取视频信息...
+        </p>
+
+        <p v-else-if="loadError">
+          {{ loadError }}
+        </p>
+
+        <p v-else-if="videoError">
+          {{ videoError }}
+        </p>
+
+        <template v-else-if="videoSrc">
+          <video
+            ref="videoElement"
+            :src="videoSrc"
+            class="preview-video"
+            preload="metadata"
+            :controls="!trimDrag"
+            @loadedmetadata="handleLoadedMetadata"
+            @timeupdate="handleTimeUpdate"
+            @seeking="handleTimeUpdate"
+            @pause="stopRangePreview"
+            @ended="stopRangePreview"
+            @error="handleVideoError"
+          ></video>
+
+          <p v-if="!isMediaReady" class="preview-time">
+            正在读取视频时长...
+          </p>
+
+          <p v-else class="preview-time">
+            素材：
+            {{ currentTime.toFixed(1) }}
+            /
+            {{ totalDuration.toFixed(1) }} 秒；
+
+            成片定位：
+            {{ showProjectPlayhead ? currentProjectTime?.toFixed(1) : '—' }}
+            /
+            {{ projectDuration.toFixed(1) }} 秒
+          </p>
+        </template>
+
+        <p v-else>
+          暂未找到可播放的视频
+        </p>
+      </main>
+      <aside class="property-panel">
+        <h3>裁剪范围</h3>
+
+        <template v-if="isMediaReady">
+          <p>起点：{{ displayedRange.start.toFixed(2) }} 秒</p>
+          <p>终点：{{ displayedRange.end.toFixed(2) }} 秒</p>
+          <p>保留时长：{{ clipDuration.toFixed(2) }} 秒</p>
+
+          <div class="trim-actions">
+
+            <button type="button" :disabled="!!trimDrag" @click="setTrimStart">
+              将当前位置设为起点
+            </button>
+            <button type="button" :disabled="!!trimDrag" @click="setTrimEnd">
+              将当前位置设为终点
+            </button>
+            <button type="button" :disabled="!!trimDrag" @click="resetTrim">
+              恢复完整范围
+            </button>
+            <button
+              type="button"
+              :disabled="!!trimDrag || !selectedClip"
+              @click="splitSelectedClip"
+            >
+              分割
+            </button>
+            <button type="button" :disabled="!canUndo" @click="undoTrim">撤销编辑</button>
+            <button type="button" :disabled="!canRedo" @click="redoTrim">重做编辑</button>
+            <button v-if="!isPreviewing" type="button" :disabled="!!trimDrag" @click="previewTrimRange">
+              预览所选区间
+            </button>
+            <button v-else type="button" @click="stopRangePreview">
+              停止区间预览
+            </button>
+          </div>
+
+          <p v-if="trimError" class="trim-error">{{ trimError }}</p>
+          <p v-if="previewError" class="trim-error">{{ previewError }}</p>
+          <p v-if="isPreviewing && previewSource === 'agent'" class="trim-note">正在预览 AI 建议区间，正式裁剪范围未改变。</p>
+          <p v-if="trimDrag" class="trim-note">正在预览调整，松手确认，按 Esc 取消。</p>
+          <p class="trim-note">
+            区间预览从起点播放，到终点自动停止。停止后可用原生播放器查看完整素材；刷新后范围会重置，原文件不变。
+          </p>
+        </template>
+
+        <p v-else>视频就绪后可以设置裁剪范围</p>
+      </aside>
+    </div>
+    <section class="timeline-panel">
+      <div class="timeline-header">
+        <span>成片时间线</span>
+        <span>片段按顺序拼接；列表中的范围仍为原素材时间</span>
+      </div>
+      <div v-if="isMediaReady" class="clip-list">
+        <button
+          v-for="(clip, index) in editorState.clips"
+          :key="clip.id"
+          type="button"
+          class="clip-item"
+          :class="{ 'is-selected': clip.id === editorState.selectedClipId }"
+          :disabled="!!trimDrag"
+          @click="selectClip(clip.id)"
+        >
+          片段 {{ index + 1 }}：
+          {{ clip.sourceStart.toFixed(2) }}～
+          {{ clip.sourceEnd.toFixed(2) }} 秒
+        </button>
+      </div>
+      <div
+        v-if="isMediaReady"
+        ref="timelineElement"
+        class="timeline-body"
+        @pointerdown="suppressTimelineClick = false"
+        @click="handleTimelineClick"
+      >
+        <!-- 时间刻度 -->
+        <div class="timeline-ruler">
+          <span
+            v-for="mark in timelineMarks"
+            :key="mark.position"
+            class="timeline-mark"
+            :style="{ left: mark.position + '%' }"
+          >
+            {{ mark.time.toFixed(1) }}s
+          </span>
+        </div>
+
+        <!-- 刻度仍对应原素材时间；蓝色部分表示要保留的区间，不改变原文件。 -->
+        <div class="video-track">
+          <div
+            v-for="(clip, index) in timelineClips"
+            :key="clip.id"
+            class="video-clip"
+            :class="{ 'is-selected': clip.isSelected }"
+            :style="clip.style"
+          >
+            <!--
+              外层对应完整的时间范围。
+              内层稍微向两侧缩进，只产生视觉缝隙，不改变时间数据。
+            -->
+            <div class="clip-surface">
+              <!-- 只给选中片段显示手柄，避免相邻切点堆叠多个手柄。 -->
+              <button
+                v-if="clip.isSelected"
+                class="trim-handle trim-handle-start"
+                type="button"
+                title="拖动起点"
+                @pointerdown.stop.prevent="startTrimDrag($event, 'start')"
+                @pointermove="updateTrimDrag"
+                @pointerup="finishTrimDrag"
+                @pointercancel="cancelTrimDrag"
+                @lostpointercapture="cancelTrimDrag"
+                @click.stop
+              >│</button>
+
+              <span class="clip-label">
+                片段 {{ index + 1 }} · {{ clip.duration.toFixed(2) }} 秒
+              </span>
+
+              <button
+                v-if="clip.isSelected"
+                class="trim-handle trim-handle-end"
+                type="button"
+                title="拖动终点"
+                @pointerdown.stop.prevent="startTrimDrag($event, 'end')"
+                @pointermove="updateTrimDrag"
+                @pointerup="finishTrimDrag"
+                @pointercancel="cancelTrimDrag"
+                @lostpointercapture="cancelTrimDrag"
+                @click.stop
+              >│</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 播放头 -->
+        <div
+          v-if="showProjectPlayhead"
+          class="timeline-playhead"
+          :style="{ left: playheadPercent + '%' }"
+        ></div>
+      </div>
+
+      <p v-else class="timeline-empty">
+        视频就绪后显示时间线
+      </p>
+    </section>
+  </div>
+</template>
 
 <style scoped>
 .editor-page{
@@ -1215,6 +1339,8 @@ function backToCreate() {
   position: relative;
   height: 72px;
   padding: 0;
+    /* 原有样式保留，只增加这一行。 */
+  overflow: hidden;
 }
 
 /* 外层：严格对应时间范围，不用margin或gap挤动位置。 */
