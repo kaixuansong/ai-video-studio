@@ -27,6 +27,8 @@ const call = (
 });
 const fetchMock = vi.fn();
 const findUnique = vi.fn();
+const assetLookup = vi.fn();
+const projectLookup = vi.fn();
 let service: EditorAgentService;
 
 function streamReply(
@@ -93,7 +95,11 @@ beforeEach(() => {
     ARK_AGENT_MODEL: 'test-model',
   };
   service = new EditorAgentService(
-    { generationTask: { findUnique } } as unknown as PrismaService,
+    {
+      generationTask: { findUnique },
+      asset: { findUnique: assetLookup },
+      editorProject: { findUnique: projectLookup },
+    } as unknown as PrismaService,
     { get: (key: string) => config[key] } as ConfigService,
   );
   vi.stubGlobal('fetch', fetchMock);
@@ -101,6 +107,45 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('编辑器的受限裁剪工具', () => {
+  it('上传视频没有taskId也可以请求裁剪，不查询生成任务', async () => {
+    const { taskId: _taskId, ...uploaded } = snapshot;
+    assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });
+    fetchMock.mockResolvedValueOnce(streamReply(call()));
+    expect(
+      (
+        await service.propose({
+          instruction: input().instruction,
+          snapshot: uploaded,
+        })
+      ).proposal,
+    ).not.toBeNull();
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(assetLookup).toHaveBeenCalledWith({ where: { id: 'asset-1' } });
+  });
+  it('已保存项目按项目/资产校验，而不是要求生成任务', async () => {
+    const { taskId: _taskId, ...uploaded } = snapshot;
+    assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });
+    projectLookup.mockResolvedValue({ snapshot: { assetId: 'asset-1' } });
+    fetchMock.mockResolvedValueOnce(streamReply(call()));
+    await service.propose({
+      instruction: input().instruction,
+      snapshot: { ...uploaded, projectId: 'project-a' },
+    });
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(projectLookup).toHaveBeenCalledWith({ where: { id: 'project-a' } });
+  });
+  it('项目引用不匹配时不调用模型', async () => {
+    const { taskId: _taskId, ...uploaded } = snapshot;
+    assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });
+    projectLookup.mockResolvedValue({ snapshot: { assetId: 'other' } });
+    await expect(
+      service.propose({
+        instruction: input().instruction,
+        snapshot: { ...uploaded, projectId: 'project-a' },
+      }),
+    ).rejects.toThrow('不属于');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it('只向模型开放trim_video，完整参数校验后返回建议，不执行生成或写库', async () => {
     fetchMock.mockResolvedValueOnce(streamReply(call()));
     const reply = await service.propose(input());

@@ -34,6 +34,10 @@
           <span>资产</span>
         </RouterLink>
 
+        <RouterLink class="nav-link" exact-active-class="nav-link--active" to="/editor">
+          <svg class="nav-icon" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 14h16M9 14v5" /></svg>
+          <span>编辑</span>
+        </RouterLink>
       </nav>
 
       <div class="sidebar-footer">

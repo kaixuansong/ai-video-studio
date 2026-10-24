@@ -1,0 +1,61 @@
+import {
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service.js';
+import { parseProjectInput, type ProjectSnapshot } from './project-snapshot.js';
+
+@Injectable()
+export class ProjectsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  list() {
+    return this.prisma.editorProject.findMany({
+      select: { id: true, name: true, updatedAt: true },
+      orderBy: { updatedAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  async findOne(id: string) {
+    const project = await this.prisma.editorProject.findUnique({
+      where: { id },
+    });
+    if (!project) throw new NotFoundException('编辑项目不存在');
+    return project;
+  }
+
+  private async checkAsset(snapshot: ProjectSnapshot) {
+    if (!snapshot.assetId) return; // 空项目也是有效项目。
+    const asset = await this.prisma.asset.findUnique({
+      where: { id: snapshot.assetId },
+    });
+    if (!asset || asset.type !== 'video')
+      throw new BadRequestException('项目中的视频素材不存在');
+  }
+
+  async create(body: unknown) {
+    const input = parseProjectInput(body);
+    await this.checkAsset(input.snapshot);
+    return this.prisma.editorProject.create({ data: input });
+  }
+
+  async update(id: string, body: unknown) {
+    const input = parseProjectInput(body);
+    const version = (body as Record<string, unknown>).version;
+    if (!Number.isSafeInteger(version) || (version as number) < 1)
+      throw new BadRequestException('保存版本无效');
+    await this.checkAsset(input.snapshot);
+    // 比较与写入在同一条SQL中完成，防止旧标签页覆盖较新的保存。
+    const result = await this.prisma.editorProject.updateMany({
+      where: { id, version: version as number },
+      data: { ...input, version: { increment: 1 } },
+    });
+    if (result.count !== 1)
+      throw new ConflictException('项目已被更新或删除，请重新打开后再编辑');
+    // 返回本次写入的版本，不让并发保存后的再次读取冒充本次回执。
+    return { id, ...input, version: (version as number) + 1 };
+  }
+}

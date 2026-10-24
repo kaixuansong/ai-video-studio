@@ -56,6 +56,23 @@ export class EditorAgentService {
   }
 
   private async checkAsset(snapshot: EditorSnapshot) {
+    if (!snapshot.taskId || snapshot.projectId) {
+      // 独立编辑器只要求真实视频资产，不要求它来自生成。
+      const asset = await this.prisma.asset.findUnique({
+        where: { id: snapshot.assetId },
+      });
+      if (!asset || asset.type !== 'video')
+        throw new NotFoundException('没有可编辑的视频资产');
+      if (snapshot.projectId) {
+        const project = await this.prisma.editorProject.findUnique({
+          where: { id: snapshot.projectId },
+        });
+        const saved = project?.snapshot as { assetId?: string } | undefined;
+        if (saved?.assetId !== snapshot.assetId)
+          throw new NotFoundException('视频不属于当前编辑项目');
+      }
+      return;
+    }
     // 只读本地保存结果，不通过getVideoTask触发Provider查询或任何生成操作。
     const task = await this.prisma.generationTask.findUnique({
       where: { id: snapshot.taskId },

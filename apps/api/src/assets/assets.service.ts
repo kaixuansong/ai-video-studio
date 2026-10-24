@@ -1,130 +1,149 @@
 import {
   BadGatewayException,
   Injectable,
-  NotFoundException
-} from '@nestjs/common'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
-import { PrismaService } from '../prisma/prisma.service.js'
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
+import { mkdir, writeFile, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { PrismaService } from '../prisma/prisma.service.js';
 
 export type SaveGeneratedVideoInput = {
-  generationTaskId: string
-  sourceUrl: string
-  name: string
-  ratio: string
-  duration: number
-}
+  generationTaskId: string;
+  sourceUrl: string;
+  name: string;
+  ratio: string;
+  duration: number;
+};
 
 @Injectable()
 export class AssetsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async saveGeneratedVideo(
-    input: SaveGeneratedVideoInput,
-  ) {
-    // 同一个生成任务已经保存过，就不要重复下载
-    const existingAsset =
-      await this.prisma.asset.findUnique({
-        where: {
-          generationTaskId: input.generationTaskId,
+  async uploadVideo(file?: {
+    buffer: Buffer;
+    originalname: string;
+    size: number;
+  }) {
+    if (!file || !file.size || file.size > 100 * 1024 * 1024) {
+      throw new BadRequestException('请选择不超过100MB的MP4或WebM视频');
+    }
+    // 不信任扩展名/MIME。这里只识别容器签名，不声称已经解码验证内容。
+    const mp4 =
+      file.buffer.length >= 12 &&
+      file.buffer.toString('ascii', 4, 8) === 'ftyp';
+    const webm =
+      file.buffer.length >= 4 &&
+      file.buffer.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    if (!mp4 && !webm)
+      throw new BadRequestException('仅支持MP4或WebM容器，文件内容无效');
+    const storageKey = `videos/upload-${randomUUID()}.${mp4 ? 'mp4' : 'webm'}`;
+    const path = join(process.cwd(), 'storage', storageKey);
+    await mkdir(join(process.cwd(), 'storage', 'videos'), { recursive: true });
+    await writeFile(path, file.buffer);
+    try {
+      // generationTaskId留空：上传文件是资产，不是生成任务。
+      return await this.prisma.asset.create({
+        data: {
+          name: file.originalname.slice(0, 80) || '上传视频',
+          type: 'video',
+          storageKey,
+          mimeType: mp4 ? 'video/mp4' : 'video/webm',
         },
-      })
+      });
+    } catch (error) {
+      await unlink(path).catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async saveGeneratedVideo(input: SaveGeneratedVideoInput) {
+    // 同一个生成任务已经保存过，就不要重复下载
+    const existingAsset = await this.prisma.asset.findUnique({
+      where: {
+        generationTaskId: input.generationTaskId,
+      },
+    });
 
     if (existingAsset) {
-      return existingAsset
+      return existingAsset;
     }
 
-    let response: Response
+    let response: Response;
 
     try {
-      response = await fetch(input.sourceUrl)
+      response = await fetch(input.sourceUrl);
     } catch {
-      throw new BadGatewayException('下载生成视频失败')
+      throw new BadGatewayException('下载生成视频失败');
     }
 
     if (!response.ok) {
-      throw new BadGatewayException(
-        `下载生成视频失败：${response.status}`,
-      )
+      throw new BadGatewayException(`下载生成视频失败：${response.status}`);
     }
 
-    const fileName = `${input.generationTaskId}.mp4`
-    const storageKey = `videos/${fileName}`
+    const fileName = `${input.generationTaskId}.mp4`;
+    const storageKey = `videos/${fileName}`;
 
-    const videoDirectory = join(
-      process.cwd(),
-      'storage',
-      'videos',
-    )
+    const videoDirectory = join(process.cwd(), 'storage', 'videos');
 
-    const filePath = join(videoDirectory, fileName)
+    const filePath = join(videoDirectory, fileName);
 
     // storage/videos 不存在时自动创建
     await mkdir(videoDirectory, {
       recursive: true,
-    })
+    });
 
     // 当前视频较短，先使用容易理解的方式写入文件
-    const videoBuffer = Buffer.from(
-      await response.arrayBuffer(),
-    )
+    const videoBuffer = Buffer.from(await response.arrayBuffer());
 
-    await writeFile(filePath, videoBuffer)
+    await writeFile(filePath, videoBuffer);
 
     // 文件保存成功后，再记录到数据库
     return this.prisma.asset.create({
       data: {
-        name:
-          input.name.trim().slice(0, 30) ||
-          '未命名视频',
+        name: input.name.trim().slice(0, 30) || '未命名视频',
         type: 'video',
         storageKey,
-        mimeType:
-          response.headers.get('content-type') ||
-          'video/mp4',
+        mimeType: response.headers.get('content-type') || 'video/mp4',
         ratio: input.ratio,
         duration: input.duration,
-        generationTaskId:
-          input.generationTaskId,
+        generationTaskId: input.generationTaskId,
       },
-    })
+    });
   }
 
-async findAll() {
-  return this.prisma.asset.findMany({
-    orderBy: {
-      createdAt: 'desc',
-    },
-    select: {
-      id: true,
-      name: true,
-      type: true,
-      mimeType: true,
-      ratio: true,
-      duration: true,
-      createdAt: true,
-    },
-  })
-}
-
-async getFilePath(assetId: string) {
-  const asset = await this.prisma.asset.findUnique({
-    where: {
-      id: assetId,
-    },
-    select: {
-      storageKey: true,
-    },
-  })
-
-  if (!asset) {
-    throw new NotFoundException('资产不存在')
+  async findAll() {
+    return this.prisma.asset.findMany({
+      orderBy: {
+        createdAt: 'desc',
+      },
+      select: {
+        id: true,
+        name: true,
+        type: true,
+        mimeType: true,
+        ratio: true,
+        duration: true,
+        createdAt: true,
+      },
+    });
   }
 
-  return join(
-    process.cwd(),
-    'storage',
-    asset.storageKey,
-  )
-}
+  async getFilePath(assetId: string) {
+    const asset = await this.prisma.asset.findUnique({
+      where: {
+        id: assetId,
+      },
+      select: {
+        storageKey: true,
+      },
+    });
+
+    if (!asset) {
+      throw new NotFoundException('资产不存在');
+    }
+
+    return join(process.cwd(), 'storage', asset.storageKey);
+  }
 }

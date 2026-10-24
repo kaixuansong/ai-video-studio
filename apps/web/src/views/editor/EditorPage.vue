@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
-import { useRouter, useRoute } from 'vue-router'
+import { useRouter, useRoute, RouterLink, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { getVideoTask } from '@/shared/api/videoTasks'
-import { getAssetFileUrl } from '@/shared/api/assets'
+import { getAssetFileUrl, uploadEditorVideo } from '@/shared/api/assets'
+import { getEditorProject, getEditorProjectList, saveEditorProject, projectSnapshotSchema, type EditorProject, type ProjectSnapshot } from '@/shared/api/editorProjects'
 import { isValidTrimRange } from '@/shared/api/editorAgent'
 import { useTrimAgent } from './useTrimAgent'
 import {
@@ -15,8 +16,19 @@ import { useClipReorder } from './useClipReorder'
 const router = useRouter()
 const route = useRoute()
 
-const taskId = computed(() => String(route.params.taskId))
+// taskId只用于兼容旧的“生成结果进入编辑”入口；独立项目不需要它。
+const taskId = computed(() => typeof route.params.taskId === 'string' ? route.params.taskId : '')
 const assetId = ref('')
+const savedProject = shallowRef<EditorProject | null>(null)
+const projectName = ref('未命名项目')
+const isSaving = ref(false)
+const isUploading = ref(false)
+const projectError = ref('')
+const savedSignature = ref('')
+const projectList = ref<Awaited<ReturnType<typeof getEditorProjectList>>>([])
+const newDraftNumber = ref(0)
+let restoreSnapshot: ProjectSnapshot | null = null
+let initializedAssetId = ''
 // 单调递增的编辑版本，不是撤销栈长度。撤销也增加版本，避免旧AI响应“复活”。
 const editRevision = ref(0)
 let loadNumber = 0
@@ -65,6 +77,90 @@ const editorState = ref<EditorState>({
   clips: [],
   selectedClipId: null,
 })
+function projectInput() {
+  return { name: projectName.value.trim(), snapshot: {
+    assetId: assetId.value || null, ...copyEditorState(editorState.value),
+  } }
+}
+function signature() {
+  const input = projectInput()
+  // 单纯选择片段不是内容编辑，不因此显示“未保存”。
+  return JSON.stringify({ name: input.name, assetId: input.snapshot.assetId, clips: input.snapshot.clips })
+}
+const isDirty = computed(() => signature() !== savedSignature.value)
+const saveStatus = computed(() => isSaving.value ? '保存中…' : isDirty.value ? '未保存' : savedProject.value ? '已保存' : '尚未保存项目')
+
+async function saveProject() {
+  if (isSaving.value || isUploading.value || isLoading.value || isTimelineInteracting.value ||
+    (!!assetId.value && !isMediaReady.value)) return
+  projectError.value = ''
+  const input = projectInput()
+  if (!input.name || input.name.length > 80) { projectError.value = '请输入1～80字的项目名称'; return }
+  const number = loadNumber
+  const captured = signature()
+  const existing = savedProject.value
+  isSaving.value = true
+  try {
+    const saved = await saveEditorProject(input, existing ? { id: existing.id, version: existing.version } : undefined)
+    if (number !== loadNumber) return
+    savedProject.value = saved
+    // 保存期间可以继续剪辑，只把“提交的那份内容”标为已保存。
+    savedSignature.value = captured
+    if (!existing) await router.replace({ name: 'project-editor', params: { projectId: saved.id } })
+  } catch (error) {
+    if (number === loadNumber) projectError.value = error instanceof Error ? error.message : '保存失败，请重试'
+  } finally {
+    if (number === loadNumber) isSaving.value = false
+  }
+}
+
+async function uploadVideo(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || assetId.value || isUploading.value || isSaving.value || isLoading.value) return
+  const number = loadNumber
+  isUploading.value = true
+  projectError.value = ''
+  loadError.value = ''
+  videoError.value = ''
+  try {
+    const asset = await uploadEditorVideo(file)
+    if (number !== loadNumber) return
+    assetId.value = asset.id
+    // 使用持久化文件接口，不把临时blob地址保存到项目。
+    videoSrc.value = getAssetFileUrl(asset.id)
+  } catch (error) {
+    if (number === loadNumber) projectError.value = error instanceof Error ? error.message : '上传失败'
+  } finally {
+    if (number === loadNumber) isUploading.value = false
+  }
+}
+
+function canLeave() {
+  return !(isDirty.value || isSaving.value || isUploading.value) || window.confirm('存在未保存的编辑或进行中的操作，确定离开？')
+}
+function newProject() {
+  if (!taskId.value && !route.params.projectId) {
+    // 已经在/editor时，导航到相同地址不会触发路由监听。
+    if (canLeave()) newDraftNumber.value++
+  } else {
+    void router.push('/editor')
+  }
+}
+onBeforeRouteLeave(to => {
+  if (savedProject.value && to.params.projectId === savedProject.value.id) return true
+  return canLeave()
+})
+onBeforeRouteUpdate(to => {
+  // 首次保存更新地址时，不清空页面、不拦截自己。
+  if (savedProject.value && to.params.projectId === savedProject.value.id) return true
+  return canLeave()
+})
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (isDirty.value || isSaving.value || isUploading.value) { event.preventDefault(); event.returnValue = '' }
+}
+window.addEventListener('beforeunload', beforeUnload)
 // 一次编辑操作，记录修改前后完整的编辑内容。用于撤销和重做。
 type EditorChange = {
   before: EditorState
@@ -229,7 +325,8 @@ const mediaTimeTolerance = 0.001
 const trimAgent = reactive(useTrimAgent({
   getSelectedClipId: () => selectedClip.value?.id ?? null,
   getSnapshot: () => isMediaReady.value && selectedClip.value ? {
-    taskId: taskId.value, assetId: assetId.value, duration: totalDuration.value,
+    ...(savedProject.value?.snapshot.assetId === assetId.value ? { projectId: savedProject.value.id } : taskId.value ? { taskId: taskId.value } : {}),
+    assetId: assetId.value, duration: totalDuration.value,
     revision: editRevision.value, range: { start: trimStart.value, end: trimEnd.value },
   } : null,
   isDragging: () => isTimelineInteracting.value,
@@ -376,10 +473,12 @@ const playheadPercent = computed(() => {
 
   return Math.max(0, Math.min(100, percent))
 })
-// 首次进入编辑器，以及路由中的任务ID变化时，加载对应视频。
+// 项目入口读取编辑快照；只有兼容旧入口时，才查询生成任务。
 watch(
-  () => route.params.taskId,
+  [() => route.params.taskId, () => route.params.projectId, newDraftNumber],
   async () => {
+    const routeProjectId = typeof route.params.projectId === 'string' ? route.params.projectId : ''
+    if (routeProjectId && savedProject.value?.id === routeProjectId) return
     // 每次加载使用不同编号。
     // 如果用户切换任务，旧请求即使晚回来，也不能覆盖新任务。
     const number = ++loadNumber
@@ -398,8 +497,42 @@ watch(
     videoError.value = ''
     videoSrc.value = ''
     assetId.value = ''
+    editorState.value = { clips: [], selectedClipId: null }
+    undoStack.value = []
+    redoStack.value = []
+    savedProject.value = null
+    projectName.value = '未命名项目'
+    projectError.value = ''
+    isSaving.value = false
+    isUploading.value = false
+    restoreSnapshot = null
+    initializedAssetId = ''
+    projectList.value = []
+    savedSignature.value = signature()
 
     try {
+      if (routeProjectId) {
+        const project = await getEditorProject(routeProjectId)
+        if (number !== loadNumber) return
+        savedProject.value = project
+        projectName.value = project.name
+        restoreSnapshot = project.snapshot
+        assetId.value = project.snapshot.assetId ?? ''
+        // 在媒体就绪前也保留已保存的快照，不被完整片段初始化覆盖。
+        editorState.value = copyEditorState(project.snapshot)
+        savedSignature.value = signature()
+        if (assetId.value) videoSrc.value = getAssetFileUrl(assetId.value)
+        return
+      }
+      if (!taskId.value) {
+        try {
+          const list = await getEditorProjectList()
+          if (number === loadNumber) projectList.value = list
+        } catch {
+          if (number === loadNumber) projectError.value = '项目列表暂不可用，仍可上传视频；请确认后端及数据库迁移已就绪'
+        }
+        return
+      }
       // 查询本地任务，取得状态与已保存的资产ID。
       const task = await getVideoTask(taskId.value)
 
@@ -424,7 +557,7 @@ watch(
     } catch (error) {
       if (number !== loadNumber) return
 
-      loadError.value = '读取视频任务失败，请返回后重试'
+      loadError.value = routeProjectId ? '读取编辑项目失败，请返回后重试' : '读取视频任务失败，请返回后重试'
       console.error('读取编辑器视频失败', error)
     } finally {
       // 成功、失败或提前return，都需要结束本次加载。
@@ -447,6 +580,7 @@ onBeforeUnmount(() => {
   stopRangePreview()
   clearTrimDrag()
   clipReorder.cancel()
+  window.removeEventListener('beforeunload', beforeUnload)
 })
 
 // 读取视频文件的真实时长
@@ -462,26 +596,41 @@ function handleLoadedMetadata() {
     return
   }
 
-  if (!Number.isFinite(video.duration) || video.duration <= 0) {
-    videoError.value = '无法读取视频时长，请检查视频文件'
+  if (!Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 3600) {
+    videoError.value = '无法读取视频时长，请检查视频文件（最长1小时）'
     return
   }
 
   totalDuration.value = video.duration
   currentTime.value = video.currentTime
 
-  // 读取到真实时长后，建立一个引用完整原视频的片段。
-  const initialClip: VideoClip = {
-    id: crypto.randomUUID(),
-    assetId: assetId.value,
-    sourceStart: 0,
-    sourceEnd: video.duration,
+  // 同一文件可能重复触发元数据事件，不能因此清空编辑或撤销历史。
+  if (initializedAssetId === assetId.value) {
+    isMediaReady.value = true
+    return
   }
-
-  editorState.value = {
-    clips: [initialClip],
-    selectedClipId: initialClip.id,
+  if (restoreSnapshot?.clips.length) {
+    const parsed = projectSnapshotSchema.safeParse(restoreSnapshot)
+    if (!parsed.success || parsed.data.clips.some(c => !isValidTrimRange({ start: c.sourceStart, end: c.sourceEnd }, video.duration))) {
+      videoError.value = '保存的片段超出当前素材范围，未覆盖原项目，请检查素材'
+      return
+    }
+    editorState.value = copyEditorState(parsed.data)
+  } else {
+    // 只有首次导入素材，才建立完整片段；已保存项目走上面的恢复分支。
+    const initialClip: VideoClip = {
+      id: crypto.randomUUID(),
+      assetId: assetId.value,
+      sourceStart: 0,
+      sourceEnd: video.duration,
+    }
+    editorState.value = {
+      clips: [initialClip],
+      selectedClipId: initialClip.id,
+    }
   }
+  initializedAssetId = assetId.value
+  restoreSnapshot = null
 
   // 新素材初始化也要让之前的编辑版本失效。
   editRevision.value++
@@ -1202,15 +1351,29 @@ function backToCreate() {
       <button type="button" @click="backToCreate">
         返回创作
       </button>
-      <span>未命名项目</span>
-      <button type="button">
-        导出
-      </button>
+      <div class="project-toolbar">
+        <label>项目名称 <input v-model="projectName" maxlength="80" :disabled="isLoading" /></label>
+        <span>{{ saveStatus }}</span>
+        <button type="button" :disabled="isLoading || isSaving || isUploading || isTimelineInteracting || (!!assetId && !isMediaReady)" @click="saveProject">保存项目</button>
+        <button type="button" @click="newProject">新建项目</button>
+        <button type="button" disabled title="本轮只保存编辑工程，不导出视频文件">导出（未开放）</button>
+      </div>
     </header>
     <div class="editor-workspace">
       <aside class="material-panel">
+        <h3>项目素材</h3>
+        <label v-if="!assetId" class="upload-video">
+          {{ isUploading ? '正在上传…' : '上传视频（MP4 / WebM，最多100MB）' }}
+          <input type="file" accept="video/mp4,video/webm,.mp4,.webm" :disabled="isLoading || isUploading || isSaving" @change="uploadVideo" />
+        </label>
+        <p v-else class="trim-note">当前先编辑一个素材的多个片段。编辑另一个视频请新建项目，不会覆盖本项目。</p>
+        <p v-if="projectError" class="trim-error">{{ projectError }}</p>
+        <section v-if="!assetId && projectList.length">
+          <h4>已保存项目</h4>
+          <p v-for="project in projectList" :key="project.id"><RouterLink :to="`/projects/${encodeURIComponent(project.id)}/editor`">{{ project.name }}</RouterLink></p>
+        </section>
         <h3>Agent 裁剪助手</h3>
-        <p class="trim-note">只调整当前视频的保留范围，不重新生成、不修改原文件。建议与编辑结果暂不跨刷新保存。</p>
+        <p class="trim-note">只调整当前视频的保留范围，不重新生成、不修改原文件。保存项目可恢复编辑结果，AI建议和撤销历史仅在本次页面保留。</p>
         <form class="agent-trim-form" @submit.prevent="trimAgent.propose">
           <label for="trim-instruction">描述裁剪要求</label>
           <textarea id="trim-instruction" v-model="trimAgent.instruction" rows="4" maxlength="1000"
@@ -1258,6 +1421,8 @@ function backToCreate() {
         <p v-else-if="videoError">
           {{ videoError }}
         </p>
+
+        <p v-else-if="!videoSrc">这是一个空项目，请先在左侧上传视频，或打开已保存项目。</p>
 
         <template v-else-if="videoSrc">
           <video
@@ -1367,7 +1532,7 @@ function backToCreate() {
           <p v-if="isPreviewing && previewSource === 'agent'" class="trim-note">正在预览 AI 建议区间，正式裁剪范围未改变。</p>
           <p v-if="trimDrag" class="trim-note">正在预览调整，松手确认，按 Esc 取消。</p>
           <p class="trim-note">
-            区间预览从起点播放，到终点自动停止。停止后可用原生播放器查看完整素材；刷新后范围会重置，原文件不变。
+            区间预览从起点播放，到终点自动停止。停止后可查看完整素材；保存项目后刷新可恢复，原文件不变。
           </p>
         </template>
 
@@ -1487,6 +1652,10 @@ function backToCreate() {
 </template>
 
 <style scoped>
+.project-toolbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.project-toolbar input { width: 160px; }
+.upload-video { display: block; font-size: 13px; margin-bottom: 16px; }
+.upload-video input { max-width: 100%; margin-top: 8px; }
 .editor-page{
   display: flex;
   flex-direction: column;

@@ -115,17 +115,30 @@ enum AssetType {
 }
 
 model Asset {
-  id               String         @id @default(cuid())
+  id               String          @id @default(cuid())
   name             String
-  type             AssetType      @default(video)
-  storageKey       String         @unique
+  type             AssetType       @default(video)
+  storageKey       String          @unique
   mimeType         String
   ratio            String?
   duration         Int?
-  generationTaskId String         @unique
-  generationTask   GenerationTask @relation(fields: [generationTaskId], references: [id], onDelete: Cascade)
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
+  // 上传素材没有生成任务；不能为了上传伪造一条任务。
+  generationTaskId String?         @unique
+  generationTask   GenerationTask? @relation(fields: [generationTaskId], references: [id], onDelete: Cascade)
+  createdAt        DateTime        @default(now())
+  updatedAt        DateTime        @updatedAt
 
   @@map("assets")
+}
+
+// 项目保存编辑参数，不复制视频文件，也不绑定某次生成任务。
+model EditorProject {
+  id        String   @id @default(cuid())
+  name      String
+  snapshot  Json
+  version   Int      @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("editor_projects")
 }

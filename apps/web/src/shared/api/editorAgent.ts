@@ -3,7 +3,8 @@ import { z } from 'zod'
 const rangeSchema = z.object({ start: z.number().finite(), end: z.number().finite() }).strict()
 const snapshotSchema = z
   .object({
-    taskId: z.string().min(1).max(200),
+    taskId: z.string().min(1).max(200).optional(),
+    projectId: z.string().min(1).max(200).optional(),
     assetId: z.string().min(1).max(200),
     duration: z.number().finite().positive().max(3600),
     revision: z
@@ -52,6 +53,7 @@ export function isValidTrimRange(range: TrimRange, duration: number) {
 export function sameSnapshot(a: EditorSnapshot, b: EditorSnapshot) {
   return (
     a.taskId === b.taskId &&
+    a.projectId === b.projectId &&
     a.assetId === b.assetId &&
     a.duration === b.duration &&
     a.revision === b.revision &&

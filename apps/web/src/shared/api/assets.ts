@@ -21,3 +21,18 @@ export async function getAssetList(signal?: AbortSignal):Promise<AssetSummary[]>
 export function getAssetFileUrl(assetId:string){
     return `/api/assets/${encodeURIComponent(assetId)}/file`
 }
+
+export async function uploadEditorVideo(file: File) {
+  if (!file.size || file.size > 100 * 1024 * 1024) throw new Error('视频大小须在0～100MB之间')
+  const body = new FormData()
+  body.append('file', file)
+  // multipart边界交给浏览器设置，不手动设置Content-Type。
+  const response = await fetch('/api/assets/upload-video', { method: 'POST', body })
+  const data: unknown = await response.json()
+  if (!response.ok) {
+    const message = data && typeof data === 'object' && 'message' in data ? data.message : null
+    throw new Error(typeof message === 'string' ? message : '视频上传失败')
+  }
+  if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string') throw new Error('上传结果无效')
+  return { id: data.id }
+}

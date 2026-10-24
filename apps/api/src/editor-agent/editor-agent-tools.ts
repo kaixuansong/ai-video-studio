@@ -5,7 +5,8 @@ import type {
 
 export type TrimRange = { start: number; end: number };
 export type EditorSnapshot = {
-  taskId: string;
+  taskId?: string;
+  projectId?: string;
   assetId: string;
   duration: number;
   revision: number;
@@ -86,8 +87,12 @@ export function parseRange(value: unknown, duration: number): TrimRange {
   return { start, end };
 }
 export function parseSnapshot(value: unknown): EditorSnapshot {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('快照无效');
+  const raw = value as Record<string, unknown>;
   const data = objectWithKeys(value, [
-    'taskId',
+    ...('taskId' in raw ? ['taskId'] : []),
+    ...('projectId' in raw ? ['projectId'] : []),
     'assetId',
     'duration',
     'revision',
@@ -105,7 +110,10 @@ export function parseSnapshot(value: unknown): EditorSnapshot {
   )
     throw new Error('媒体快照无效');
   return {
-    taskId: boundedText(data.taskId, 200),
+    ...('taskId' in data ? { taskId: boundedText(data.taskId, 200) } : {}),
+    ...('projectId' in data
+      ? { projectId: boundedText(data.projectId, 200) }
+      : {}),
     assetId: boundedText(data.assetId, 200),
     duration: data.duration,
     revision: data.revision,

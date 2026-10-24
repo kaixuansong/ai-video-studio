@@ -25,6 +25,16 @@ const router = createRouter({
       component: () => import('@/views/assets/AssetsPage.vue'),
     },
     {
+      path: '/editor',
+      name: 'new-editor',
+      component: () => import('@/views/editor/EditorPage.vue'),
+    },
+    {
+      path: '/projects/:projectId/editor',
+      name: 'project-editor',
+      component: () => import('@/views/editor/EditorPage.vue'),
+    },
+    {
       path: '/editor/:taskId',
       name: 'video-editor',
       component: () => import('@/views/editor/EditorPage.vue'),

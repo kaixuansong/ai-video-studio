@@ -4,23 +4,42 @@ import { getVideoTask } from '@/shared/api/videoTasks'
 import EditorPage from '../EditorPage.vue'
 import { requestTrimProposal, summarizeTrimResult, type EditorSnapshot, type TrimAgentReply } from '@/shared/api/editorAgent'
 import { reactive } from 'vue'
+import { getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
+import { uploadEditorVideo } from '@/shared/api/assets'
 
 // 只在自动化测试中替代网络与路由，不调用真实付费服务。
 vi.mock('@/shared/api/videoTasks', () => ({ getVideoTask: vi.fn<typeof getVideoTask>() }))
+vi.mock('@/shared/api/editorProjects', async original => ({
+  ...await original<typeof import('@/shared/api/editorProjects')>(),
+  getEditorProject: vi.fn<typeof getEditorProject>(), getEditorProjectList: vi.fn<typeof getEditorProjectList>(), saveEditorProject: vi.fn<typeof saveEditorProject>(),
+}))
+vi.mock('@/shared/api/assets', async original => ({
+  ...await original<typeof import('@/shared/api/assets')>(), uploadEditorVideo: vi.fn<typeof uploadEditorVideo>(),
+}))
 vi.mock('@/shared/api/editorAgent', async importOriginal => ({
   ...await importOriginal<typeof import('@/shared/api/editorAgent')>(),
   requestTrimProposal: vi.fn<typeof requestTrimProposal>(), summarizeTrimResult: vi.fn<typeof summarizeTrimResult>(),
 }))
-const routeState = vi.hoisted(() => ({ current: null as { params: { taskId: string } } | null }))
+const routeState = vi.hoisted(() => ({ current: null as { params: { taskId?: string; projectId?: string } } | null, replace: vi.fn<(to: { name: string; params: { projectId: string } }) => Promise<void>>() }))
 vi.mock('vue-router', () => ({
+  RouterLink: { template: '<a><slot /></a>' },
   useRoute: () => routeState.current!,
-  useRouter: () => ({ push: vi.fn<(path: string) => void>() }),
+  useRouter: () => ({ push: vi.fn<(path: string) => void>(), replace: routeState.replace }),
+  onBeforeRouteLeave: vi.fn<() => void>(),
+  onBeforeRouteUpdate: vi.fn<() => void>(),
 }))
 
 let wrapper: VueWrapper | undefined
 
 beforeEach(() => {
   routeState.current = reactive({ params: { taskId: 'task-1' } })
+  vi.mocked(getEditorProject).mockReset()
+  vi.mocked(getEditorProjectList).mockReset().mockResolvedValue([])
+  vi.mocked(saveEditorProject).mockReset()
+  vi.mocked(uploadEditorVideo).mockReset().mockResolvedValue({ id: 'uploaded-asset' })
+  routeState.replace.mockReset().mockImplementation(async (to: { params: { projectId: string } }) => {
+    routeState.current!.params = to.params
+  })
   vi.mocked(requestTrimProposal).mockReset()
   vi.mocked(summarizeTrimResult).mockReset().mockResolvedValue('编辑器报告已应用本次裁剪，可以撤销。')
   vi.mocked(getVideoTask).mockResolvedValue({
@@ -48,6 +67,158 @@ async function selectOneToFour() {
   vi.mocked(result.video.pause).mockClear()
   return result
 }
+
+describe('独立编辑项目与保存恢复', () => {
+  const saved = (id = 'project-a', asset = 'asset-a'): EditorProject => ({
+    id, name: `项目${id}`, version: 1,
+    snapshot: { assetId: asset, clips: [
+      { id: 'later', assetId: asset, sourceStart: 3, sourceEnd: 5 },
+      { id: 'early', assetId: asset, sourceStart: 0, sourceEnd: 2 },
+    ], selectedClipId: 'early' },
+  })
+  const saveButton = (page: VueWrapper) => page.findAll('button').find(b => b.text() === '保存项目')!
+
+  it('独立打开是空项目，不请求生成任务', async () => {
+    routeState.current!.params = {}
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    expect(wrapper.text()).toContain('这是一个空项目')
+    expect(wrapper.find('input[type="file"]').exists()).toBe(true)
+    expect(getVideoTask).not.toHaveBeenCalled()
+    expect(getEditorProjectList).toHaveBeenCalledOnce()
+  })
+  it('列表失败不阻止独立上传，并明确提示', async () => {
+    routeState.current!.params = {}
+    vi.mocked(getEditorProjectList).mockRejectedValueOnce(new Error('offline'))
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    expect(wrapper.text()).toContain('仍可上传视频')
+    expect(wrapper.get('input[type="file"]').attributes('disabled')).toBeUndefined()
+  })
+  it('上传持久资产后播放，没有taskId也能向Agent提供快照', async () => {
+    routeState.current!.params = {}
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    const file = new File(['test'], 'cat.mp4', { type: 'video/mp4' })
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    await flushPromises()
+    expect(uploadEditorVideo).toHaveBeenCalledWith(file)
+    expect(wrapper.get('video').attributes('src')).toBe('/api/assets/uploaded-asset/file')
+    const video = wrapper.get('video').element as HTMLVideoElement
+    Object.defineProperty(video, 'duration', { value: 5 })
+    await wrapper.get('video').trigger('loadedmetadata')
+    await wrapper.get('#trim-instruction').setValue('保留1到4秒')
+    vi.mocked(requestTrimProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '请确认', proposal: null }))
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const snapshot = vi.mocked(requestTrimProposal).mock.calls[0]![0].snapshot
+    expect(snapshot).toMatchObject({ assetId: 'uploaded-asset', duration: 5 })
+    expect(snapshot.taskId).toBeUndefined()
+    expect(getVideoTask).not.toHaveBeenCalled()
+  })
+  it('按projectId恢复顺序和范围，元数据不会重置为完整片段，也不产生撤销历史', async () => {
+    routeState.current!.params = { projectId: 'project-a' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved())
+    const { page } = await openEditor()
+    expect(clipLabels(page)).toEqual(['片段1：3.00～5.00秒', '片段2：0.00～2.00秒'])
+    expectRange(page, '0.00', '2.00', '2.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(page.text()).toContain('已保存')
+    expect(getVideoTask).not.toHaveBeenCalled()
+  })
+  it('已保存的空项目上传视频后仍是未保存，不能把元数据初始化当成保存成功', async () => {
+    routeState.current!.params = { projectId: 'empty' }
+    vi.mocked(getEditorProject).mockResolvedValue({ id: 'empty', name: '空项目', version: 1, snapshot: { assetId: null, clips: [], selectedClipId: null } })
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['test'], 'a.mp4')] })
+    await input.trigger('change')
+    await flushPromises()
+    const video = wrapper.get('video')
+    Object.defineProperty(video.element, 'duration', { value: 5 })
+    await video.trigger('loadedmetadata')
+    expect(wrapper.get('.project-toolbar').text()).toContain('未保存')
+    expect(saveEditorProject).not.toHaveBeenCalled()
+  })
+  it('切项目隔离旧读取，不让A晚返回覆盖B', async () => {
+    routeState.current!.params = { projectId: 'a' }
+    let resolveA!: (value: EditorProject) => void
+    vi.mocked(getEditorProject).mockReturnValueOnce(new Promise(resolve => { resolveA = resolve })).mockResolvedValueOnce(saved('b', 'asset-b'))
+    wrapper = mount(EditorPage)
+    routeState.current!.params = { projectId: 'b' }
+    await flushPromises()
+    resolveA(saved('a', 'asset-a'))
+    await flushPromises()
+    expect(wrapper.get('video').attributes('src')).toBe('/api/assets/asset-b/file')
+    expect(wrapper.get('.project-toolbar input').element).toHaveProperty('value', '项目b')
+  })
+  it('保存期间的新编辑仍是未保存，第一次保存更新项目地址但不重置内容', async () => {
+    const { page, video } = await openEditor()
+    let finish!: (value: EditorProject) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await saveButton(page).trigger('click')
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    finish({ id: 'new-project', version: 1, ...submitted })
+    await flushPromises()
+    expectRange(page, '1.00', '5.00', '4.00')
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    expect(routeState.replace).toHaveBeenCalledWith({ name: 'project-editor', params: { projectId: 'new-project' } })
+    expect(getEditorProject).not.toHaveBeenCalled()
+  })
+  it('同一项目第二次保存携带版本，不新建另一个项目', async () => {
+    routeState.current!.params = { projectId: 'project-a' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved())
+    const { page, video } = await openEditor()
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    vi.mocked(saveEditorProject).mockImplementation(async (input, existing) => ({ ...input, id: existing!.id, version: existing!.version + 1 }))
+    await saveButton(page).trigger('click')
+    await flushPromises()
+    expect(saveEditorProject).toHaveBeenCalledWith(expect.anything(), { id: 'project-a', version: 1 })
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    await saveButton(page).trigger('click')
+    await flushPromises()
+    expect(vi.mocked(saveEditorProject).mock.calls[1]![1]).toEqual({ id: 'project-a', version: 2 })
+  })
+  it('保存失败保留编辑，显示错误且允许手动重试', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    vi.mocked(saveEditorProject).mockRejectedValueOnce(new Error('项目版本冲突'))
+    await saveButton(page).trigger('click')
+    await flushPromises()
+    expect(page.text()).toContain('项目版本冲突')
+    expectRange(page, '1.00', '5.00', '4.00')
+    expect(saveButton(page).attributes('disabled')).toBeUndefined()
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+  })
+  it('恢复区间超出真实媒体时明确失败，不覆盖保存记录或自动保存', async () => {
+    routeState.current!.params = { projectId: 'project-a' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved())
+    const { page } = await openEditor(3)
+    expect(page.text()).toContain('保存的片段超出当前素材范围')
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    expect(saveButton(page).attributes('disabled')).toBeDefined()
+  })
+  it('旧保存晚返回不能改变新项目的名称和版本', async () => {
+    const { page } = await openEditor()
+    let finish!: (value: EditorProject) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await saveButton(page).trigger('click')
+    vi.mocked(getEditorProject).mockResolvedValue(saved('b', 'asset-b'))
+    routeState.current!.params = { projectId: 'b' }
+    await flushPromises()
+    finish(saved('old', 'asset-old'))
+    await flushPromises()
+    expect(page.get('.project-toolbar input').element).toHaveProperty('value', '项目b')
+    expect(routeState.replace).not.toHaveBeenCalled()
+  })
+})
 
 describe('所选区间预览', () => {
   it('每次从裁剪起点开始播放，不修改范围、素材地址或重新请求任务', async () => {
@@ -764,7 +935,7 @@ describe('人工裁剪的撤销与重做专项', () => {
     expectRange(page, '1.00', '3.00', '2.00')
   })
 
-  it('一次手势只有一次历史，move/取消不记录；重新加载元数据清空历史', async () => {
+  it('一次手势只有一次历史，move/取消不记录；重复元数据不覆盖编辑和历史', async () => {
     const { page } = await openEditor()
     const { start } = prepareHandles(page)
     await pointer(start, 'pointerdown', 100)
@@ -781,9 +952,11 @@ describe('人工裁剪的撤销与重做专项', () => {
     expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
     await clickAction(page, '重做编辑')
     await page.get('video').trigger('loadedmetadata')
-    expectRange(page, '0.00', '5.00', '5.00')
-    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expectRange(page, '1.00', '5.00', '4.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeUndefined()
     expect(actionButton(page, '重做编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '撤销编辑')
+    expectRange(page, '0.00', '5.00', '5.00')
   })
 })
 
