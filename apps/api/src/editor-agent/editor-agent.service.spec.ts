@@ -107,6 +107,21 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('编辑器的受限裁剪工具', () => {
+  it('第二份素材属于项目集合，也可以裁剪，不再只检查旧root assetId', async () => {
+    const { taskId: _taskId, ...uploaded } = snapshot;
+    assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });
+    projectLookup.mockResolvedValue({ snapshot: { assetId: 'other', assets: [{ id: 'other' }, { id: 'asset-1' }] } });
+    fetchMock.mockResolvedValueOnce(streamReply(call()));
+    expect((await service.propose({ instruction: input().instruction, snapshot: { ...uploaded, projectId: 'p' } })).proposal).not.toBeNull();
+    expect(findUnique).not.toHaveBeenCalled();
+  });
+  it('不能用兼容root字段绕过新素材集合的成员校验', async () => {
+    const { taskId: _taskId, ...uploaded } = snapshot;
+    assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });
+    projectLookup.mockResolvedValue({ snapshot: { assetId: 'asset-1', assets: [{ id: 'other' }] } });
+    await expect(service.propose({ instruction: input().instruction, snapshot: { ...uploaded, projectId: 'p' } })).rejects.toThrow('不属于');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it('上传视频没有taskId也可以请求裁剪，不查询生成任务', async () => {
     const { taskId: _taskId, ...uploaded } = snapshot;
     assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });

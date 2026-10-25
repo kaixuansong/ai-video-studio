@@ -1,11 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getEditorProject, getEditorProjectList, projectSnapshotSchema, saveEditorProject } from '../editorProjects'
+import { getEditorProject, getEditorProjectList, getSnapshotAssets, projectSnapshotSchema, saveEditorProject } from '../editorProjects'
 import { uploadEditorVideo } from '../assets'
 const fetchMock = vi.fn<typeof fetch>()
 const input = () => ({ name: '草稿', snapshot: { assetId: 'asset-a', clips: [{ id: 'c1', assetId: 'asset-a', sourceStart: 1, sourceEnd: 4 }], selectedClipId: 'c1' } })
 beforeEach(() => { vi.resetAllMocks(); vi.stubGlobal('fetch', fetchMock) })
 afterEach(() => vi.unstubAllGlobals())
 describe('编辑项目与上传协议', () => {
+  const multi = () => ({ ...input().snapshot, assets: [
+    { id: 'asset-a', name: 'A', duration: 5 }, { id: 'asset-b', name: 'B', duration: 8 },
+  ], clips: [...input().snapshot.clips, { id: 'c2', assetId: 'asset-b', sourceStart: 2, sourceEnd: 8 }] })
+  it('多素材快照按各自素材校验；旧快照仍可读取成单素材集合', () => {
+    expect(projectSnapshotSchema.parse(multi()).clips).toHaveLength(2)
+    expect(getSnapshotAssets(projectSnapshotSchema.parse(input().snapshot))).toEqual([
+      { id: 'asset-a', name: '视频素材', duration: null },
+    ])
+  })
+  it.each(['duplicate', 'missing', 'range', 'root', 'limit'])(
+    '多素材边界校验：%s', kind => {
+      const s = multi()
+      if (kind === 'duplicate') s.assets.push(s.assets[0]!)
+      if (kind === 'missing') s.clips[1]!.assetId = 'unknown'
+      if (kind === 'range') s.clips[1]!.sourceEnd = 8.1
+      if (kind === 'root') s.assetId = 'asset-b'
+      if (kind === 'limit') s.assets = Array.from({ length: 11 }, (_, i) => ({ id: `a${i}`, name: 'A', duration: 8 }))
+      expect(projectSnapshotSchema.safeParse(s).success).toBe(false)
+    },
+  )
   it('首次保存POST不携带任务ID；再次PUT只更新该项目和版本', async () => {
     fetchMock.mockResolvedValueOnce(Response.json({ id: 'p1', version: 1, ...input() })).mockResolvedValueOnce(Response.json({ id: 'p1', version: 2, ...input() }))
     await saveEditorProject(input())

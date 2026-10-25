@@ -6,9 +6,11 @@ import { requestTrimProposal, summarizeTrimResult, type EditorSnapshot, type Tri
 import { reactive } from 'vue'
 import { getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
 import { uploadEditorVideo } from '@/shared/api/assets'
+import { readAssetDuration } from '../assetMetadata'
 
 // 只在自动化测试中替代网络与路由，不调用真实付费服务。
 vi.mock('@/shared/api/videoTasks', () => ({ getVideoTask: vi.fn<typeof getVideoTask>() }))
+vi.mock('../assetMetadata', () => ({ readAssetDuration: vi.fn<typeof readAssetDuration>() }))
 vi.mock('@/shared/api/editorProjects', async original => ({
   ...await original<typeof import('@/shared/api/editorProjects')>(),
   getEditorProject: vi.fn<typeof getEditorProject>(), getEditorProjectList: vi.fn<typeof getEditorProjectList>(), saveEditorProject: vi.fn<typeof saveEditorProject>(),
@@ -37,6 +39,7 @@ beforeEach(() => {
   vi.mocked(getEditorProjectList).mockReset().mockResolvedValue([])
   vi.mocked(saveEditorProject).mockReset()
   vi.mocked(uploadEditorVideo).mockReset().mockResolvedValue({ id: 'uploaded-asset' })
+  vi.mocked(readAssetDuration).mockReset().mockResolvedValue(8)
   routeState.replace.mockReset().mockImplementation(async (to: { params: { projectId: string } }) => {
     routeState.current!.params = to.params
   })
@@ -217,6 +220,200 @@ describe('独立编辑项目与保存恢复', () => {
     await flushPromises()
     expect(page.get('.project-toolbar input').element).toHaveProperty('value', '项目b')
     expect(routeState.replace).not.toHaveBeenCalled()
+  })
+})
+
+describe('项目多素材与逐片段切源', () => {
+  async function importB(page: VueWrapper) {
+    const input = page.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      configurable: true, value: [new File(['video'], 'B.mp4', { type: 'video/mp4' })],
+    })
+    await input.trigger('change')
+    await flushPromises()
+  }
+  async function metadata(page: VueWrapper, duration: number) {
+    const node = page.get('video')
+    Object.defineProperty(node.element, 'duration', { configurable: true, value: duration })
+    await node.trigger('loadedmetadata')
+  }
+  const saveButton = (page: VueWrapper) => page.findAll('button').find(b => b.text() === '保存项目')!
+  const savedInput = () => {
+    const calls = vi.mocked(saveEditorProject).mock.calls
+    return calls[calls.length - 1]![0]
+  }
+
+  it('第二素材读取成功后才入轨，整次导入只产生一条撤销；重做复用原资产和片段ID', async () => {
+    const { page } = await openEditor()
+    await importB(page)
+    expect(readAssetDuration).toHaveBeenCalledWith('uploaded-asset', expect.any(AbortSignal))
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒', '片段2：0.00～8.00秒'])
+    expect(page.get('video').attributes('src')).toBe('/api/assets/uploaded-asset/file')
+    await metadata(page, 8)
+    expectRange(page, '0.00', '8.00', '8.00')
+    vi.mocked(saveEditorProject).mockRejectedValue(new Error('test-only'))
+    await saveButton(page).trigger('click'); await flushPromises()
+    const beforeUndo = structuredClone(savedInput())
+    expect(beforeUndo.snapshot.assets).toEqual([
+      { id: 'asset-1', name: '生成视频', duration: 5 },
+      { id: 'uploaded-asset', name: 'B.mp4', duration: 8 },
+    ])
+    await clickAction(page, '撤销编辑')
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒'])
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+    await metadata(page, 5)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    await metadata(page, 8)
+    await saveButton(page).trigger('click'); await flushPromises()
+    expect(savedInput()).toEqual(beforeUndo)
+    expect(uploadEditorVideo).toHaveBeenCalledOnce()
+    expect(actionButton(page, '预览成片').attributes('disabled')).toBeDefined()
+    expect(page.text()).toContain('跨文件自动连播将在下一步接入')
+  })
+  it('元数据失败保留原时间线、播放文件及重做分支', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    await clickAction(page, '撤销编辑')
+    vi.mocked(readAssetDuration).mockRejectedValueOnce(new Error('读取素材失败'))
+    await importB(page)
+    expect(page.text()).toContain('读取素材失败')
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒'])
+    expect(page.get('video').element).toBe(video)
+    expect(page.findAll('.project-assets li')).toHaveLength(1)
+    await clickAction(page, '重做编辑')
+    expectRange(page, '1.00', '5.00', '4.00')
+  })
+  it('导入未完成时不接受时间线编辑，失败后恢复操作', async () => {
+    const { page, video } = await openEditor()
+    let fail!: (error: Error) => void
+    vi.mocked(readAssetDuration).mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    await importB(page)
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    expectRange(page, '0.00', '5.00', '5.00')
+    fail(new Error('bad metadata')); await flushPromises()
+    expect(actionButton(page, '将当前位置设为起点').attributes('disabled')).toBeUndefined()
+  })
+  it('同一素材可再次入轨，片段ID独立，不重新上传或读取任务', async () => {
+    const { page } = await openEditor()
+    await importB(page); await metadata(page, 8)
+    await page.findAll('.project-assets button')[1]!.trigger('click')
+    expect(clipLabels(page)).toHaveLength(3)
+    vi.mocked(saveEditorProject).mockRejectedValue(new Error('test-only'))
+    await saveButton(page).trigger('click'); await flushPromises()
+    const s = savedInput().snapshot
+    expect(s.assets).toHaveLength(2)
+    expect(s.clips[1]!.assetId).toBe(s.clips[2]!.assetId)
+    expect(s.clips[1]!.id).not.toBe(s.clips[2]!.id)
+    expect(uploadEditorVideo).toHaveBeenCalledOnce()
+    expect(getVideoTask).toHaveBeenCalledOnce()
+  })
+  it('切源后旧节点的元数据和错误不覆盖新素材；加载期间仍可切回A', async () => {
+    const { page, video: oldA } = await openEditor()
+    await importB(page)
+    const oldB = page.get('video').element
+    await page.findAll('.clip-item')[0]!.trigger('click')
+    oldB.dispatchEvent(new Event('error'))
+    oldA.dispatchEvent(new Event('loadedmetadata'))
+    await flushPromises()
+    expect(page.get('video').element).not.toBe(oldA)
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+    expect(page.text()).not.toContain('视频加载失败')
+    await metadata(page, 5)
+    expectRange(page, '0.00', '5.00', '5.00')
+    await page.findAll('.clip-item')[1]!.trigger('click'); await metadata(page, 8)
+    await clickAction(page, '预览所选区间')
+    expect(page.get('video').element.play).toHaveBeenCalled()
+    expectRange(page, '0.00', '8.00', '8.00')
+  })
+  it('保存恢复分别校验每份素材范围，不拿较短B时长校验A，也不清空编辑历史', async () => {
+    routeState.current!.params = { projectId: 'two' }
+    vi.mocked(getEditorProject).mockResolvedValue({ id: 'two', name: '两个视频', version: 2, snapshot: {
+      assetId: 'asset-a', assets: [
+        { id: 'asset-a', name: 'A', duration: 8 }, { id: 'asset-b', name: 'B', duration: 3 },
+      ], clips: [
+        { id: 'ca', assetId: 'asset-a', sourceStart: 0, sourceEnd: 8 },
+        { id: 'cb', assetId: 'asset-b', sourceStart: 1, sourceEnd: 3 },
+      ], selectedClipId: 'cb',
+    } })
+    const { page, video } = await openEditor(3)
+    expectRange(page, '1.00', '3.00', '2.00')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    video.currentTime = 2
+    await clickAction(page, '将当前位置设为起点')
+    await page.findAll('.clip-item')[0]!.trigger('click'); await metadata(page, 8)
+    await clickAction(page, '撤销编辑'); await metadata(page, 3)
+    expectRange(page, '1.00', '3.00', '2.00')
+    expect(clipLabels(page)).toHaveLength(2)
+    await page.get('#trim-instruction').setValue('保留1到2秒')
+    vi.mocked(requestTrimProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '确认', proposal: null }))
+    await page.get('form').trigger('submit'); await flushPromises()
+    expect(vi.mocked(requestTrimProposal).mock.calls[0]![0].snapshot).toMatchObject({ projectId: 'two', assetId: 'asset-b', duration: 3 })
+  })
+  it('生成入口新导入B时，Agent不能把任务A的taskId配给B', async () => {
+    const { page } = await openEditor()
+    await importB(page); await metadata(page, 8)
+    await page.get('#trim-instruction').setValue('保留1到4秒')
+    vi.mocked(requestTrimProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '确认', proposal: null }))
+    await page.get('form').trigger('submit'); await flushPromises()
+    const s = vi.mocked(requestTrimProposal).mock.calls[0]![0].snapshot
+    expect(s.assetId).toBe('uploaded-asset')
+    expect(s.taskId).toBeUndefined()
+    expect(s.projectId).toBeUndefined()
+  })
+  it('跨素材点击成片位置后，等待对应文件元数据再定位到它的源时间', async () => {
+    const { page } = await openEditor()
+    await importB(page); await metadata(page, 8)
+    await page.findAll('.clip-item')[0]!.trigger('click'); await metadata(page, 5)
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 1300 } as DOMRect)
+    // 轴13秒，点成片第7秒，应定位到B的第2秒，而非写入A的第7秒。
+    await page.get('.timeline-body').trigger('click', { clientX: 800 })
+    expect(page.get('video').attributes('src')).toBe('/api/assets/uploaded-asset/file')
+    await metadata(page, 8)
+    expect((page.get('video').element as HTMLVideoElement).currentTime).toBe(2)
+  })
+  it('B加载失败仍可选回A，重试B不会清空已有撤销历史', async () => {
+    const { page } = await openEditor()
+    await importB(page)
+    await page.get('video').trigger('error')
+    expect(page.text()).toContain('视频加载失败')
+    await page.findAll('.clip-item')[0]!.trigger('click'); await metadata(page, 5)
+    expectRange(page, '0.00', '5.00', '5.00')
+    await page.findAll('.clip-item')[1]!.trigger('click'); await metadata(page, 8)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '撤销编辑'); await metadata(page, 5)
+    expect(clipLabels(page)).toHaveLength(1)
+  })
+  it('按下另一素材先切源，不在加载途中捕获排序；就绪后能跨素材排序并撤销', async () => {
+    const { page } = await openEditor()
+    await importB(page); await metadata(page, 8)
+    const first = prepareClipReorder(page, 0)
+    await pointer(first.clip, 'pointerdown', 150)
+    expect(first.setPointerCapture).not.toHaveBeenCalled()
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+    await metadata(page, 5)
+    const { clip } = prepareClipReorder(page, 0)
+    await pointer(clip, 'pointerdown', 150)
+    await pointer({ element: window }, 'pointermove', 700)
+    await pointer({ element: window }, 'pointerup', 700)
+    expect(clipLabels(page)).toEqual(['片段1：0.00～8.00秒', '片段2：0.00～5.00秒'])
+    await clickAction(page, '撤销编辑')
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒', '片段2：0.00～8.00秒'])
+  })
+  it('切项目取消元数据探测，晚到导入不加入另一个项目', async () => {
+    const { page } = await openEditor()
+    let finish!: (n: number) => void
+    vi.mocked(readAssetDuration).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await importB(page)
+    const signal = vi.mocked(readAssetDuration).mock.calls[0]![1]
+    routeState.current!.params = {}
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    finish(8); await flushPromises()
+    expect(page.findAll('.clip-item')).toHaveLength(0)
+    expect(page.findAll('.project-assets li')).toHaveLength(0)
   })
 })
 

@@ -28,12 +28,12 @@ export class ProjectsService {
   }
 
   private async checkAsset(snapshot: ProjectSnapshot) {
-    if (!snapshot.assetId) return; // 空项目也是有效项目。
-    const asset = await this.prisma.asset.findUnique({
-      where: { id: snapshot.assetId },
-    });
-    if (!asset || asset.type !== 'video')
-      throw new BadRequestException('项目中的视频素材不存在');
+    const ids = snapshot.assets?.map(a => a.id) ?? (snapshot.assetId ? [snapshot.assetId] : []);
+    // 最多10份素材，逐一检查实际资产，不因为第一个存在就接受整个项目。
+    for (const id of ids) {
+      const asset = await this.prisma.asset.findUnique({ where: { id } });
+      if (!asset || asset.type !== 'video') throw new BadRequestException('项目中的视频素材不存在');
+    }
   }
 
   async create(body: unknown) {

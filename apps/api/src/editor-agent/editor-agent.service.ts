@@ -67,8 +67,11 @@ export class EditorAgentService {
         const project = await this.prisma.editorProject.findUnique({
           where: { id: snapshot.projectId },
         });
-        const saved = project?.snapshot as { assetId?: string } | undefined;
-        if (saved?.assetId !== snapshot.assetId)
+        const saved = project?.snapshot as { assetId?: string; assets?: { id: string }[] } | undefined;
+        const belongs = saved?.assets
+          ? saved.assets.some(a => a.id === snapshot.assetId)
+          : saved?.assetId === snapshot.assetId;
+        if (!belongs)
           throw new NotFoundException('视频不属于当前编辑项目');
       }
       return;

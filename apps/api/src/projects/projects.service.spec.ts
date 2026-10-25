@@ -33,6 +33,30 @@ beforeEach(() => {
 });
 
 describe('独立编辑项目', () => {
+  const multi = () => ({ ...input(), snapshot: { ...input().snapshot, assets: [
+    { id: 'upload-a', name: 'A', duration: 5 }, { id: 'upload-b', name: 'B', duration: 8 },
+  ], clips: [...input().snapshot.clips, { id: 'clip-b', assetId: 'upload-b', sourceStart: 2, sourceEnd: 8 }] } });
+  it('多素材项目检查集合中的每份资产，保存各自的片段引用', async () => {
+    await service.create(multi());
+    expect(db.asset.findUnique.mock.calls.map(c => c[0].where.id)).toEqual(['upload-a', 'upload-b']);
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: multi() });
+  });
+  it('第二份资产不存在也不能写入半份项目', async () => {
+    db.asset.findUnique.mockResolvedValueOnce({ type: 'video' }).mockResolvedValueOnce(null);
+    await expect(service.create(multi())).rejects.toThrow('素材不存在');
+    expect(db.editorProject.create).not.toHaveBeenCalled();
+  });
+  it.each(['duplicate', 'missing', 'range', 'root', 'limit'])(
+    '拒绝无效多素材快照：%s', kind => {
+      const body = multi();
+      if (kind === 'duplicate') body.snapshot.assets.push(body.snapshot.assets[0]!);
+      if (kind === 'missing') body.snapshot.clips[1]!.assetId = 'unknown';
+      if (kind === 'range') body.snapshot.clips[1]!.sourceEnd = 9;
+      if (kind === 'root') body.snapshot.assetId = 'upload-b';
+      if (kind === 'limit') body.snapshot.assets = Array.from({ length: 11 }, (_, i) => ({ id: `a${i}`, name: 'A', duration: 8 }));
+      expect(() => parseProjectInput(body)).toThrow('无效');
+    },
+  );
   it('空项目不要求素材或生成任务', async () => {
     const body = {
       name: '空项目',

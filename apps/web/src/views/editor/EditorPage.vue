@@ -3,7 +3,8 @@ import { computed, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue
 import { useRouter, useRoute, RouterLink, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import { getAssetFileUrl, uploadEditorVideo } from '@/shared/api/assets'
-import { getEditorProject, getEditorProjectList, saveEditorProject, projectSnapshotSchema, type EditorProject, type ProjectSnapshot } from '@/shared/api/editorProjects'
+import { getEditorProject, getEditorProjectList, saveEditorProject, getSnapshotAssets, type EditorProject, type ProjectSnapshot, type ProjectAsset } from '@/shared/api/editorProjects'
+import { readAssetDuration } from './assetMetadata'
 import { isValidTrimRange } from '@/shared/api/editorAgent'
 import { useTrimAgent } from './useTrimAgent'
 import {
@@ -19,6 +20,7 @@ const route = useRoute()
 // taskId只用于兼容旧的“生成结果进入编辑”入口；独立项目不需要它。
 const taskId = computed(() => typeof route.params.taskId === 'string' ? route.params.taskId : '')
 const assetId = ref('')
+const taskAssetId = ref('') // 只有这个素材可以沿用旧taskId校验。
 const savedProject = shallowRef<EditorProject | null>(null)
 const projectName = ref('未命名项目')
 const isSaving = ref(false)
@@ -28,7 +30,10 @@ const savedSignature = ref('')
 const projectList = ref<Awaited<ReturnType<typeof getEditorProjectList>>>([])
 const newDraftNumber = ref(0)
 let restoreSnapshot: ProjectSnapshot | null = null
-let initializedAssetId = ''
+let pendingSourceTime = 0
+let metadataController: AbortController | null = null
+// 加载/失败是运行态，不放进撤销快照或项目JSON。
+const assetLoadState = ref<Record<string, 'loading' | 'ready' | 'error'>>({})
 // 单调递增的编辑版本，不是撤销栈长度。撤销也增加版本，避免旧AI响应“复活”。
 const editRevision = ref(0)
 let loadNumber = 0
@@ -69,23 +74,26 @@ type VideoClip={
 }
 // 定义类型
 type EditorState = {
+  assets: ProjectAsset[]
   clips: VideoClip[]
   selectedClipId: string | null
 }
 // 正式编辑数据只保存在这里，不再另外维护一份trimStart/trimEnd。定义响应式变量
 const editorState = ref<EditorState>({
+  assets: [],
   clips: [],
   selectedClipId: null,
 })
 function projectInput() {
   return { name: projectName.value.trim(), snapshot: {
-    assetId: assetId.value || null, ...copyEditorState(editorState.value),
+    assetId: editorState.value.assets[0]?.id ?? null, ...copyEditorState(editorState.value),
   } }
 }
 function signature() {
   const input = projectInput()
   // 单纯选择片段不是内容编辑，不因此显示“未保存”。
-  return JSON.stringify({ name: input.name, assetId: input.snapshot.assetId, clips: input.snapshot.clips })
+  // 时长是媒体事实，不因首次读取旧项目元数据而误标为用户改动。
+  return JSON.stringify({ name: input.name, assets: input.snapshot.assets.map(a => ({ id: a.id, name: a.name })), clips: input.snapshot.clips })
 }
 const isDirty = computed(() => signature() !== savedSignature.value)
 const saveStatus = computed(() => isSaving.value ? '保存中…' : isDirty.value ? '未保存' : savedProject.value ? '已保存' : '尚未保存项目')
@@ -118,7 +126,9 @@ async function uploadVideo(event: Event) {
   const input = event.currentTarget as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || assetId.value || isUploading.value || isSaving.value || isLoading.value) return
+  if (!file || isUploading.value || isSaving.value || isLoading.value || isTimelineInteracting.value) return
+  if (editorState.value.assets.length >= 10) { projectError.value = '当前项目最多加入10份视频素材'; return }
+  if (editorState.value.clips.length >= 200) { projectError.value = '当前时间线最多200个片段'; return }
   const number = loadNumber
   isUploading.value = true
   projectError.value = ''
@@ -127,14 +137,65 @@ async function uploadVideo(event: Event) {
   try {
     const asset = await uploadEditorVideo(file)
     if (number !== loadNumber) return
-    assetId.value = asset.id
-    // 使用持久化文件接口，不把临时blob地址保存到项目。
-    videoSrc.value = getAssetFileUrl(asset.id)
+    if (!editorState.value.clips.length) {
+      // 首素材保持原来的初始化方式，不制造一条可撤销的“初始化”。
+      editorState.value.assets = [{ id: asset.id, name: file.name.slice(0, 80) || '上传视频', duration: null }]
+      activateClipSource({ id: '', assetId: asset.id, sourceStart: 0, sourceEnd: 0 }, 0)
+    } else {
+      assetLoadState.value[asset.id] = 'loading'
+      metadataController = new AbortController()
+      const duration = await readAssetDuration(asset.id, metadataController.signal)
+      if (number !== loadNumber) return
+      assetLoadState.value[asset.id] = 'ready'
+      // 读取成功后才提交；失败不改原时间线，也不清空原来的重做记录。
+      const next = copyEditorState(editorState.value)
+      const clip = { id: crypto.randomUUID(), assetId: asset.id, sourceStart: 0, sourceEnd: duration }
+      next.assets.push({ id: asset.id, name: file.name.slice(0, 80) || '上传视频', duration })
+      next.clips.push(clip)
+      next.selectedClipId = clip.id
+      commitEditorChange(next)
+    }
   } catch (error) {
     if (number === loadNumber) projectError.value = error instanceof Error ? error.message : '上传失败'
   } finally {
-    if (number === loadNumber) isUploading.value = false
+    if (number === loadNumber) { isUploading.value = false; metadataController = null }
   }
+}
+
+function assetName(id: string) {
+  return editorState.value.assets.find(a => a.id === id)?.name ?? '视频素材'
+}
+
+function addAssetClip(id: string) {
+  if (!isMediaReady.value || isTimelineInteracting.value || isUploading.value || editorState.value.clips.length >= 200) return
+  const asset = editorState.value.assets.find(a => a.id === id)
+  if (!asset?.duration) return
+  const next = copyEditorState(editorState.value)
+  const clip = { id: crypto.randomUUID(), assetId: id, sourceStart: 0, sourceEnd: asset.duration }
+  next.clips.push(clip)
+  next.selectedClipId = clip.id
+  commitEditorChange(next)
+}
+
+// 选择片段只切换“当前播放器资源”，不能重建整个项目的片段数组。
+function activateClipSource(clip: VideoClip, time = clip.sourceStart) {
+  if (assetId.value === clip.assetId && isMediaReady.value && !videoError.value) {
+    if (videoElement.value) videoElement.value.currentTime = time
+    currentTime.value = time
+    return
+  }
+  videoElement.value?.pause()
+  trimAgent.reset()
+  clearTrimDrag()
+  clipReorder.cancel()
+  pendingSourceTime = time
+  isMediaReady.value = false
+  currentTime.value = 0
+  totalDuration.value = 0
+  videoError.value = ''
+  assetId.value = clip.assetId
+  assetLoadState.value[clip.assetId] = 'loading'
+  videoSrc.value = getAssetFileUrl(clip.assetId)
 }
 
 function canLeave() {
@@ -211,7 +272,7 @@ const clipReorder = reactive(useClipReorder({
   canStart: () =>
     isMediaReady.value &&
     !!videoElement.value &&
-    !trimDrag.value,
+    !trimDrag.value && !isUploading.value,
 
   getClips: () => projectClips.value,
   getTimeline: () => timelineElement.value,
@@ -239,10 +300,21 @@ const clipReorder = reactive(useClipReorder({
   commit: moveClipTo,
 }))
 
-// 裁剪与排序都属于一次尚未结束的时间线交互。
+// 导入期间也暂时锁住编辑，避免“拖拽草稿尚未结束，导入又提交了正式状态”。
 const isTimelineInteracting = computed(() =>
-  !!trimDrag.value || clipReorder.isPending,
+  !!trimDrag.value || clipReorder.isPending || isUploading.value,
 )
+function startClipReorder(event: PointerEvent, id: string) {
+  if (event.button !== 0 || !event.isPrimary) return
+  const clip = editorState.value.clips.find(c => c.id === id)
+  if (!clip || isTimelineInteracting.value) return
+  if (clip.assetId !== assetId.value || !isMediaReady.value) {
+    // 不对尚未加载的新资源启动排序：先选中并加载，再允许拖动。
+    selectClip(id)
+    return
+  }
+  clipReorder.start(event, id)
+}
 const displayedRange = computed(() => trimDraft.value ?? {
   start: trimStart.value,
   end: trimEnd.value,
@@ -325,7 +397,9 @@ const mediaTimeTolerance = 0.001
 const trimAgent = reactive(useTrimAgent({
   getSelectedClipId: () => selectedClip.value?.id ?? null,
   getSnapshot: () => isMediaReady.value && selectedClip.value ? {
-    ...(savedProject.value?.snapshot.assetId === assetId.value ? { projectId: savedProject.value.id } : taskId.value ? { taskId: taskId.value } : {}),
+    ...(savedProject.value && getSnapshotAssets(savedProject.value.snapshot).some(a => a.id === assetId.value)
+      ? { projectId: savedProject.value.id }
+      : taskId.value && taskAssetId.value === assetId.value ? { taskId: taskId.value } : {}),
     assetId: assetId.value, duration: totalDuration.value,
     revision: editRevision.value, range: { start: trimStart.value, end: trimEnd.value },
   } : null,
@@ -351,6 +425,7 @@ const projectDuration = computed(() => {
   const clips = projectClips.value
   return clips[clips.length - 1]?.projectEnd ?? 0
 })
+const hasMultipleSources = computed(() => new Set(editorState.value.clips.map(c => c.assetId)).size > 1)
 
 // 拖动时使用按下瞬间的比例。
 // 正常状态使用最新成片总时长。
@@ -389,6 +464,7 @@ const timelineClips = computed(() => {
 
     return {
       id: clip.id,
+      sourceName: assetName(clip.assetId),
       isSelected,
       duration: range.end - range.start,
 
@@ -415,7 +491,7 @@ const currentProjectTime = computed<number | null>(() => {
     item => item.id === editorState.value.selectedClipId,
   )
 
-  if (!clip || !Number.isFinite(currentTime.value)) {
+  if (!isMediaReady.value || !clip || clip.assetId !== assetId.value || !Number.isFinite(currentTime.value)) {
     return null
   }
 // 获取本次使用的有效范围
@@ -482,6 +558,8 @@ watch(
     // 每次加载使用不同编号。
     // 如果用户切换任务，旧请求即使晚回来，也不能覆盖新任务。
     const number = ++loadNumber
+    metadataController?.abort()
+    metadataController = null
 
     // 清理上一个任务的建议、预览和拖拽状态。
     trimAgent.reset()
@@ -497,7 +575,8 @@ watch(
     videoError.value = ''
     videoSrc.value = ''
     assetId.value = ''
-    editorState.value = { clips: [], selectedClipId: null }
+    taskAssetId.value = ''
+    editorState.value = { assets: [], clips: [], selectedClipId: null }
     undoStack.value = []
     redoStack.value = []
     savedProject.value = null
@@ -506,7 +585,8 @@ watch(
     isSaving.value = false
     isUploading.value = false
     restoreSnapshot = null
-    initializedAssetId = ''
+    pendingSourceTime = 0
+    assetLoadState.value = {}
     projectList.value = []
     savedSignature.value = signature()
 
@@ -517,11 +597,12 @@ watch(
         savedProject.value = project
         projectName.value = project.name
         restoreSnapshot = project.snapshot
-        assetId.value = project.snapshot.assetId ?? ''
         // 在媒体就绪前也保留已保存的快照，不被完整片段初始化覆盖。
-        editorState.value = copyEditorState(project.snapshot)
+        editorState.value = copyEditorState({ ...project.snapshot, assets: getSnapshotAssets(project.snapshot) })
         savedSignature.value = signature()
-        if (assetId.value) videoSrc.value = getAssetFileUrl(assetId.value)
+        const selected = editorState.value.clips.find(c => c.id === editorState.value.selectedClipId) ?? editorState.value.clips[0]
+        if (selected) activateClipSource(selected)
+        else if (project.snapshot.assetId) activateClipSource({ id: '', assetId: project.snapshot.assetId, sourceStart: 0, sourceEnd: 0 })
         return
       }
       if (!taskId.value) {
@@ -550,6 +631,9 @@ watch(
       }
 
       assetId.value = task.assetId
+      taskAssetId.value = task.assetId
+      editorState.value.assets = [{ id: task.assetId, name: '生成视频', duration: null }]
+      assetLoadState.value[task.assetId] = 'loading'
 
       // 使用已保存的本地视频，不使用方舟临时地址。
       // 地址赋值后，video元素才开始加载媒体。
@@ -576,6 +660,7 @@ watch(
 
 onBeforeUnmount(() => {
   loadNumber++
+  metadataController?.abort()
   // 离开编辑器后不再检查播放位置，也不让旧play()结果修改页面状态。
   stopRangePreview()
   clearTrimDrag()
@@ -584,7 +669,8 @@ onBeforeUnmount(() => {
 })
 
 // 读取视频文件的真实时长
-function handleLoadedMetadata() {
+function handleLoadedMetadata(event?: Event) {
+  if (event && event.currentTarget !== videoElement.value) return
   trimAgent.reset()
   stopRangePreview()
   isMediaReady.value = false
@@ -597,6 +683,7 @@ function handleLoadedMetadata() {
   }
 
   if (!Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 3600) {
+    assetLoadState.value[assetId.value] = 'error'
     videoError.value = '无法读取视频时长，请检查视频文件（最长1小时）'
     return
   }
@@ -604,19 +691,18 @@ function handleLoadedMetadata() {
   totalDuration.value = video.duration
   currentTime.value = video.currentTime
 
-  // 同一文件可能重复触发元数据事件，不能因此清空编辑或撤销历史。
-  if (initializedAssetId === assetId.value) {
-    isMediaReady.value = true
+  // 每份素材只用自己的实际时长校验，不能拿A的时长验证B。
+  if (editorState.value.clips.some(c => c.assetId === assetId.value &&
+    !isValidTrimRange({ start: c.sourceStart, end: c.sourceEnd }, video.duration))) {
+    assetLoadState.value[assetId.value] = 'error'
+    videoError.value = '保存的片段超出当前素材范围，未覆盖原项目，请检查素材'
     return
   }
-  if (restoreSnapshot?.clips.length) {
-    const parsed = projectSnapshotSchema.safeParse(restoreSnapshot)
-    if (!parsed.success || parsed.data.clips.some(c => !isValidTrimRange({ start: c.sourceStart, end: c.sourceEnd }, video.duration))) {
-      videoError.value = '保存的片段超出当前素材范围，未覆盖原项目，请检查素材'
-      return
-    }
-    editorState.value = copyEditorState(parsed.data)
-  } else {
+  const initializing = !!restoreSnapshot || !editorState.value.clips.length
+  const asset = editorState.value.assets.find(a => a.id === assetId.value)
+  if (asset) asset.duration = video.duration
+  assetLoadState.value[assetId.value] = 'ready'
+  if (!editorState.value.clips.length) {
     // 只有首次导入素材，才建立完整片段；已保存项目走上面的恢复分支。
     const initialClip: VideoClip = {
       id: crypto.randomUUID(),
@@ -625,22 +711,27 @@ function handleLoadedMetadata() {
       sourceEnd: video.duration,
     }
     editorState.value = {
+      assets: editorState.value.assets,
       clips: [initialClip],
       selectedClipId: initialClip.id,
     }
   }
-  initializedAssetId = assetId.value
   restoreSnapshot = null
 
   // 新素材初始化也要让之前的编辑版本失效。
-  editRevision.value++
+  if (initializing) editRevision.value++
 
   // 初始化不是用户编辑，不应该进入撤销历史。
-  undoStack.value = []
-  redoStack.value = []
+  if (initializing) { undoStack.value = []; redoStack.value = [] }
 
   trimError.value = ''
   isMediaReady.value = true
+  // 切源后才能定位；loadedmetadata之前写currentTime可能失败或作用于旧文件。
+  if (pendingSourceTime) {
+    video.currentTime = pendingSourceTime
+    currentTime.value = pendingSourceTime
+  }
+  pendingSourceTime = 0
 }
 
 // 创建一份独立的编辑快照。
@@ -648,6 +739,7 @@ function handleLoadedMetadata() {
 // 这适用于裁剪、分割等操作：先准备下一份状态，再统一提交，避免修改一半就被页面读取到。场景2：保存撤销历史
 function copyEditorState(state: EditorState): EditorState {
   return {
+    assets: state.assets.map(asset => ({ ...asset })),
     selectedClipId: state.selectedClipId,
     clips: state.clips.map(clip => ({
       ...clip,
@@ -666,6 +758,8 @@ function applyEditorState(state: EditorState) {
   // 版本只往前走。
 // 撤销虽然恢复旧内容，但也是一次新发生的状态变化，不能恢复旧版本号。
   editRevision.value++
+  const selected = selectedClip.value
+  if (selected && selected.assetId !== assetId.value) activateClipSource(selected)
 }
 
 // 用户完成了一次新的有效编辑时,场景1：人工裁剪提交,场景2：拖拽松手,场景3：用户确认应用 AI 建议,场景4：以后分割片段
@@ -874,22 +968,18 @@ function moveSelectedClip(direction: -1 | 1) {
 
 // 片段选择函数
 function selectClip(clipId: string) {
-  if (!isMediaReady.value || isTimelineInteracting.value) return
+  if (isLoading.value || isTimelineInteracting.value) return
 
   const clip = editorState.value.clips.find(item => item.id === clipId)
   const video = videoElement.value
 
-  if (!clip || !video) return
-
-  // 当前这一步只处理同一个视频资产拆出的多个片段。
-  // 其他资产的加载与切换以后再接。
-  if (clip.assetId !== assetId.value) return
+  if (!clip) return
 
   // 重复点击当前片段，不打断正在进行的预览或AI请求。
-  if (clip.id === editorState.value.selectedClipId) return
+  if (clip.id === editorState.value.selectedClipId && isMediaReady.value) return
 
   stopRangePreview()
-  video.pause()
+  video?.pause()
 
   // 清除上一片段的建议，并停止接收它尚未返回的响应。
   // 不能让针对A片段的建议出现在B片段上。
@@ -901,8 +991,7 @@ function selectClip(clipId: string) {
   previewError.value = ''
 
   // 选择片段后，把画面定位到它在原素材中的起点。
-  video.currentTime = clip.sourceStart
-  currentTime.value = video.currentTime
+  activateClipSource(clip)
 }
 
 // 撤销逻辑
@@ -1097,6 +1186,10 @@ function stopRangePreview() {
 // 每次点击都从成片开头播放，暂不做暂停后续播。
 function previewProject() {
   if (!isMediaReady.value || isTimelineInteracting.value || isPreviewing.value) return
+  if (hasMultipleSources.value) {
+    previewError.value = '本轮支持多素材逐片段预览，跨文件自动连播将在下一步接入'
+    return
+  }
 
   const clips = editorState.value.clips.map(clip => ({ ...clip }))
   if (!clips.length) return
@@ -1199,7 +1292,8 @@ function checkPreviewFrame() {
   }
 }
 
-function handleVideoPause() {
+function handleVideoPause(event?: Event) {
+  if (event && event.currentTarget !== videoElement.value) return
   const video = videoElement.value
 
   if (
@@ -1215,7 +1309,8 @@ function handleVideoPause() {
   stopRangePreview()
 }
 
-function handleVideoEnded() {
+function handleVideoEnded(event?: Event) {
+  if (event && event.currentTarget !== videoElement.value) return
   if (previewSource.value === 'project') {
     // 原文件末尾不一定是最后一个编辑片段。
     // 但晚到的旧ended事件不能再次切段。
@@ -1229,9 +1324,10 @@ function handleVideoEnded() {
 }
 
 // 当视频播放进度变化时触发，同步当前播放位置
-function handleTimeUpdate() {
+function handleTimeUpdate(event?: Event) {
+  if (event && event.currentTarget !== videoElement.value) return
   const video = videoElement.value
-  if (!video) return
+  if (!video || !isMediaReady.value) return
 
   const range = activePreviewRange.value
 
@@ -1280,8 +1376,7 @@ function handleTimelineClick(event: MouseEvent) {
   const timeline = timelineElement.value
 
   if (
-    !video ||
-    !isMediaReady.value ||
+    isLoading.value ||
     !(timeline instanceof HTMLElement)
   ) {
     return
@@ -1305,15 +1400,14 @@ function handleTimelineClick(event: MouseEvent) {
     ratio * projectDuration.value,
   )
 
-  // 当前仍只处理同一个视频资产拆出的多个片段。
-  if (!target || target.assetId !== assetId.value) {
+  if (!target) {
     return
   }
 
   // 新定位需要退出旧区间预览。
   // 否则旧片段的预览限制可能把播放位置拉回去。
   stopRangePreview()
-  video.pause()
+  video?.pause()
 
   if (editorState.value.selectedClipId !== target.clipId) {
     trimAgent.reset()
@@ -1324,19 +1418,20 @@ function handleTimelineClick(event: MouseEvent) {
   previewError.value = ''
 
   // 播放器接收素材时间，不是成片时间。
-  video.currentTime = target.sourceTime
-
-  handleTimeUpdate()
+  const clip = editorState.value.clips.find(c => c.id === target.clipId)
+  if (clip) activateClipSource(clip, target.sourceTime)
 }
 
 
 // 处理视频文件请求或解码失败
-function handleVideoError() {
+function handleVideoError(event?: Event) {
+  if (event && event.currentTarget !== videoElement.value) return
   trimAgent.reset()
   clearTrimDrag()
   clipReorder.cancel()
   stopRangePreview()
   isMediaReady.value = false
+  assetLoadState.value[assetId.value] = 'error'
   videoError.value = '视频加载失败，文件可能不存在或格式不受支持'
 }
 
@@ -1362,11 +1457,18 @@ function backToCreate() {
     <div class="editor-workspace">
       <aside class="material-panel">
         <h3>项目素材</h3>
-        <label v-if="!assetId" class="upload-video">
-          {{ isUploading ? '正在上传…' : '上传视频（MP4 / WebM，最多100MB）' }}
-          <input type="file" accept="video/mp4,video/webm,.mp4,.webm" :disabled="isLoading || isUploading || isSaving" @change="uploadVideo" />
+        <label class="upload-video">
+          {{ isUploading ? '正在上传并读取素材…' : '上传视频（MP4 / WebM，最多100MB）' }}
+          <input type="file" accept="video/mp4,video/webm,.mp4,.webm" :disabled="isLoading || isUploading || isSaving || isTimelineInteracting || editorState.assets.length >= 10" @change="uploadVideo" />
         </label>
-        <p v-else class="trim-note">当前先编辑一个素材的多个片段。编辑另一个视频请新建项目，不会覆盖本项目。</p>
+        <p class="trim-note">最多10份视频。上传新素材会追加片段，不覆盖之前的剪辑；导入第二份素材只记一次撤销。</p>
+        <ul class="project-assets">
+          <li v-for="asset in editorState.assets" :key="asset.id" class="project-asset">
+            <strong>{{ asset.name }}</strong>
+            <span>{{ asset.duration?.toFixed(2) ?? '待读取' }} 秒 · {{ assetLoadState[asset.id] === 'loading' ? '读取中' : assetLoadState[asset.id] === 'error' ? '读取失败' : assetLoadState[asset.id] === 'ready' ? '元数据已读取' : '待验证' }}</span>
+            <button type="button" :disabled="!asset.duration || !isMediaReady || isUploading || isTimelineInteracting || editorState.clips.length >= 200" @click="addAssetClip(asset.id)">再次加入时间线</button>
+          </li>
+        </ul>
         <p v-if="projectError" class="trim-error">{{ projectError }}</p>
         <section v-if="!assetId && projectList.length">
           <h4>已保存项目</h4>
@@ -1426,11 +1528,12 @@ function backToCreate() {
 
         <template v-else-if="videoSrc">
           <video
+            :key="assetId"
             ref="videoElement"
             :src="videoSrc"
             class="preview-video"
             preload="metadata"
-            :controls="!isTimelineInteracting && previewSource !== 'project'"
+            :controls="isMediaReady && !isTimelineInteracting && previewSource !== 'project'"
             @loadedmetadata="handleLoadedMetadata"
             @timeupdate="handleTimeUpdate"
             @seeking="handleTimeUpdate"
@@ -1514,7 +1617,7 @@ function backToCreate() {
 
               <button
                 type="button"
-                :disabled="isTimelineInteracting || !editorState.clips.length"
+                :disabled="isTimelineInteracting || !editorState.clips.length || hasMultipleSources"
                 @click="previewProject"
               >
                 预览成片
@@ -1529,6 +1632,7 @@ function backToCreate() {
           <p v-if="trimError" class="trim-error">{{ trimError }}</p>
           <p v-if="previewError" class="trim-error">{{ previewError }}</p>
           <p v-if="clipReorder.error" class="trim-error">{{ clipReorder.error }}</p>
+          <p v-if="hasMultipleSources" class="trim-note">本轮支持点击片段、预览所选区间；跨文件自动连播将在下一步接入。</p>
           <p v-if="isPreviewing && previewSource === 'agent'" class="trim-note">正在预览 AI 建议区间，正式裁剪范围未改变。</p>
           <p v-if="trimDrag" class="trim-note">正在预览调整，松手确认，按 Esc 取消。</p>
           <p class="trim-note">
@@ -1544,12 +1648,13 @@ function backToCreate() {
         <span>成片时间线</span>
         <span>片段按顺序拼接；列表中的范围仍为原素材时间</span>
       </div>
-      <div v-if="isMediaReady" class="clip-list">
+      <div v-if="editorState.clips.length && !isLoading" class="clip-list">
         <button
           v-for="(clip, index) in editorState.clips"
           :key="clip.id"
           type="button"
           class="clip-item"
+          :title="assetName(clip.assetId)"
           :class="{ 'is-selected': clip.id === editorState.selectedClipId }"
           :disabled="isTimelineInteracting"
           @click="selectClip(clip.id)"
@@ -1560,7 +1665,7 @@ function backToCreate() {
         </button>
       </div>
       <div
-        v-if="isMediaReady"
+        v-if="editorState.clips.length && !isLoading"
         ref="timelineElement"
         class="timeline-body"
         @pointerdown="suppressTimelineClick = false"
@@ -1589,7 +1694,7 @@ function backToCreate() {
               'is-reordering': clipReorder.draggedClipId === clip.id,
             }"
             :style="clip.style"
-            @pointerdown="clipReorder.start($event, clip.id)"
+            @pointerdown="startClipReorder($event, clip.id)"
           >
             <!--
               外层对应完整的时间范围。
@@ -1611,6 +1716,7 @@ function backToCreate() {
               >│</button>
 
               <span class="clip-label">
+                <template v-if="hasMultipleSources">{{ clip.sourceName }} · </template>
                 片段 {{ index + 1 }} · {{ clip.duration.toFixed(2) }} 秒
               </span>
 
@@ -1656,6 +1762,8 @@ function backToCreate() {
 .project-toolbar input { width: 160px; }
 .upload-video { display: block; font-size: 13px; margin-bottom: 16px; }
 .upload-video input { max-width: 100%; margin-top: 8px; }
+.project-assets { list-style: none; padding: 0; }
+.project-asset { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; padding: 10px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
 .editor-page{
   display: flex;
   flex-direction: column;

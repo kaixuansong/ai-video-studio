@@ -1,8 +1,9 @@
 import { BadRequestException } from '@nestjs/common';
 
 export type ProjectSnapshot = {
-  // 首版播放器一次处理一个素材；片段仍各自引用资产，未来不以任务作为项目身份。
+  // assetId保留为旧协议兼容字段；素材引用改为集合。
   assetId: string | null;
+  assets?: { id: string; name: string; duration: number | null }[];
   clips: {
     id: string;
     assetId: string;
@@ -32,24 +33,40 @@ export function parseProjectInput(value: unknown) {
   )
     return fail();
   if (!Array.isArray(s.clips) || s.clips.length > 200) return fail();
+  let assets: NonNullable<ProjectSnapshot['assets']> | undefined;
+  if ('assets' in s) {
+    if (!Array.isArray(s.assets) || s.assets.length > 10) return fail();
+    assets = s.assets.map((value: unknown) => {
+      if (!value || typeof value !== 'object') return fail();
+      const a = value as Record<string, unknown>;
+      if (typeof a.id !== 'string' || !a.id || a.id.length > 200 ||
+        typeof a.name !== 'string' || !a.name.trim() || a.name.length > 80 ||
+        (a.duration !== null && (typeof a.duration !== 'number' || !Number.isFinite(a.duration) || a.duration <= 0 || a.duration > 3600))) return fail();
+      return { id: a.id, name: a.name.trim(), duration: a.duration as number | null };
+    });
+    if (new Set(assets.map(a => a.id)).size !== assets.length || s.assetId !== (assets[0]?.id ?? null)) return fail();
+  }
+  const assetIds = assets?.map(a => a.id) ?? (s.assetId ? [s.assetId] : []);
   const ids = new Set<string>();
   const clips = s.clips.map((value: unknown) => {
     if (!value || typeof value !== 'object') return fail();
     const c = value as Record<string, unknown>;
+    const sourceDuration = assets?.find(a => a.id === c.assetId)?.duration;
     if (
       typeof c.id !== 'string' ||
       !c.id ||
       c.id.length > 200 ||
       ids.has(c.id) ||
       typeof c.assetId !== 'string' ||
-      c.assetId !== s.assetId ||
+      !assetIds.includes(c.assetId) ||
       typeof c.sourceStart !== 'number' ||
       !Number.isFinite(c.sourceStart) ||
       c.sourceStart < 0 ||
       typeof c.sourceEnd !== 'number' ||
       !Number.isFinite(c.sourceEnd) ||
       c.sourceEnd > 3600 ||
-      c.sourceEnd <= c.sourceStart
+      c.sourceEnd <= c.sourceStart ||
+      (sourceDuration != null && c.sourceEnd > sourceDuration)
     )
       return fail();
     ids.add(c.id);
@@ -70,6 +87,7 @@ export function parseProjectInput(value: unknown) {
     name: data.name.trim(),
     snapshot: {
       assetId: s.assetId,
+      ...(assets ? { assets } : {}),
       clips,
       selectedClipId: s.selectedClipId,
     } as ProjectSnapshot,
