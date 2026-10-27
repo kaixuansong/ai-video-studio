@@ -36,3 +36,17 @@ export async function uploadEditorVideo(file: File) {
   if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string') throw new Error('上传结果无效')
   return { id: data.id }
 }
+
+export async function uploadEditorAudio(file: File) {
+  if (!file.size || file.size > 20 * 1024 * 1024) throw new Error('音频大小须在0～20MB之间')
+  const body = new FormData()
+  body.append('file', file)
+  const response = await fetch('/api/assets/upload-audio', { method: 'POST', body })
+  const data: unknown = await response.json()
+  if (!response.ok) {
+    const message = data && typeof data === 'object' && 'message' in data ? data.message : null
+    throw new Error(typeof message === 'string' ? message : '音频上传失败')
+  }
+  if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string') throw new Error('上传结果无效')
+  return { id: data.id }
+}

@@ -113,6 +113,31 @@ export class AssetsService {
     });
   }
 
+  async uploadAudio(file?: { buffer: Buffer; originalname: string; size: number }) {
+    if (!file || !file.size || file.size > 20 * 1024 * 1024) {
+      throw new BadRequestException('请选择不超过20MB的MP3或WAV音频');
+    }
+    // 检查文件签名，不相信扩展名。这里只识别格式，能否解码仍由浏览器验证。
+    const b = file.buffer;
+    const mp3 = b.length >= 4 && (b.toString('ascii', 0, 3) === 'ID3' ||
+      (b[0] === 0xff && (b[1]! & 0xe0) === 0xe0 && (b[1]! & 0x06) !== 0));
+    const wav = b.length >= 12 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WAVE';
+    if (!mp3 && !wav) throw new BadRequestException('仅支持MP3或WAV，文件内容无效');
+    const storageKey = `audio/upload-${randomUUID()}.${mp3 ? 'mp3' : 'wav'}`;
+    const path = join(process.cwd(), 'storage', storageKey);
+    await mkdir(join(process.cwd(), 'storage', 'audio'), { recursive: true });
+    await writeFile(path, b);
+    try {
+      return await this.prisma.asset.create({ data: {
+        name: file.originalname.slice(0, 80) || '背景音乐', type: 'audio', storageKey,
+        mimeType: mp3 ? 'audio/mpeg' : 'audio/wav',
+      } });
+    } catch (error) {
+      await unlink(path).catch(() => undefined);
+      throw error;
+    }
+  }
+
   async findAll() {
     return this.prisma.asset.findMany({
       orderBy: {

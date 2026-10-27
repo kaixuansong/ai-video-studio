@@ -43,4 +43,10 @@ export class AssetsController {
 
     return response.sendFile(filePath);
   }
+
+  @Post('upload-audio')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 20 * 1024 * 1024, files: 1, fields: 0 } }))
+  uploadAudio(@UploadedFile() file?: { buffer: Buffer; originalname: string; size: number }) {
+    return this.assetsService.uploadAudio(file);
+  }
 }

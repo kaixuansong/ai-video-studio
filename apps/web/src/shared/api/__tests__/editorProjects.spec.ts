@@ -1,11 +1,74 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getEditorProject, getEditorProjectList, getSnapshotAssets, projectSnapshotSchema, saveEditorProject } from '../editorProjects'
-import { uploadEditorVideo } from '../assets'
+import { getEditorProject, getEditorProjectList, getSnapshotAssets, getSnapshotAudioClips, projectSnapshotSchema, saveEditorProject } from '../editorProjects'
+import { uploadEditorVideo, uploadEditorAudio } from '../assets'
 const fetchMock = vi.fn<typeof fetch>()
 const input = () => ({ name: '草稿', snapshot: { assetId: 'asset-a', clips: [{ id: 'c1', assetId: 'asset-a', sourceStart: 1, sourceEnd: 4 }], selectedClipId: 'c1' } })
 beforeEach(() => { vi.resetAllMocks(); vi.stubGlobal('fetch', fetchMock) })
 afterEach(() => vi.unstubAllGlobals())
 describe('编辑项目与上传协议', () => {
+  const audio = () => ({ id: 'a1', assetId: 'music', name: '音乐', duration: 300, volume: .5, start: 1, sourceStart: 60, sourceEnd: 65 })
+  it('音频片段数组完整保存，旧对象读时转换，明确的空数组不复活旧音乐', () => {
+    const snapshot = { ...input().snapshot, audioClips: [audio(), { ...audio(), id: 'a2', start: 6, sourceStart: 65, sourceEnd: 70 }] }
+    expect(projectSnapshotSchema.parse(snapshot).audioClips).toEqual(snapshot.audioClips)
+    const backgroundAudio = { assetId: 'music', name: '旧音乐', duration: 8, volume: .5 }
+    expect(getSnapshotAudioClips({ backgroundAudio })).toEqual([{ ...backgroundAudio, id: 'legacy-audio-music', start: 0, sourceStart: 0, sourceEnd: 8 }])
+    expect(getSnapshotAudioClips({ audioClips: [], backgroundAudio })).toEqual([])
+    expect(getSnapshotAudioClips({})).toEqual([])
+  })
+  it.each([{ id: '' }, { start: -1 }, { sourceEnd: 301 }, { sourceStart: 65 }, { volume: 1.1 }])('音频片段入口拒绝非法参数%o', patch => {
+    expect(projectSnapshotSchema.safeParse({ ...input().snapshot, audioClips: [{ ...audio(), ...patch }] }).success).toBe(false)
+  })
+  it.each(['duplicate', 'overlap', 'asset', 'duration', 'limit'])('音频单轨约束：%s', kind => {
+    const clips = [audio(), { ...audio(), id: 'a2', start: 6 }]
+    if (kind === 'duplicate') clips[1]!.id = 'a1'
+    if (kind === 'overlap') clips[1]!.start = 5.9
+    if (kind === 'asset') clips[1]!.assetId = 'another'
+    if (kind === 'duration') clips[1]!.duration = 301
+    if (kind === 'limit') clips.push(...Array.from({ length: 99 }, (_, i) => ({ ...audio(), id: `extra-${i}`, start: 20 + i * 5 })))
+    expect(projectSnapshotSchema.safeParse({ ...input().snapshot, audioClips: clips }).success).toBe(false)
+  })
+  it('背景音乐可保存，旧快照无字段仍可读；null表示删除引用', () => {
+    const backgroundAudio = { assetId: 'music-1', name: '音乐', duration: 8, volume: .5 }
+    expect(projectSnapshotSchema.parse({ ...input().snapshot, backgroundAudio }).backgroundAudio).toEqual(backgroundAudio)
+    expect(projectSnapshotSchema.parse(input().snapshot).backgroundAudio).toBeUndefined()
+    expect(projectSnapshotSchema.parse({ ...input().snapshot, backgroundAudio: null }).backgroundAudio).toBeNull()
+  })
+  it.each([{ volume: -1 }, { volume: 1.1 }, { duration: 0 }, { duration: 3601 }, { assetId: '' },
+    { start: -1 }, { start: null }, { start: 720001 }, { sourceStart: -1 }, { sourceStart: 8 },
+    { sourceEnd: 9 }, { sourceStart: 5, sourceEnd: 5 }, { sourceStart: 6, sourceEnd: 5 }])('音乐协议拒绝%o', patch => {
+    expect(projectSnapshotSchema.safeParse({ ...input().snapshot, backgroundAudio: {
+      assetId: 'music', name: '音乐', duration: 8, volume: .5, ...patch,
+    } }).success).toBe(false)
+  })
+  it('音频独立位置与源范围在原项目接口中完整保留', () => {
+    const backgroundAudio = { assetId: 'music', name: '音乐', duration: 300, volume: .5,
+      start: 2, sourceStart: 60, sourceEnd: 65 }
+    expect(projectSnapshotSchema.parse({ ...input().snapshot, backgroundAudio }).backgroundAudio).toEqual(backgroundAudio)
+  })
+  it('音频上传走独立multipart入口，失败不返回伪资产', async () => {
+    const file = new File(['RIFF0000WAVE'], 'music.wav', { type: 'audio/wav' })
+    fetchMock.mockResolvedValueOnce(Response.json({ id: 'music-1' }))
+    expect(await uploadEditorAudio(file)).toEqual({ id: 'music-1' })
+    expect(fetchMock.mock.calls[0]![0]).toBe('/api/assets/upload-audio')
+    expect((fetchMock.mock.calls[0]![1]!.body as FormData).get('file')).toBe(file)
+    expect(fetchMock.mock.calls[0]![1]!.headers).toBeUndefined()
+    fetchMock.mockResolvedValueOnce(Response.json({ message: '音频格式无效' }, { status: 400 }))
+    await expect(uploadEditorAudio(file)).rejects.toThrow('格式无效')
+  })
+  it('空音频和超过20MB的文件不发请求', async () => {
+    await expect(uploadEditorAudio(new File([], 'empty.mp3'))).rejects.toThrow('大小')
+    const file = new File(['x'], 'large.wav')
+    Object.defineProperty(file, 'size', { value: 21 * 1024 * 1024 })
+    await expect(uploadEditorAudio(file)).rejects.toThrow('大小')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+  it('有素材但零片段的工程可保存读取，不强制生成默认片段', async () => {
+    const body = { name: '删空工程', snapshot: { assetId: 'asset-a', assets: [{ id: 'asset-a', name: 'A', duration: 5 }], clips: [], selectedClipId: null } }
+    fetchMock.mockResolvedValueOnce(Response.json({ id: 'empty', version: 1, ...body }))
+    expect((await saveEditorProject(body)).snapshot).toEqual(body.snapshot)
+    expect(fetchMock.mock.calls[0]![1]?.method).toBe('POST')
+    expect(projectSnapshotSchema.safeParse({ ...body.snapshot, selectedClipId: 'deleted' }).success).toBe(false)
+  })
   const multi = () => ({ ...input().snapshot, assets: [
     { id: 'asset-a', name: 'A', duration: 5 }, { id: 'asset-b', name: 'B', duration: 8 },
   ], clips: [...input().snapshot.clips, { id: 'c2', assetId: 'asset-b', sourceStart: 2, sourceEnd: 8 }] })

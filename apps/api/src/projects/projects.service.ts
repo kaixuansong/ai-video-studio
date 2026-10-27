@@ -34,6 +34,12 @@ export class ProjectsService {
       const asset = await this.prisma.asset.findUnique({ where: { id } });
       if (!asset || asset.type !== 'video') throw new BadRequestException('项目中的视频素材不存在');
     }
+    // 快照入口已限制同一首音乐；分成多段也只查询一次资产。
+    const musicId = snapshot.audioClips !== undefined ? snapshot.audioClips[0]?.assetId : snapshot.backgroundAudio?.assetId;
+    if (musicId) {
+      const audio = await this.prisma.asset.findUnique({ where: { id: musicId } });
+      if (!audio || audio.type !== 'audio') throw new BadRequestException('项目中的音频素材不存在');
+    }
   }
 
   async create(body: unknown) {

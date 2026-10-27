@@ -5,8 +5,14 @@ import EditorPage from '../EditorPage.vue'
 import { requestTrimProposal, summarizeTrimResult, type EditorSnapshot, type TrimAgentReply } from '@/shared/api/editorAgent'
 import { reactive } from 'vue'
 import { getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
-import { uploadEditorVideo } from '@/shared/api/assets'
+import { uploadEditorVideo, uploadEditorAudio } from '@/shared/api/assets'
+import BackgroundAudio from '../BackgroundAudio.vue'
+import TimelineThumbnails from '../TimelineThumbnails.vue'
 import { readAssetDuration } from '../assetMetadata'
+
+// 缩略图有自己的媒体节点与单元测试；本文件只模拟正式播放器事件。
+vi.mock('../AssetThumbnail.vue', () => ({ default: { template: '<div class="asset-thumbnail-stub"></div>' } }))
+vi.mock('../TimelineThumbnails.vue', () => ({ default: { props: ['assetId', 'sourceStart', 'sourceEnd'], template: '<div class="timeline-thumbnails-stub"></div>' } }))
 
 // 只在自动化测试中替代网络与路由，不调用真实付费服务。
 vi.mock('@/shared/api/videoTasks', () => ({ getVideoTask: vi.fn<typeof getVideoTask>() }))
@@ -16,7 +22,7 @@ vi.mock('@/shared/api/editorProjects', async original => ({
   getEditorProject: vi.fn<typeof getEditorProject>(), getEditorProjectList: vi.fn<typeof getEditorProjectList>(), saveEditorProject: vi.fn<typeof saveEditorProject>(),
 }))
 vi.mock('@/shared/api/assets', async original => ({
-  ...await original<typeof import('@/shared/api/assets')>(), uploadEditorVideo: vi.fn<typeof uploadEditorVideo>(),
+  ...await original<typeof import('@/shared/api/assets')>(), uploadEditorVideo: vi.fn<typeof uploadEditorVideo>(), uploadEditorAudio: vi.fn<typeof uploadEditorAudio>(),
 }))
 vi.mock('@/shared/api/editorAgent', async importOriginal => ({
   ...await importOriginal<typeof import('@/shared/api/editorAgent')>(),
@@ -39,6 +45,7 @@ beforeEach(() => {
   vi.mocked(getEditorProjectList).mockReset().mockResolvedValue([])
   vi.mocked(saveEditorProject).mockReset()
   vi.mocked(uploadEditorVideo).mockReset().mockResolvedValue({ id: 'uploaded-asset' })
+  vi.mocked(uploadEditorAudio).mockReset().mockResolvedValue({ id: 'music-1' })
   vi.mocked(readAssetDuration).mockReset().mockResolvedValue(8)
   routeState.replace.mockReset().mockImplementation(async (to: { params: { projectId: string } }) => {
     routeState.current!.params = to.params
@@ -70,6 +77,1336 @@ async function selectOneToFour() {
   vi.mocked(result.video.pause).mockClear()
   return result
 }
+
+describe('时间线缩略图与编辑状态隔离', () => {
+  it('传正式源范围；草稿、取消和缩放不改变取帧参数，提交/撤销才更新', async () => {
+    const { page, video } = await openEditor()
+    const thumbnails = () => page.findComponent(TimelineThumbnails).props()
+    expect(thumbnails()).toEqual({ assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 })
+    const { start } = prepareHandles(page)
+    await pointer(start, 'pointerdown', 100)
+    await pointer(start, 'pointermove', 200)
+    expect(thumbnails().sourceStart).toBe(0)
+    await pointer(start, 'pointercancel', 200)
+    await page.get('.timeline-zoom-input').setValue('1')
+    expect(thumbnails()).toEqual({ assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 })
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    expect(thumbnails().sourceStart).toBe(1)
+    await clickAction(page, '撤销编辑')
+    expect(thumbnails().sourceStart).toBe(0)
+  })
+  it('分割两段各自取源范围，不以成片起点代替右段源入点', async () => {
+    const { page, video } = await selectOneToFour()
+    video.currentTime = 2
+    await clickAction(page, '分割')
+    expect(page.findAllComponents(TimelineThumbnails).map(c => c.props())).toEqual([
+      { assetId: 'asset-1', sourceStart: 1, sourceEnd: 2 },
+      { assetId: 'asset-1', sourceStart: 2, sourceEnd: 4 },
+    ])
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAllComponents(TimelineThumbnails)).toHaveLength(1)
+  })
+})
+
+describe('最小背景音乐轨', () => {
+  const music = () => ({ assetId: 'music-1', name: '背景音乐.wav', duration: 8, volume: .8 })
+  const saved = (): EditorProject => ({ id: 'music-project', name: '音乐工程', version: 1, snapshot: {
+    assetId: 'asset-1', clips: [{ id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 5 }],
+    selectedClipId: 'clip-1', subtitles: [], backgroundAudio: music(),
+  } })
+  async function openWithMusic(project = saved()) {
+    routeState.current!.params = { projectId: project.id }
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    return openEditor()
+  }
+  async function upload(page: VueWrapper) {
+    const input = page.get('.upload-audio input')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['audio'], '我的配乐.wav', { type: 'audio/wav' })] })
+    await input.trigger('change')
+    await flushPromises()
+  }
+  function longProject(): EditorProject {
+    const project = saved()
+    project.snapshot.clips[0] = { id: 'clip-1', assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 }
+    project.snapshot.backgroundAudio = { ...music(), duration: 300 }
+    return project
+  }
+  function audioHandle(page: VueWrapper, selector = '.audio-handle-end', width = 600) {
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width } as DOMRect)
+    const handle = page.get(selector)
+    let captured = false
+    Object.defineProperties(handle.element, {
+      setPointerCapture: { configurable: true, value: () => { captured = true } },
+      hasPointerCapture: { configurable: true, value: () => captured },
+      releasePointerCapture: { configurable: true, value: () => { captured = false } },
+    })
+    return handle
+  }
+  function pieces() {
+    return [
+      { ...music(), id: 'audio-a', start: 1, sourceStart: 2, sourceEnd: 4 },
+      { ...music(), id: 'audio-b', start: 5, sourceStart: 5, sourceEnd: 8, volume: .3 },
+    ]
+  }
+  function splitProject(): EditorProject {
+    const project = saved()
+    project.snapshot.audioClips = pieces()
+    delete project.snapshot.backgroundAudio
+    return project
+  }
+  it('在纯音频区域分割保留播放头，全部删除并保存重开不复活旧音乐', async () => {
+    const { page } = await openWithMusic(longProject())
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 460 }) // 成片180秒，视频仅5秒。
+    await page.get('.audio-clip').trigger('click')
+    await clickAction(page, '分割音频')
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(180)
+    expect(page.findComponent(BackgroundAudio).props('clips').map(a => [a.start, a.sourceStart, a.sourceEnd])).toEqual([[0, 0, 180], [180, 180, 300]])
+    await page.get('.audio-volume').setValue('25')
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(180)
+    await page.get('.delete-audio').trigger('click')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.start).toBe(180)
+    await page.get('.audio-clip').trigger('click')
+    await page.get('.delete-audio').trigger('click')
+    expect(page.findComponent(BackgroundAudio).exists()).toBe(false)
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: 'music-project', version: 2, ...input }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await flushPromises()
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    expect(submitted.snapshot.audioClips).toEqual([])
+    expect(submitted.snapshot).not.toHaveProperty('backgroundAudio')
+    page.unmount()
+    const { page: restored } = await openWithMusic({ id: 'music-project', version: 2, ...submitted })
+    expect(restored.findComponent(BackgroundAudio).exists()).toBe(false)
+    expect(restored.findAll('.audio-clip')).toHaveLength(0)
+  })
+  it('音频拖动时分割入口禁用，取消不提交；取消后可正常分割', async () => {
+    const { page, video } = await openWithMusic()
+    await page.get('.audio-clip').trigger('click')
+    video.currentTime = 3
+    await page.get('.preview-video').trigger('timeupdate')
+    const handle = audioHandle(page)
+    await pointer(handle, 'pointerdown', 600)
+    await pointer({ element: window }, 'pointermove', 500)
+    expect(actionButton(page, '分割音频').attributes('disabled')).toBeDefined()
+    await clickAction(page, '分割音频')
+    expect(page.findAll('.audio-clip')).toHaveLength(1)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    await clickAction(page, '分割音频')
+    expect(page.findAll('.audio-clip')).toHaveLength(2)
+    await clickAction(page, '撤销编辑')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('非零成片位置及素材入点的分割：复用资产、保留左ID、一次历史、保存后恢复两段', async () => {
+    const project = saved()
+    project.snapshot.backgroundAudio = { ...music(), start: 1, sourceStart: 2, sourceEnd: 7 }
+    const { page, video } = await openWithMusic(project)
+    await page.get('.audio-clip').trigger('click')
+    const media = page.get('.background-audio').element
+    video.currentTime = 3.5 // 视频入点1，最新成片位置2.5；不等待timeupdate。
+    await clickAction(page, '分割音频')
+    const clips = page.findComponent(BackgroundAudio).props('clips')
+    expect(clips).toHaveLength(2)
+    expect(clips[0]).toMatchObject({ id: 'legacy-audio-music-1', assetId: 'music-1', start: 1, sourceStart: 2, sourceEnd: 3.5, volume: .8 })
+    expect(clips[1]).toMatchObject({ assetId: 'music-1', start: 2.5, sourceStart: 3.5, sourceEnd: 7, volume: .8 })
+    expect(clips[1]!.id).not.toBe(clips[0]!.id)
+    expect(page.get('.background-audio').element).toBe(media) // 分割不重载原音乐。
+    expect(page.get('.audio-source-end').element).toHaveProperty('value', '3.50')
+    expect(page.findComponent(BackgroundAudio).props('projectDuration')).toBe(6)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.audio-clip')).toHaveLength(1)
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    expect(page.findComponent(BackgroundAudio).props('clips')).toEqual(clips)
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: project.id, version: 2, ...input }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await flushPromises()
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    expect(submitted.snapshot.audioClips).toEqual(clips)
+    expect(submitted.snapshot).not.toHaveProperty('backgroundAudio')
+    page.unmount()
+    const { page: restored } = await openWithMusic({ id: project.id, version: 2, ...submitted })
+    expect(restored.findAll('.audio-clip')).toHaveLength(2)
+    expect(restored.findComponent(BackgroundAudio).props('clips')).toEqual(clips)
+    expect(restored.get('.project-toolbar').text()).toContain('已保存')
+  })
+  it.each([0, .05, 7.95, 8])('播放头%s不在合法切口内，不改变内容或清空重做', async time => {
+    const { page } = await openWithMusic()
+    await page.get('.audio-clip').trigger('click')
+    await page.get('.audio-volume').setValue('50')
+    await clickAction(page, '撤销编辑')
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 800 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 100 + time * 100 })
+    await clickAction(page, '分割音频')
+    expect(page.findAll('.audio-clip')).toHaveLength(1)
+    expect(page.get('.audio-inspector').text()).toContain('至少各保留0.1秒')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+  })
+  it('恰好0.1秒的浮点切口允许分割；100段上限不产生历史', async () => {
+    const project = saved()
+    project.snapshot.audioClips = [{ ...music(), id: 'tiny', start: .1, sourceStart: .2, sourceEnd: .4 }]
+    const { page, video } = await openWithMusic(project)
+    await page.get('.audio-clip').trigger('click')
+    video.currentTime = 1.2
+    await clickAction(page, '分割音频')
+    expect(page.findAll('.audio-clip')).toHaveLength(2)
+    page.unmount()
+    project.snapshot.audioClips = Array.from({ length: 100 }, (_, i) => ({ ...music(), id: `a${i}`, start: i, sourceStart: 0, sourceEnd: 1 }))
+    const { page: full, video: fullVideo } = await openWithMusic(project)
+    await full.findAll('.audio-clip')[0]!.trigger('click')
+    fullVideo.currentTime = 1.5
+    await clickAction(full, '分割音频')
+    expect(full.findAll('.audio-clip')).toHaveLength(100)
+    expect(full.get('.audio-inspector').text()).toContain('最多100个片段')
+    expect(actionButton(full, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('选择不seek，音量和删除仅影响选中段，删除不前移另一段或视频；撤销逐步恢复', async () => {
+    const { page, video } = await openWithMusic(splitProject())
+    video.currentTime = 2.5
+    await page.get('.preview-video').trigger('timeupdate')
+    await page.findAll('.audio-clip')[1]!.trigger('click')
+    expect(video.currentTime).toBe(2.5)
+    await page.get('.audio-volume').setValue('10')
+    expect(page.findComponent(BackgroundAudio).props('clips').map(a => a.volume)).toEqual([.8, .1])
+    await page.get('.delete-audio').trigger('click')
+    expect(page.findComponent(BackgroundAudio).props('clips')).toEqual([pieces()[0]])
+    expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒'])
+    await clickAction(page, '撤销编辑')
+    await page.findAll('.audio-clip')[0]!.trigger('click')
+    await page.get('.delete-audio').trigger('click')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!).toMatchObject({ id: 'audio-b', start: 5, sourceStart: 5, volume: .1 })
+    await clickAction(page, '撤销编辑')
+    await clickAction(page, '撤销编辑')
+    expect(page.findComponent(BackgroundAudio).props('clips')).toEqual(pieces())
+  })
+  it('数值编辑不能覆盖其他段；失败保留选择、内容和历史', async () => {
+    const { page } = await openWithMusic(splitProject())
+    await page.findAll('.audio-clip')[0]!.trigger('click')
+    await page.get('.audio-start').setValue('4')
+    await page.get('.audio-source-end').setValue('8')
+    expect(page.findComponent(BackgroundAudio).props('clips')).toEqual(pieces())
+    expect(page.get('.audio-inspector').text()).toContain('重叠')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await page.get('.audio-start').setValue('2')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.start).toBe(2)
+    expect(page.findComponent(BackgroundAudio).props('clips')[1]).toEqual(pieces()[1])
+  })
+  it.each(['move', 'start', 'end'])('音频%s拖动按邻居边界限位，松手一次提交且不改变另一段', async mode => {
+    const { page } = await openWithMusic(splitProject())
+    const index = mode === 'start' ? 1 : 0
+    await page.findAll('.audio-clip')[index]!.trigger('click')
+    const selector = mode === 'move' ? '.audio-clip.is-selected' : `.audio-handle-${mode}`
+    const handle = audioHandle(page, selector, 800)
+    await pointer(handle, 'pointerdown', 400)
+    await pointer({ element: window }, 'pointermove', mode === 'start' ? -100 : 1200)
+    expect(page.findComponent(BackgroundAudio).props('clips')).toEqual(pieces())
+    await pointer({ element: window }, 'pointerup', mode === 'start' ? -100 : 1200)
+    const after = page.findComponent(BackgroundAudio).props('clips')
+    expect(after[1 - index]).toEqual(pieces()[1 - index])
+    const expected = { move: { start: 3, sourceStart: 2, sourceEnd: 4 },
+      start: { start: 3, sourceStart: 3, sourceEnd: 8 }, end: { start: 1, sourceStart: 2, sourceEnd: 6 } }
+    expect(after[index]).toMatchObject(expected[mode as keyof typeof expected])
+    await clickAction(page, '撤销编辑')
+    expect(page.findComponent(BackgroundAudio).props('clips')).toEqual(pieces())
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('5秒视频+300秒音乐按同一比例显示，缩放不改工程，适配回到全部素材', async () => {
+    const { page } = await openWithMusic(longProject())
+    expect(parseFloat((page.get('.video-clip').element as HTMLElement).style.width)).toBeCloseTo(5 / 300 * 100)
+    expect((page.get('.audio-clip').element as HTMLElement).style.width).toBe('100%')
+    expect(page.get('.timeline-mark:last-child').text()).toBe('05:00')
+    await page.get('.timeline-zoom-input').setValue('6')
+    expect((page.get('.timeline-body').element as HTMLElement).style.width).toBe('6400%')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await page.get('button[title="适配全部素材"]').trigger('click')
+    expect((page.get('.timeline-body').element as HTMLElement).style.width).toBe('100%')
+    expect(saveEditorProject).not.toHaveBeenCalled()
+  })
+  it('横向滚动后的负left坐标仍按整轴定位到纯音频区，并能返回视频', async () => {
+    const { page } = await openWithMusic(longProject())
+    await page.get('.timeline-zoom-input').setValue('1')
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: -500, width: 1200 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 220 })
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(180)
+    expect(page.get('.preview-video').attributes('style')).toContain('hidden')
+    expect(page.get('.empty-frame-caption').text()).toContain('无视频画面')
+    await page.get('.timeline-ruler').trigger('click', { clientX: -492 })
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(2)
+    expect(page.get('.preview-video').attributes('style')).not.toContain('hidden')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+  })
+  it('音频出点拖动只改草稿，松手一次提交；撤销、重做和保存保留范围', async () => {
+    const { page } = await openWithMusic(longProject())
+    await page.get('.audio-clip').trigger('click')
+    const handle = audioHandle(page)
+    await pointer(handle, 'pointerdown', 700)
+    await pointer({ element: window }, 'pointermove', 340)
+    expect(page.get('.audio-source-end').element).toHaveProperty('value', '120.00')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.sourceEnd).toBe(300)
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    await pointer({ element: window }, 'pointerup', 340)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.sourceEnd).toBe(120)
+    expect(page.get('.timeline-mark:last-child').text()).toBe('02:00')
+    await clickAction(page, '撤销编辑')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.sourceEnd).toBe(300)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: 'music-project', version: 2, ...input }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await flushPromises()
+    expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.audioClips?.[0]).toMatchObject({ sourceStart: 0, sourceEnd: 120, start: 0 })
+  })
+  it('左侧裁剪同时调整素材入点和成片位置，移动主体只改成片位置', async () => {
+    const { page } = await openWithMusic(longProject())
+    await page.get('.audio-clip').trigger('click')
+    const left = audioHandle(page, '.audio-handle-start')
+    await pointer(left, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointerup', 220)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!).toMatchObject({ start: 60, sourceStart: 60, sourceEnd: 300 })
+    const body = audioHandle(page, '.audio-clip')
+    await pointer(body, 'pointerdown', 220)
+    await pointer({ element: window }, 'pointerup', 100)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!).toMatchObject({ start: 0, sourceStart: 60, sourceEnd: 300 })
+    expect(page.get('.timeline-mark:last-child').text()).toBe('04:00')
+  })
+  it.each(['Escape', 'pointercancel', 'blur', 'scroll', 'resize', 'lostpointercapture'])(
+    '音频手势%s丢弃草稿，不记历史、不清空重做', async reason => {
+      const { page } = await openWithMusic(longProject())
+      await page.get('.audio-clip').trigger('click')
+      await page.get('.audio-volume').setValue('50')
+      await clickAction(page, '撤销编辑')
+      const handle = audioHandle(page)
+      await pointer(handle, 'pointerdown', 700)
+      await pointer({ element: window }, 'pointermove', 340)
+      if (reason === 'Escape') window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      else if (reason === 'pointercancel') await pointer({ element: window }, reason, 340)
+      else if (reason === 'lostpointercapture') await pointer(handle, reason, 340)
+      else window.dispatchEvent(new Event(reason))
+      await flushPromises()
+      await pointer({ element: window }, 'pointerup', 340)
+      expect(page.findComponent(BackgroundAudio).props('clips')[0]!.sourceEnd).toBe(300)
+      expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+      expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+    },
+  )
+  it('音频数值裁剪校验不通过不产生历史；范围、位置与音量能独立调整', async () => {
+    const { page } = await openWithMusic(longProject())
+    await page.get('.audio-clip').trigger('click')
+    await page.get('.audio-source-end').setValue('301')
+    await page.get('.audio-start').setValue('-1')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!).toEqual(expect.objectContaining({ ...longProject().snapshot.backgroundAudio, id: 'legacy-audio-music-1', start: 0, sourceStart: 0, sourceEnd: 300 }))
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await page.get('.audio-source-start').setValue('60')
+    await page.get('.audio-source-end').setValue('65')
+    await page.get('.audio-start').setValue('2')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!).toMatchObject({ sourceStart: 60, sourceEnd: 65, start: 2, volume: .8 })
+    expect(page.findComponent(BackgroundAudio).props('projectDuration')).toBe(7)
+  })
+  it('纯音频区可从定位位置续播，单调时钟推进到音频片尾才停止；视频结束会自动进入尾部', async () => {
+    const { page, video } = await openWithMusic(longProject())
+    let now = 1000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    let frame!: FrameRequestCallback
+    vi.mocked(window.requestAnimationFrame).mockImplementation(callback => { frame = callback; return 1 })
+    Object.defineProperties(video, {
+      readyState: { configurable: true, value: 4 },
+      seeking: { configurable: true, value: false },
+      paused: { configurable: true, value: false },
+    })
+    await clickAction(page, '预览成片')
+    await flushPromises()
+    video.currentTime = 5
+    await page.get('.preview-video').trigger('timeupdate')
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(5)
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(true)
+    now = 6000; frame(now); await flushPromises()
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(10)
+    await clickAction(page, '停止成片预览')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(false)
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 460 })
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(180)
+    await clickAction(page, '预览成片')
+    now += 120000; frame(now); await flushPromises()
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(300)
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(false)
+    expect(actionButton(page, '预览成片').exists()).toBe(true)
+  })
+  it('预览区控制在纯音频区也能从播放头播放、暂停和续播', async () => {
+    const { page } = await openWithMusic()
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 800 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 600 })
+    let now = 1000
+    vi.spyOn(performance, 'now').mockImplementation(() => now)
+    let frame!: FrameRequestCallback
+    vi.mocked(window.requestAnimationFrame).mockImplementation(callback => { frame = callback; return 1 })
+    await page.get('.preview-play-toggle').trigger('click')
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(5)
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(true)
+    now = 1500; frame(now); await flushPromises()
+    await page.get('.preview-play-toggle').trigger('click')
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(5.5)
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(false)
+    await page.get('.preview-play-toggle').trigger('click')
+    now = 2000; frame(now); await flushPromises()
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(6)
+    expect(page.get('.preview-video').attributes('style')).toContain('hidden')
+  })
+  it('删除全部视频并重新打开的音频工程仍可定位、播放和裁剪，不会复活视频', async () => {
+    const project = longProject()
+    project.snapshot.clips = []
+    project.snapshot.selectedClipId = null
+    routeState.current!.params = { projectId: project.id }
+    vi.mocked(getEditorProject).mockResolvedValue(project)
+    const page = mount(EditorPage); wrapper = page
+    await flushPromises()
+    expect(page.find('.preview-video').exists()).toBe(false)
+    expect(page.find('.timeline-body').exists()).toBe(true)
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+    await clickAction(page, '预览成片')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(true)
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(0)
+    await clickAction(page, '停止成片预览')
+    await page.get('.audio-clip').trigger('click')
+    await page.get('.audio-source-end').setValue('30')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.sourceEnd).toBe(30)
+    await clickAction(page, '撤销编辑')
+    expect(page.findComponent(BackgroundAudio).props('projectDuration')).toBe(300)
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+  })
+  it('纯音频区的字幕按成片播放头分割，不错误读取停在5秒的视频进度', async () => {
+    const project = longProject()
+    project.snapshot.subtitles = [{ id: 'tail-subtitle', text: '尾部字幕', start: 20, end: 24, fontSize: 36, color: '#ffffff' }]
+    const { page } = await openWithMusic(project)
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 144 })
+    await page.get('.subtitle-clip').trigger('click')
+    expect(page.get('.subtitle-overlay').text()).toContain('尾部字幕')
+    await clickAction(page, '分割字幕')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '22.00')
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '24.00')
+  })
+  it('视频排序的位移按完整三轨轴换算，不能继续按5秒视频长度换算', async () => {
+    const project = longProject()
+    project.snapshot.clips = [{ id: 'a', assetId: 'asset-1', sourceStart: 0, sourceEnd: 2 },
+      { id: 'b', assetId: 'asset-1', sourceStart: 2, sourceEnd: 5 }]
+    project.snapshot.selectedClipId = 'a'
+    const { page } = await openWithMusic(project)
+    const { clip } = prepareClipReorder(page, 0, 600)
+    await pointer(clip, 'pointerdown', 100)
+    // 6px在300秒/600px轴上是3秒，应跨过第二段中心3.5秒。
+    await pointer({ element: window }, 'pointermove', 106)
+    expect(parseFloat((page.get('.clip-insert-marker').element as HTMLElement).style.left)).toBeCloseTo(5 / 300 * 100)
+    await pointer({ element: window }, 'pointerup', 106)
+    expect(clipLabels(page)).toEqual(['片段1：2.00～5.00秒', '片段2：0.00～2.00秒'])
+  })
+  it('上传后读实际音频时长才一次入轨，选中音乐不开放视频工具；一次撤销恢复', async () => {
+    const { page } = await openEditor()
+    await upload(page)
+    expect(uploadEditorAudio).toHaveBeenCalledOnce()
+    expect(readAssetDuration).toHaveBeenCalledWith('music-1', expect.any(AbortSignal), 'audio')
+    expect(page.findAll('.audio-clip')).toHaveLength(1)
+    expect(page.get('.audio-inspector').text()).toContain('我的配乐.wav')
+    expect(page.find('button[title="分割"]').exists()).toBe(false)
+    expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
+    expect(page.get('.upload-audio input').attributes('disabled')).toBeDefined()
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    await clickAction(page, '撤销编辑')
+    expect(page.find('.audio-clip').exists()).toBe(false)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    expect(page.find('.audio-clip').exists()).toBe(true)
+  })
+  it.each(['upload', 'metadata'])('音乐%s失败不改工程、不清空重做记录', async phase => {
+    const { page, video } = await openEditor()
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    await clickAction(page, '撤销编辑')
+    if (phase === 'upload') vi.mocked(uploadEditorAudio).mockRejectedValueOnce(new Error('音频上传失败'))
+    else vi.mocked(readAssetDuration).mockRejectedValueOnce(new Error('音频无法读取'))
+    await upload(page)
+    expect(page.find('.audio-clip').exists()).toBe(false)
+    expect(page.text()).toContain(phase === 'upload' ? '音频上传失败' : '音频无法读取')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+  })
+  it('音乐选择不seek；音量/删除共用历史，撤销恢复音乐但不删除资产或视频', async () => {
+    const { page, video } = await openWithMusic()
+    video.currentTime = 2.5
+    await page.get('.preview-video').trigger('timeupdate')
+    await page.get('.audio-clip').trigger('click')
+    expect(video.currentTime).toBe(2.5)
+    expect(page.get('.inspector-heading').text()).toContain('音频属性')
+    expect(page.findAll('.trim-handle')).toHaveLength(0)
+    await page.get('.audio-volume').setValue('25')
+    expect(page.get('.audio-volume').element).toHaveProperty('value', '25')
+    await page.get('.delete-audio').trigger('click')
+    expect(page.find('.background-audio').exists()).toBe(false)
+    await clickAction(page, '撤销编辑')
+    await page.get('.audio-clip').trigger('click')
+    expect(page.get('.audio-volume').element).toHaveProperty('value', '25')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.audio-volume').element).toHaveProperty('value', '80')
+    expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒'])
+    expect(uploadEditorAudio).not.toHaveBeenCalled()
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    await selectTrackClip(page, 0)
+    expect(page.find('.audio-inspector').exists()).toBe(false)
+    expect(page.find('button[title="分割"]').exists()).toBe(true)
+  })
+  it('音量无变化/越界不记空历史，0%合法', async () => {
+    const { page } = await openWithMusic()
+    await page.get('.audio-clip').trigger('click')
+    await page.get('.audio-volume').setValue('101')
+    expect(page.get('.audio-volume').element).toHaveProperty('value', '80')
+    await page.get('.audio-volume').setValue('80')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await page.get('.audio-volume').setValue('0')
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.volume).toBe(0)
+  })
+  it('保存期间修改音乐音量，旧保存只能确认旧内容；重新打开恢复提交的音乐', async () => {
+    const { page } = await openWithMusic()
+    await page.get('.audio-clip').trigger('click')
+    await page.get('.audio-volume').setValue('50')
+    let finish!: (project: EditorProject) => void
+    vi.mocked(saveEditorProject).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    await page.get('.audio-volume').setValue('25')
+    finish({ id: 'music-project', version: 2, ...submitted })
+    await flushPromises()
+    expect(submitted.snapshot.audioClips?.[0]?.volume).toBe(.5)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.volume).toBe(.25)
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    page.unmount()
+    const { page: restored } = await openWithMusic({ id: 'music-project', version: 2, ...submitted })
+    await restored.get('.audio-clip').trigger('click')
+    expect(restored.get('.audio-volume').element).toHaveProperty('value', '50')
+    expect(restored.get('.project-toolbar').text()).toContain('已保存')
+  })
+  it('真实playing驱动音乐，waiting/seeking暂停，素材预览和离页不会留音乐播放', async () => {
+    const { page, video } = await openWithMusic()
+    let paused = false
+    Object.defineProperty(video, 'paused', { configurable: true, get: () => paused })
+    video.currentTime = 2.5
+    await page.get('.preview-video').trigger('playing')
+    const musicPlayer = page.findComponent(BackgroundAudio)
+    expect(musicPlayer.props('time')).toBe(1.5)
+    expect(musicPlayer.props('playing')).toBe(true)
+    await page.get('.preview-video').trigger('waiting')
+    expect(musicPlayer.props('playing')).toBe(false)
+    video.currentTime = 3.5
+    await page.get('.preview-video').trigger('playing')
+    expect(musicPlayer.props('time')).toBe(2.5)
+    expect(musicPlayer.props('playing')).toBe(true)
+    await page.get('.preview-video').trigger('seeking')
+    expect(musicPlayer.props('playing')).toBe(false)
+    paused = true
+    await page.get('.preview-video').trigger('playing') // 晚到playing不能让暂停的音乐复活。
+    expect(musicPlayer.props('playing')).toBe(false)
+    await page.get('.asset-preview-button').trigger('click')
+    expect(musicPlayer.props('playing')).toBe(false)
+    page.unmount(); wrapper = undefined
+  })
+  it('跨素材成片预览切源等待暂停音乐，新片段playing后使用累计成片时间', async () => {
+    const project = saved()
+    project.snapshot.assets = [{ id: 'asset-1', name: 'A', duration: 5 }, { id: 'asset-2', name: 'B', duration: 5 }]
+    project.snapshot.clips = [
+      { id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 3 },
+      { id: 'clip-2', assetId: 'asset-2', sourceStart: 2, sourceEnd: 5 },
+    ]
+    const { page, video } = await openWithMusic(project)
+    Object.defineProperty(video, 'paused', { configurable: true, value: false })
+    await clickAction(page, '预览成片')
+    await flushPromises()
+    await page.get('.preview-video').trigger('playing')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(true)
+    video.currentTime = 3
+    await page.get('.preview-video').trigger('timeupdate')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(false)
+    const second = page.get('.preview-video').element as HTMLVideoElement
+    Object.defineProperty(second, 'duration', { configurable: true, value: 5 })
+    Object.defineProperty(second, 'paused', { configurable: true, value: false })
+    await page.get('.preview-video').trigger('loadedmetadata')
+    await flushPromises()
+    second.currentTime = 3
+    await page.get('.preview-video').trigger('playing')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(true)
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(3) // A的2秒+B源3-源入点2。
+    await clickAction(page, '停止成片预览')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(false)
+  })
+  it('切项目后旧音频导入不能挂到新项目', async () => {
+    const { page } = await openEditor()
+    let duration!: (value: number) => void
+    vi.mocked(readAssetDuration).mockImplementationOnce(() => new Promise(resolve => { duration = resolve }))
+    await upload(page)
+    routeState.current!.params = { projectId: 'other' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ ...saved(), id: 'other', snapshot: { ...saved().snapshot, backgroundAudio: null } })
+    await flushPromises()
+    duration(8)
+    await flushPromises()
+    expect(page.find('.background-audio').exists()).toBe(false)
+    expect(page.find('.audio-clip').exists()).toBe(false)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('视频删空保留音乐引用与修正入口，音乐不播放；撤销恢复视频', async () => {
+    const { page } = await openWithMusic()
+    await clickAction(page, '删除片段')
+    expect(page.find('.preview-video').exists()).toBe(false)
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(false)
+    expect(page.findComponent(BackgroundAudio).props('time')).toBe(0)
+    await page.get('.audio-list-item').trigger('click')
+    expect(page.find('.audio-inspector').exists()).toBe(true)
+    await clickAction(page, '撤销编辑')
+    expect(page.find('.preview-video').exists()).toBe(true)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.assetId).toBe('music-1')
+  })
+  it('音乐解码失败只显示局部错误，不停止视频或删除音乐快照', async () => {
+    const { page, video } = await openWithMusic()
+    Object.defineProperty(video, 'paused', { configurable: true, value: false })
+    await page.get('.preview-video').trigger('playing')
+    await page.get('.background-audio').trigger('error')
+    expect(page.text()).toContain('背景音乐读取失败')
+    expect(page.findComponent(BackgroundAudio).props('playing')).toBe(true)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!).toEqual(expect.objectContaining({ ...music(), id: 'legacy-audio-music-1', start: 0, sourceStart: 0, sourceEnd: 8 }))
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+  })
+})
+
+describe('字幕轨编辑、时间映射与保存', () => {
+  const saved = (): EditorProject => ({ id: 'subtitles', name: '字幕工程', version: 1, snapshot: {
+    assetId: 'asset-1', clips: [{ id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 5 }], selectedClipId: 'clip-1',
+    subtitles: [{ id: 's1', text: '第一句', start: 0, end: 1, fontSize: 36, color: '#ffffff' },
+      { id: 's2', text: '第二句', start: 1, end: 2, fontSize: 36, color: '#ffffff' }],
+  } })
+  beforeEach(() => {
+    routeState.current!.params = { projectId: 'subtitles' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved())
+  })
+  async function choose(page: VueWrapper, index = 0) {
+    await page.findAll('.subtitle-list-item')[index]!.trigger('click')
+  }
+  it('字幕吸附最新播放头的成片时间，草稿显示辅助线；松手一次历史，保存/恢复无临时状态', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2.5 // 不发timeupdate，prepare仍应读到最新成片1.5秒。
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 146)
+    expect(page.get('.timeline-snap-line').attributes('style')).toContain('left: 37.5%')
+    expect(page.get('.timeline-feedback').text()).toContain('已对齐 1.50 秒')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.50')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.50')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(video.currentTime).toBe(2.5)
+    await pointer({ element: window }, 'pointerup', 146)
+    expect(page.find('.timeline-snap-line').exists()).toBe(false)
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: 'subtitles', version: 2, ...input }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await flushPromises()
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    expect(submitted.snapshot.subtitles![1]).toEqual({ ...saved().snapshot.subtitles![1], start: 1.5, end: 2.5 })
+    expect(submitted.snapshot.clips).toEqual(saved().snapshot.clips)
+    expect(submitted.snapshot).not.toHaveProperty('snapTime')
+    page.unmount()
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'subtitles', version: 2, ...submitted })
+    const { page: restored } = await openEditor()
+    expect(restored.find('.timeline-snap-line').exists()).toBe(false)
+    await choose(restored, 1)
+    expect(restored.get('.subtitle-start').element).toHaveProperty('value', '1.50')
+    expect(restored.get('.subtitle-end').element).toHaveProperty('value', '2.50')
+  })
+  it('字幕边缘吸附视频成片切点，而不是源素材出入点；不修改视频', async () => {
+    const project = saved()
+    project.snapshot.clips = [
+      { id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 3 },
+      { id: 'clip-2', assetId: 'asset-1', sourceStart: 4, sourceEnd: 5 },
+    ]
+    project.snapshot.subtitles![1]!.end = 1.6
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page } = await openEditor()
+    await choose(page, 1)
+    const { handle } = prepareSubtitleHandle(page, 'end')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 150)
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+    expect(page.get('.timeline-snap-line').attributes('style')).toContain('left: 66.666')
+    await pointer({ element: window }, 'pointerup', 150)
+    expect(clipLabels(page)).toEqual(['片段1：1.00～3.00秒', '片段2：4.00～5.00秒'])
+  })
+  it('左边缘靠近其他字幕终点时吸附，远离后恢复自由拖动且隐藏辅助线', async () => {
+    const project = saved()
+    project.snapshot.subtitles![0]!.end = .75
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    const { handle } = prepareSubtitleHandle(page, 'start')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 80)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '0.75')
+    expect(page.get('.timeline-snap-line').attributes('style')).toContain('left: 18.75%')
+    await pointer({ element: window }, 'pointermove', 60)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '0.60')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+    expect(page.find('.timeline-snap-line').exists()).toBe(false)
+    await pointer({ element: window }, 'pointerup', 60)
+    expect(video.currentTime).toBe(1)
+    expect(page.findAll('.subtitle-list-item')[0]!.text()).toContain('0.00 ～ 0.75')
+  })
+  it('吸附目标排除自身字幕，不把刚离开原位的字幕又吸回去', async () => {
+    const project = saved()
+    project.snapshot.subtitles![0]!.end = .5
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page } = await openEditor()
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 106)
+    expect(page.find('.timeline-snap-line').exists()).toBe(false)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.06')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.06')
+  })
+  it('吸附取消不留辅助线、不改工程、不清除重做分支', async () => {
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    await page.get('.subtitle-size').setValue('48')
+    await clickAction(page, '撤销编辑')
+    video.currentTime = 2.5
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 146)
+    expect(page.find('.timeline-snap-line').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    await pointer({ element: window }, 'pointerup', 146)
+    expect(page.find('.timeline-snap-line').exists()).toBe(false)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    expect(page.get('.subtitle-size').element).toHaveProperty('value', '48')
+  })
+  it('点击字幕列表或轨道只选中字幕，保留当前画面和播放头', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 3.5
+    await page.get('.preview-video').trigger('timeupdate')
+    await choose(page, 1)
+    expect(video.currentTime).toBe(3.5)
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('left: 62.5%')
+    await page.findAll('.subtitle-clip')[0]!.trigger('click')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '第一句')
+    expect(video.currentTime).toBe(3.5)
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('left: 62.5%')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+  })
+  it('按住刻度连续拖动定位，越界收敛，松手处理最终坐标；保留字幕选择和redo', async () => {
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    await page.get('.subtitle-size').setValue('48')
+    await clickAction(page, '撤销编辑')
+    const { timeline, release } = prepareTimelineScrub(page)
+    await pointer(page.get('.timeline-ruler'), 'pointerdown', 250)
+    expect(video.currentTime).toBe(2.5) // 成片1.5秒 -> 原素材2.5秒。
+    expect(page.get('.subtitle-content').attributes('disabled')).toBeDefined()
+    await pointer({ element: window }, 'pointermove', 350, { pointerId: 2 })
+    expect(video.currentTime).toBe(2.5)
+    await pointer({ element: window }, 'pointermove', 20)
+    expect(video.currentTime).toBe(1)
+    await pointer({ element: window }, 'pointermove', 650)
+    expect(video.currentTime).toBe(5)
+    await pointer({ element: window }, 'pointerup', 300)
+    expect(video.currentTime).toBe(3)
+    expect(release).toHaveBeenCalledOnce()
+    await timeline.trigger('click', { clientX: 0 }) // 松手补发的click不能再次seek。
+    expect(video.currentTime).toBe(3)
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '第二句')
+    expect(page.get('.subtitle-content').attributes('disabled')).toBeUndefined()
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    await clickAction(page, '重做编辑')
+    expect(page.get('.subtitle-size').element).toHaveProperty('value', '48')
+  })
+  it('播放头手柄和空白区域均可开始定位，不触发字幕移动或视频裁剪', async () => {
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    prepareTimelineScrub(page)
+    await pointer(page.get('.playhead-handle'), 'pointerdown', 200)
+    await pointer({ element: window }, 'pointermove', 350)
+    expect(video.currentTime).toBe(3.5)
+    await pointer({ element: window }, 'pointerup', 400)
+    expect(video.currentTime).toBe(4)
+    await pointer(page.get('.subtitle-track'), 'pointerdown', 150)
+    await pointer({ element: window }, 'pointerup', 200)
+    expect(video.currentTime).toBe(2)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+    expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒'])
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('拖动跨素材时保持播放头位置，使用最新目标等待元数据，返回原素材也不受旧事件影响', async () => {
+    const project = saved()
+    project.snapshot.assets = [{ id: 'asset-1', name: 'A', duration: 5 }, { id: 'asset-2', name: 'B', duration: 5 }]
+    project.snapshot.clips = [
+      { id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 3 },
+      { id: 'clip-2', assetId: 'asset-2', sourceStart: 2, sourceEnd: 5 },
+    ]
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    prepareTimelineScrub(page, 500)
+    await pointer(page.get('.timeline-ruler'), 'pointerdown', 200)
+    await pointer({ element: window }, 'pointermove', 400)
+    expect(page.get('.preview-video').attributes('src')).toContain('asset-2')
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('left: 60%')
+    await pointer({ element: window }, 'pointermove', 450)
+    const second = page.get('.preview-video').element as HTMLVideoElement
+    Object.defineProperty(second, 'duration', { configurable: true, value: 5 })
+    await page.get('.preview-video').trigger('loadedmetadata')
+    expect(second.currentTime).toBe(3.5)
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('left: 70%')
+    await pointer({ element: window }, 'pointermove', 200)
+    expect(page.get('.preview-video').attributes('src')).toContain('asset-1')
+    second.dispatchEvent(new Event('loadedmetadata'))
+    const firstAgain = page.get('.preview-video').element as HTMLVideoElement
+    Object.defineProperty(firstAgain, 'duration', { configurable: true, value: 5 })
+    await page.get('.preview-video').trigger('loadedmetadata')
+    await pointer({ element: window }, 'pointerup', 250)
+    expect(firstAgain.currentTime).toBe(2.5)
+    expect(video).not.toBe(firstAgain)
+    expect(page.find('.subtitle-inspector').exists()).toBe(true)
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+  })
+  it.each(['Escape', 'pointercancel', 'lostpointercapture', 'blur', 'resize', 'scroll', 'route', 'unmount'])(
+    '%s结束播放头手势，释放捕获并忽略旧指针事件', async reason => {
+      const { page, video } = await openEditor()
+      const { timeline, release } = prepareTimelineScrub(page)
+      await pointer(page.get('.timeline-ruler'), 'pointerdown', 200)
+      await pointer({ element: window }, 'pointermove', 250)
+      if (reason === 'Escape') window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      else if (reason === 'route') routeState.current!.params = { projectId: 'other' }
+      else if (reason === 'unmount') { page.unmount(); wrapper = undefined }
+      else if (reason === 'lostpointercapture') await pointer(timeline, reason, 250)
+      else if (reason === 'pointercancel') await pointer({ element: window }, reason, 250)
+      else window.dispatchEvent(new Event(reason))
+      await flushPromises()
+      const stoppedAt = video.currentTime
+      await pointer({ element: window }, 'pointermove', 400)
+      await pointer({ element: window }, 'pointerup', 400)
+      expect(video.currentTime).toBe(stoppedAt)
+      expect(release).toHaveBeenCalledOnce()
+    },
+  )
+  it('右键、非主指针、零宽度和内容手势期间不启动播放头拖动', async () => {
+    const { page, video } = await openEditor()
+    const { timeline, capture } = prepareTimelineScrub(page)
+    await pointer(page.get('.timeline-ruler'), 'pointerdown', 300, { button: 2 })
+    await pointer(page.get('.timeline-ruler'), 'pointerdown', 300, { isPrimary: false })
+    expect(capture).not.toHaveBeenCalled()
+    vi.spyOn(timeline.element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 0 } as DOMRect)
+    await pointer(page.get('.timeline-ruler'), 'pointerdown', 300)
+    expect(capture).not.toHaveBeenCalled()
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer(page.get('.timeline-ruler'), 'pointerdown', 300)
+    expect(capture).not.toHaveBeenCalled()
+    expect(video.currentTime).toBe(1)
+    await pointer({ element: window }, 'pointercancel', 100)
+  })
+  it('字幕分割读取最新成片时间，保留文案/样式/左ID，一次撤销重做并支持保存恢复', async () => {
+    const project = saved()
+    project.snapshot.subtitles![1] = { ...project.snapshot.subtitles![1]!, fontSize: 48, color: '#ffcc00' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    vi.mocked(saveEditorProject).mockImplementation(async (input, existing) => ({ id: 'subtitles', version: existing!.version + 1, ...input }))
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    video.currentTime = 2.5 // 不发送timeupdate：函数必须主动读取2.5，映射为成片1.5。
+    await clickAction(page, '分割字幕')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(3)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '1.50')
+    expect(page.findAll('.subtitle-text')).toHaveLength(1) // 切点只显示右半段，不能双重叠字。
+    const save = () => page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await save()
+    await flushPromises()
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    const [unchanged, left, right] = submitted.snapshot.subtitles!
+    expect(unchanged).toEqual(project.snapshot.subtitles![0])
+    expect(left).toEqual({ ...project.snapshot.subtitles![1], end: 1.5 })
+    expect(right).toEqual({ ...project.snapshot.subtitles![1], id: expect.any(String), start: 1.5 })
+    expect(right!.id).not.toBe(left!.id)
+    expect(submitted.snapshot.clips).toEqual(project.snapshot.clips)
+    expect(getVideoTask).not.toHaveBeenCalled()
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    await save()
+    await flushPromises()
+    expect(vi.mocked(saveEditorProject).mock.calls[1]![0].snapshot).toEqual(submitted.snapshot)
+    page.unmount()
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'subtitles', version: 3, ...submitted })
+    const { page: restored } = await openEditor()
+    await choose(restored, 2)
+    expect(restored.get('.subtitle-start').element).toHaveProperty('value', '1.50')
+    expect(restored.get('.subtitle-size').element).toHaveProperty('value', '48')
+    expect(restored.get('.subtitle-color').element).toHaveProperty('value', '#ffcc00')
+    expect(actionButton(restored, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('分割后的两段可以独立修改，右侧编辑与分割按发生顺序撤销', async () => {
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    video.currentTime = 2.5
+    await clickAction(page, '分割字幕')
+    await choose(page, 2)
+    await page.get('.subtitle-content').setValue('只修改后半段')
+    expect(page.findAll('.subtitle-list-item')[1]!.text()).toContain('第二句')
+    expect(page.findAll('.subtitle-list-item')[2]!.text()).toContain('只修改后半段')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '第二句')
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    expect(page.find('.subtitle-inspector').exists()).toBe(false) // 被撤销的右段不存在，不保留悬空选择。
+  })
+  it.each([2, 3, 1.5, 2.05, 2.95, 0])(
+    '素材位置%s不满足字幕内分割/最短时长时保留工程与重做分支', async time => {
+      const { page, video } = await openEditor()
+      await choose(page, 1)
+      await page.get('.subtitle-size').setValue('48')
+      await clickAction(page, '撤销编辑')
+      video.currentTime = time
+      await clickAction(page, '分割字幕')
+      expect(page.get('.subtitle-inspector').text()).toContain('每段至少保留0.1秒')
+      expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+      expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+      expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+      expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+      expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+      await clickAction(page, '重做编辑')
+      expect(page.get('.subtitle-size').element).toHaveProperty('value', '48')
+    },
+  )
+  it('浮点误差下允许两侧恰好0.1秒的分割', async () => {
+    const project = saved()
+    project.snapshot.subtitles![1]!.end = 1.2
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    video.currentTime = 2.1
+    await clickAction(page, '分割字幕')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(3)
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '1.10')
+    expect(page.find('.subtitle-inspector .trim-error').exists()).toBe(false)
+  })
+  it('刻度定位保留字幕选择，可跨视频片段分割；点击视频才切回视频工具', async () => {
+    const project = saved()
+    project.snapshot.clips = [
+      { id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 3 },
+      { id: 'clip-2', assetId: 'asset-1', sourceStart: 4, sourceEnd: 5 },
+    ]
+    project.snapshot.subtitles![1]!.end = 2.5
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 550 })
+    expect(video.currentTime).toBe(4.25) // 成片2.25秒，已切到第二片段。
+    expect(page.get('.subtitle-inspector').text()).toContain('字幕内容')
+    await clickAction(page, '分割字幕')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.25')
+    expect(clipLabels(page)).toEqual(['片段1：1.00～3.00秒', '片段2：4.00～5.00秒'])
+    await page.findAll('.video-clip')[0]!.trigger('click', { clientX: 200 })
+    expect(page.find('.subtitle-inspector').exists()).toBe(false)
+    expect(page.find('button[title="分割"]').exists()).toBe(true)
+  })
+  it('100条字幕时显示上限原因，不创建第101条或空历史', async () => {
+    const project = saved()
+    project.snapshot.subtitles = Array.from({ length: 100 }, (_, i) => ({ ...project.snapshot.subtitles![0]!, id: `s${i}` }))
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page, video } = await openEditor()
+    await choose(page)
+    video.currentTime = 1.5
+    await clickAction(page, '分割字幕')
+    expect(page.get('.subtitle-inspector').text()).toContain('最多100条字幕')
+    expect(page.findAll('.subtitle-list-item')).toHaveLength(100)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('字幕手势期间分割禁用，入口也不会提交；取消后可正常分割', async () => {
+    const { page, video } = await openEditor()
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    video.currentTime = 2.5
+    const split = actionButton(page, '分割字幕')
+    expect(split.attributes('disabled')).toBeDefined()
+    split.element.dispatchEvent(new Event('click', { bubbles: true }))
+    await flushPromises()
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    await pointer({ element: window }, 'pointercancel', 100)
+    await clickAction(page, '分割字幕')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(3)
+    await clickAction(page, '撤销编辑')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  function prepareSubtitleHandle(page: VueWrapper, mode: 'move' | 'start' | 'end', index = 1) {
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 400 } as DOMRect)
+    const block = page.findAll('.subtitle-clip')[index]!
+    const handle = block.get(mode === 'move' ? '.subtitle-body' : `.subtitle-handle-${mode}`)
+    let captured: number | null = null
+    const release = vi.fn<() => void>(() => { captured = null })
+    Object.defineProperties(handle.element, {
+      setPointerCapture: { configurable: true, value: (id: number) => { captured = id } },
+      hasPointerCapture: { configurable: true, value: (id: number) => captured === id },
+      releasePointerCapture: { configurable: true, value: release },
+    })
+    return { handle, release }
+  }
+  it('拖动字幕时轨道/属性/预览显示草稿，正式保存不提前变脏；松手只记一次历史', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2.5 // 原素材2.5秒=成片1.5秒，正在显示第二句。
+    await page.get('.preview-video').trigger('timeupdate')
+    const originalClips = clipLabels(page)
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 150)
+    await pointer({ element: window }, 'pointermove', 200)
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '2.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '3.00')
+    expect(page.get('.subtitle-start').attributes('disabled')).toBeDefined()
+    expect(page.findAll('.subtitle-clip')[1]!.attributes('style')).toContain('left: 50%')
+    expect(page.get('.subtitle-overlay').text()).toBe('')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(page.findAll('button').find(b => b.text() === '保存项目')!.attributes('disabled')).toBeDefined()
+    expect(video.currentTime).toBe(2.5)
+    expect(clipLabels(page)).toEqual(originalClips)
+    await pointer({ element: window }, 'pointerup', 200)
+    await handle.trigger('click') // 浏览器的拖后click不能再seek到字幕起点。
+    expect(video.currentTime).toBe(2.5)
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    expect(page.get('.subtitle-start').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '2.00')
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: 'subtitles', version: 2, ...input }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await flushPromises()
+    const snapshot = vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot
+    expect(snapshot.subtitles?.[1]).toMatchObject({ id: 's2', text: '第二句', start: 2, end: 3 })
+    expect(snapshot.subtitles?.[0]).toEqual(saved().snapshot.subtitles![0])
+    expect(snapshot.clips).toEqual(saved().snapshot.clips)
+  })
+  it.each([['start', '1.50', '2.00'], ['end', '1.00', '2.50']] as const)(
+    '字幕%s手柄只改自己的边界，不触发视频裁剪或时间线定位', async (mode, start, end) => {
+      const { page, video } = await openEditor()
+      await choose(page, 1)
+      const { handle } = prepareSubtitleHandle(page, mode)
+      await pointer(handle, 'pointerdown', 200)
+      await pointer({ element: window }, 'pointerup', 250)
+      await handle.trigger('click')
+      expect(page.get('.subtitle-start').element).toHaveProperty('value', start)
+      expect(page.get('.subtitle-end').element).toHaveProperty('value', end)
+      expect(video.currentTime).toBe(1)
+      expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒'])
+      await clickAction(page, '撤销编辑')
+      expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+      expect(page.get('.subtitle-end').element).toHaveProperty('value', '2.00')
+      expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    },
+  )
+  it.each(['Escape', 'pointercancel', 'blur', 'resize', 'scroll', 'original-position'])(
+    '%s取消/无变化不破坏重做分支，属性恢复正式范围', async reason => {
+      const { page } = await openEditor()
+      await choose(page, 1)
+      await page.get('.subtitle-size').setValue('48')
+      await clickAction(page, '撤销编辑')
+      const { handle, release } = prepareSubtitleHandle(page, 'move')
+      await pointer(handle, 'pointerdown', 100)
+      await pointer({ element: window }, 'pointermove', 200)
+      if (reason === 'original-position') await pointer({ element: window }, 'pointerup', 100)
+      else if (reason === 'Escape') window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      else if (reason === 'pointercancel') await pointer({ element: window }, 'pointercancel', 200)
+      else window.dispatchEvent(new Event(reason))
+      await flushPromises()
+      expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+      expect(page.find('.subtitle-clip.is-dragging').exists()).toBe(false)
+      expect(release).toHaveBeenCalledOnce()
+      await pointer({ element: window }, 'pointerup', 200)
+      expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+      expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+      await clickAction(page, '重做编辑')
+      expect(page.get('.subtitle-size').element).toHaveProperty('value', '48')
+    },
+  )
+  it('字幕拖动与布局/视频/AI互斥；完成后选择视频恢复原操作', async () => {
+    const { page } = await openEditor()
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 200)
+    expect(page.find('button[title="分割"]').exists()).toBe(false)
+    expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '删除字幕').attributes('disabled')).toBeDefined()
+    expect(page.find('button[title="预览所选区间"]').exists()).toBe(false)
+    await pointer(page.get('.resizer-left'), 'pointerdown', 100)
+    expect(page.get('.editor-workspace').attributes('style')).toContain('300px')
+    await selectTrackClip(page, 0)
+    expect(page.find('.subtitle-inspector').exists()).toBe(true)
+    await pointer({ element: window }, 'pointerup', 200)
+    await selectTrackClip(page, 0)
+    expect(page.get('.inspector-heading').text()).toContain('视频属性')
+    expect(page.find('button[title="分割"]').exists()).toBe(true)
+    expect(page.findAll('.trim-handle')).toHaveLength(2)
+    expect(page.find('button[title="预览所选区间"]').exists()).toBe(true)
+    expect(page.findAll('.subtitle-handle')).toHaveLength(0)
+  })
+  it('普通字幕点击只选中、不定位；选中才显示两侧手柄', async () => {
+    const { page, video } = await openEditor()
+    const { handle } = prepareSubtitleHandle(page, 'move')
+    expect(page.findAll('.subtitle-handle')).toHaveLength(0)
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointerup', 102)
+    await handle.trigger('click')
+    expect(video.currentTime).toBe(1)
+    expect(page.findAll('.subtitle-handle')).toHaveLength(2)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('切项目取消字幕草稿，旧pointerup不能修改新工程', async () => {
+    const { page } = await openEditor()
+    const { handle, release } = prepareSubtitleHandle(page, 'move')
+    await pointer(handle, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointermove', 200)
+    routeState.current!.params = { projectId: 'other' }
+    await flushPromises()
+    expect(release).toHaveBeenCalledOnce()
+    await pointer({ element: window }, 'pointerup', 200)
+    expect(page.find('.subtitle-clip.is-dragging').exists()).toBe(false)
+    expect(page.findAll('.subtitle-list-item')[1]!.text()).toContain('1.00 ～ 2.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('恢复字幕不产生历史；按成片时间而非素材时间显示，切点不重复', async () => {
+    const { page, video } = await openEditor()
+    expect(video.currentTime).toBe(1)
+    expect(page.get('.subtitle-overlay').text()).toBe('第一句')
+    video.currentTime = 2
+    await page.get('.preview-video').trigger('timeupdate')
+    expect(page.get('.subtitle-overlay').text()).toBe('第二句')
+    video.currentTime = 3
+    await page.get('.preview-video').trigger('seeking')
+    expect(page.get('.subtitle-overlay').text()).toBe('')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(page.findAll('.subtitle-clip')[1]!.attributes('style')).toContain('left: 25%')
+  })
+  it('添加字幕使用当前成片位置，只有一次历史，不新增素材或视频任务', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2
+    await page.get('.preview-video').trigger('timeupdate')
+    await clickAction(page, '添加字幕')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '1.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '4.00')
+    expect(page.get('.inspector-heading').text()).toContain('字幕属性')
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(3)
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+    expect(getVideoTask).not.toHaveBeenCalled()
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(3)
+  })
+  it('片尾添加从0秒开始，不产生零时长字幕', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 5
+    await page.get('.preview-video').trigger('timeupdate')
+    await clickAction(page, '添加字幕')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '0.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '3.00')
+  })
+  it('选择字幕只切属性不定位，视频工具/Agent不误操作；选回同一视频恢复属性', async () => {
+    const { page, video } = await openEditor()
+    await choose(page, 1)
+    expect(video.currentTime).toBe(1)
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '第二句')
+    expect(page.find('button[title="分割"]').exists()).toBe(false)
+    expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    await selectTrackClip(page, 0)
+    expect(page.find('.subtitle-inspector').exists()).toBe(false)
+    expect(page.get('.inspector-heading').text()).toContain('视频属性')
+    expect(page.find('button[title="分割"]').exists()).toBe(true)
+  })
+  it('文本/时间/字号/颜色修改复用工程历史，撤销恢复完整对象', async () => {
+    const { page } = await openEditor()
+    await choose(page)
+    await page.get('.subtitle-content').setValue('你好，小猫')
+    await page.get('.subtitle-end').setValue('1.5')
+    await page.get('.subtitle-size').setValue('48')
+    await page.get('.subtitle-color').setValue('#ffcc00')
+    expect(page.get('.subtitle-overlay').text()).toBe('你好，小猫')
+    expect(page.get('.subtitle-text').attributes('style')).toContain('--subtitle-size: 48')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-color').element).toHaveProperty('value', '#ffffff')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-size').element).toHaveProperty('value', '36')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '1.00')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '第一句')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    await clickAction(page, '重做编辑')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '你好，小猫')
+  })
+  it('非法/无变化输入不记历史、不清重做，表单恢复正式值', async () => {
+    const { page } = await openEditor()
+    await choose(page)
+    await page.get('.subtitle-content').setValue('新文字')
+    await clickAction(page, '撤销编辑')
+    await page.get('.subtitle-content').setValue('   ')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '第一句')
+    expect(page.get('.subtitle-inspector').text()).toContain('1～200字')
+    await page.get('.subtitle-start').setValue('2')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '0.00')
+    await page.get('.subtitle-size').setValue('11')
+    expect(page.get('.subtitle-size').element).toHaveProperty('value', '36')
+    await page.get('.subtitle-content').setValue('第一句')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '重做编辑')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '新文字')
+  })
+  it('删除字幕只删文字对象，撤销/重做不改变视频片段', async () => {
+    const { page } = await openEditor()
+    await choose(page)
+    await clickAction(page, '删除字幕')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    await clickAction(page, '重做编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒'])
+  })
+  it('视频变短/删空后字幕仍撑开成片范围，能在轨道选中、修正或删除', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2
+    await clickAction(page, '将当前位置设为终点')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    expect(page.find('.subtitle-outside-list').exists()).toBe(false)
+    await page.findAll('.subtitle-clip')[1]!.trigger('click')
+    await page.get('.subtitle-content').setValue('仍可编辑')
+    await page.get('.subtitle-start').setValue('0')
+    await page.get('.subtitle-end').setValue('1')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    await selectTrackClip(page, 0)
+    await clickAction(page, '删除片段')
+    expect(page.find('.preview-video').exists()).toBe(false)
+    expect(page.findAll('.subtitle-list-item')).toHaveLength(2)
+    await choose(page)
+    await clickAction(page, '删除字幕')
+    expect(page.findAll('.subtitle-list-item')).toHaveLength(1)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-list-item')).toHaveLength(2)
+  })
+  it('源素材预览不叠成片字幕，选择字幕返回且不让源进度改作品', async () => {
+    const { page } = await openEditor()
+    await page.get('.asset-preview-button').trigger('click')
+    expect(page.get('.source-preview').find('.subtitle-overlay').exists()).toBe(false)
+    expect(page.findAll('.subtitle-text')).toHaveLength(0)
+    await choose(page)
+    expect(page.find('.source-preview').exists()).toBe(false)
+    expect(page.get('.subtitle-overlay').text()).toBe('第一句')
+  })
+  it('保存发送字幕，重新挂载与重复元数据事件不覆盖字幕', async () => {
+    const { page } = await openEditor()
+    await choose(page)
+    await page.get('.subtitle-content').setValue('持久化字幕')
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: 'subtitles', version: 2, ...input }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    await flushPromises()
+    const input = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    expect(input.snapshot.subtitles?.[0]?.text).toBe('持久化字幕')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    page.unmount()
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'subtitles', version: 2, ...input })
+    const { page: restored } = await openEditor()
+    await restored.get('.preview-video').trigger('loadedmetadata')
+    expect(restored.get('.subtitle-overlay').text()).toBe('持久化字幕')
+    expect(restored.findAll('.subtitle-list-item')).toHaveLength(2)
+    expect(actionButton(restored, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('A字幕保存途中又改成B，A成功不把B误标为已保存', async () => {
+    const { page } = await openEditor()
+    await choose(page)
+    await page.get('.subtitle-content').setValue('A字幕')
+    let finish!: (value: EditorProject) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await page.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    await page.get('.subtitle-content').setValue('B字幕')
+    expect(submitted.snapshot.subtitles?.[0]?.text).toBe('A字幕')
+    finish({ id: 'subtitles', version: 2, ...submitted })
+    await flushPromises()
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', 'B字幕')
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+  })
+  it('跨片段切源等待时隐藏旧字幕，B就绪后按新的成片位置显示', async () => {
+    const project = saved()
+    project.snapshot.clips = [
+      { id: 'clip-1', assetId: 'asset-1', sourceStart: 1, sourceEnd: 2 },
+      { id: 'clip-2', assetId: 'asset-b', sourceStart: 0, sourceEnd: 1 },
+    ]
+    project.snapshot.assets = [{ id: 'asset-1', name: 'A', duration: null }, { id: 'asset-b', name: 'B', duration: null }]
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    const { page, video } = await openEditor()
+    await clickAction(page, '预览成片')
+    await flushPromises()
+    expect(page.get('.subtitle-overlay').text()).toBe('第一句')
+    video.currentTime = 2
+    await page.get('.preview-video').trigger('timeupdate')
+    await flushPromises()
+    expect(page.get('.preview-video').attributes('src')).toBe('/api/assets/asset-b/file')
+    expect(page.get('.subtitle-overlay').text()).toBe('')
+    const next = page.get('.preview-video')
+    Object.defineProperty(next.element, 'duration', { configurable: true, value: 5 })
+    await next.trigger('loadedmetadata')
+    await flushPromises()
+    expect(page.get('.subtitle-overlay').text()).toBe('第二句')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('100条字幕上限禁用新增；未就绪不允许添加字幕', async () => {
+    const project = saved()
+    project.snapshot.subtitles = Array.from({ length: 100 }, (_, i) => ({ ...project.snapshot.subtitles![0]!, id: `s${i}` }))
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    expect(actionButton(wrapper, '添加字幕').attributes('disabled')).toBeDefined()
+    Object.defineProperty(wrapper.get('.preview-video').element, 'duration', { value: 5 })
+    await wrapper.get('.preview-video').trigger('loadedmetadata')
+    expect(actionButton(wrapper, '添加字幕').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('.subtitle-list-item')).toHaveLength(100)
+  })
+})
 
 describe('独立编辑项目与保存恢复', () => {
   const saved = (id = 'project-a', asset = 'asset-a'): EditorProject => ({
@@ -223,6 +1560,490 @@ describe('独立编辑项目与保存恢复', () => {
   })
 })
 
+describe('编辑工作台布局与页签', () => {
+  it('快捷工具保留在时间线，右侧恢复真实选中对象属性和三个分隔条', async () => {
+    const { page } = await openEditor()
+    expect(page.find('.editor-workspace > .property-panel').exists()).toBe(false)
+    expect(page.find('.timeline-header').exists()).toBe(false)
+    expect(page.find('.clip-list').exists()).toBe(false)
+    expect(page.get('.timeline-panel').text()).not.toContain('成片时间线')
+    expect(page.find('.timeline-ruler').exists()).toBe(true)
+    expect(page.find('.video-track').exists()).toBe(true)
+    expect(page.find('.subtitle-track').exists()).toBe(true)
+    expect(page.find('.audio-track').exists()).toBe(true)
+    expect(page.get('.timeline-panel .timeline-toolbar').findAll('.icon-button').length).toBe(12)
+    expect(page.get('.timeline-toolbar .add-subtitle').attributes('title')).toBe('添加字幕')
+    expect(page.get('.timeline-panel .property-panel').text()).toContain('起点：0.00 秒')
+    expect(page.get('button[title="分割"]').find('svg').exists()).toBe(true)
+    expect(page.get('.inspector-panel').text()).toContain('视频属性')
+    expect(page.findAll('.panel-resizer')).toHaveLength(3)
+  })
+
+  it('切换素材与AI页签保留输入，不更改工程或增加历史', async () => {
+    const { page } = await openEditor()
+    const tabs = page.findAll('.panel-tabs button')
+    expect(page.get('.media-library').isVisible()).toBe(true)
+    expect(page.get('.agent-panel').isVisible()).toBe(false)
+    await tabs[1]!.trigger('click')
+    await page.get('#trim-instruction').setValue('保留1到4秒')
+    await tabs[0]!.trigger('click')
+    expect(page.get('.agent-panel').isVisible()).toBe(false)
+    await tabs[1]!.trigger('click')
+    expect(page.get('#trim-instruction').element).toHaveProperty('value', '保留1到4秒')
+    expectRange(page, '0.00', '5.00', '5.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    expect(requestTrimProposal).not.toHaveBeenCalled()
+  })
+
+  it('素材卡片加号复用原入轨操作，可以撤销', async () => {
+    const { page } = await openEditor()
+    await page.get('.asset-add').trigger('click')
+    await flushPromises()
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+    expect(page.findAll('.project-asset')).toHaveLength(1)
+  })
+
+  it('右侧修改起止点共用范围校验和撤销，不是独立假表单', async () => {
+    const { page } = await openEditor()
+    await page.get('.inspector-start').setValue('1')
+    await page.get('.inspector-end').setValue('4')
+    expectRange(page, '1.00', '4.00', '3.00')
+    await clickAction(page, '撤销编辑')
+    expectRange(page, '1.00', '5.00', '4.00')
+    expect(page.get('.inspector-end').element).toHaveProperty('value', '5.00')
+  })
+
+  it('属性输入非法时回显正式范围，不增加历史', async () => {
+    const { page } = await openEditor()
+    await page.get('.inspector-start').setValue('6')
+    expectRange(page, '0.00', '5.00', '5.00')
+    expect(page.get('.inspector-start').element).toHaveProperty('value', '0.00')
+    expect(page.text()).toContain('起点必须早于终点')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+
+  it('选择其他片段时右侧属性跟随，不修改片段本身', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2
+    await clickAction(page, '分割')
+    await selectTrackClip(page, 0)
+    expect(page.get('.inspector-end').element).toHaveProperty('value', '2.00')
+    await selectTrackClip(page, 1)
+    expect(page.get('.inspector-start').element).toHaveProperty('value', '2.00')
+  })
+})
+
+describe('原素材预览与时间线隔离', () => {
+  function saved(clips = true): EditorProject {
+    return { id: 'source-preview-project', name: '素材预览工程', version: 1, snapshot: {
+      assetId: 'a', assets: [{ id: 'a', name: 'A.mp4', duration: 5 }, { id: 'b', name: 'B.mp4', duration: 8 }],
+      clips: clips ? [{ id: 'clip-a', assetId: 'a', sourceStart: 0, sourceEnd: 5 }] : [],
+      selectedClipId: clips ? 'clip-a' : null,
+    } }
+  }
+  async function open() {
+    routeState.current!.params = { projectId: 'source-preview-project' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved())
+    const result = await openEditor()
+    result.video.currentTime = 2
+    await result.page.get('.preview-video').trigger('timeupdate')
+    return result
+  }
+  it('预览B保留A片段选择，源视频进度不推动灰色播放头，不产生历史或未保存状态', async () => {
+    const { page, video } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    expect(page.get('.source-preview-video').attributes('src')).toBe('/api/assets/b/file')
+    expect(page.get('.preview-video').element).toBe(video)
+    expect(page.get('.preview-video').attributes('src')).toBe('/api/assets/a/file')
+    expect(page.get('.timeline-preview-content').isVisible()).toBe(false)
+    expect(page.get('.video-clip.is-selected').attributes('title')).toContain('0.00～')
+    const head = page.get('.timeline-playhead')
+    expect(head.classes()).toContain('is-source-preview')
+    expect(head.attributes('style')).toContain('left: 40%')
+    const source = page.get('.source-preview-video')
+    Object.defineProperties(source.element, { videoWidth: { value: 1080 }, videoHeight: { value: 1920 }, duration: { value: 8 } })
+    await source.trigger('loadedmetadata')
+    expect(page.get('.source-preview .preview-viewport').attributes('style')).toContain('--video-ratio: 0.5625')
+    ;(source.element as HTMLVideoElement).currentTime = 6
+    await source.trigger('timeupdate')
+    expect(head.attributes('style')).toContain('left: 40%')
+    expect(video.currentTime).toBe(2)
+    expect(page.get('.source-preview-time').text()).toContain('6.0 / 8.0')
+    expect(page.get('.save-status').text()).toBe('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    expect(getVideoTask).not.toHaveBeenCalled()
+    expect(page.find('.inspector-start').exists()).toBe(false)
+    expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
+  })
+  it('返回时间线显示原节点和原位置，恢复彩色指针，并停止源视频', async () => {
+    const { page, video } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    const pause = vi.spyOn(page.get('.source-preview-video').element as HTMLVideoElement, 'pause')
+    await page.get('.return-timeline').trigger('click')
+    expect(pause).toHaveBeenCalled()
+    expect(page.find('.source-preview-video').exists()).toBe(false)
+    expect(page.get('.preview-video').element).toBe(video)
+    expect(page.get('.timeline-preview-content').isVisible()).toBe(true)
+    expect(video.currentTime).toBe(2)
+    expect(page.get('.timeline-playhead').classes()).not.toContain('is-source-preview')
+    expectRange(page, '0.00', '5.00', '5.00')
+  })
+  it('点击当前已选片段也能退出原素材预览，不被重复选择的早返回挡住', async () => {
+    const { page, video } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    await selectTrackClip(page, 0)
+    expect(page.find('.source-preview-video').exists()).toBe(false)
+    expect(page.get('.preview-video').element).toBe(video)
+    expect(page.get('.timeline-playhead').classes()).not.toContain('is-source-preview')
+  })
+  it('点击时间线刻度退出素材预览，并恢复成片到素材的定位', async () => {
+    const { page, video } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 500 } as DOMRect)
+    await page.get('.timeline-body').trigger('click', { clientX: 400 })
+    expect(page.find('.source-preview-video').exists()).toBe(false)
+    expect(video.currentTime).toBe(3)
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('left: 60%')
+  })
+  it('拖动裁剪手柄先返回时间线，结束后仍只有一次范围编辑', async () => {
+    const { page } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    const { start } = prepareHandles(page)
+    await pointer(start, 'pointerdown', 100)
+    expect(page.find('.source-preview-video').exists()).toBe(false)
+    await pointer(start, 'pointerup', 200)
+    expectRange(page, '1.00', '5.00', '4.00')
+    await clickAction(page, '撤销编辑')
+    expectRange(page, '0.00', '5.00', '5.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('切换素材会停止上一份素材，主播放器资源始终不变，点击名称也可预览', async () => {
+    const { page } = await open()
+    await page.findAll('.asset-preview-button')[0]!.trigger('click')
+    const oldSource = page.get('.source-preview-video').element as HTMLVideoElement
+    const pause = vi.spyOn(oldSource, 'pause')
+    await page.findAll('.asset-name')[1]!.trigger('click')
+    expect(pause).toHaveBeenCalled()
+    expect(page.get('.source-preview-video').element).not.toBe(oldSource)
+    expect(page.get('.source-preview-video').attributes('src')).toBe('/api/assets/b/file')
+    expect(page.get('.preview-video').attributes('src')).toBe('/api/assets/a/file')
+    expect(page.findAll('.project-asset')[1]!.classes()).toContain('is-current')
+  })
+  it('预览失败不污染成片播放器、范围或保存状态', async () => {
+    const { page } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    await page.get('.source-preview-video').trigger('error')
+    expect(page.get('.source-preview-error').text()).toContain('素材预览失败')
+    await page.get('.return-timeline').trigger('click')
+    expect(page.get('.preview-video').attributes('controls')).toBeUndefined()
+    expect(page.get('.preview-play-toggle').attributes('disabled')).toBeUndefined()
+    expectRange(page, '0.00', '5.00', '5.00')
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+  it('加号仍只负责入轨，退出素材预览，一次撤销可恢复', async () => {
+    const { page } = await open()
+    await page.findAll('.asset-preview-button')[1]!.trigger('click')
+    await page.findAll('.asset-add')[1]!.trigger('click')
+    await flushPromises()
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+    expect(page.find('.source-preview-video').exists()).toBe(false)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+  })
+  it('空时间线也能查看保留的素材，不会重新创建片段', async () => {
+    routeState.current!.params = { projectId: 'source-preview-project' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved(false))
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    expect(wrapper.find('.preview-video').exists()).toBe(false)
+    await wrapper.findAll('.asset-preview-button')[1]!.trigger('click')
+    expect(wrapper.get('.source-preview-video').attributes('src')).toBe('/api/assets/b/file')
+    expect(wrapper.findAll('.video-clip')).toHaveLength(0)
+    expect(wrapper.get('.save-status').text()).toBe('已保存')
+    await wrapper.get('.return-timeline').trigger('click')
+    expect(wrapper.find('.preview-video').exists()).toBe(false)
+    expect(readAssetDuration).not.toHaveBeenCalled()
+  })
+})
+
+describe('删除片段、空时间线和恢复', () => {
+  const saveButton = (page: VueWrapper) => page.findAll('button').find(b => b.text() === '保存项目')!
+  async function metadata(page: VueWrapper, duration = 5) {
+    Object.defineProperty(page.get('video').element, 'duration', { configurable: true, value: duration })
+    await page.get('video').trigger('loadedmetadata'); await flushPromises()
+  }
+  const saved = (): EditorProject => ({ id: 'deletion', name: '工程', version: 1, snapshot: {
+    assetId: 'a', assets: [{ id: 'a', name: 'A', duration: 5 }, { id: 'b', name: 'B', duration: 8 }],
+    clips: [
+      { id: 'a1', assetId: 'a', sourceStart: 0, sourceEnd: 2 },
+      { id: 'b1', assetId: 'b', sourceStart: 1, sourceEnd: 4 },
+      { id: 'a2', assetId: 'a', sourceStart: 3, sourceEnd: 5 },
+    ], selectedClipId: 'a1',
+  } })
+  async function openSaved(value = saved()) {
+    routeState.current!.params = { projectId: value.id }
+    vi.mocked(getEditorProject).mockResolvedValue(value)
+    return openEditor()
+  }
+  it.each([0, 1, 2])('删除第%s段，选后段或前段，保留资产与其余片段ID', async index => {
+    const source = saved()
+    const { page } = await openSaved(source)
+    await selectTrackClip(page, index)
+    if (index === 1) await metadata(page, 8)
+    const network = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('不应调用删除接口'))
+    await clickAction(page, '删除片段')
+    const selectedIndex = index === 2 ? 1 : index
+    const selectedId = index === 0 ? 'b1' : 'a2'
+    // 尾段删除选择b1，而不是a2。
+    const expectedId = index === 2 ? 'b1' : selectedId
+    await metadata(page, expectedId === 'b1' ? 8 : 5)
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+    expect(page.findAll('.video-clip')[selectedIndex]!.classes()).toContain('is-selected')
+    vi.mocked(saveEditorProject).mockImplementation(async input => ({ ...input, id: 'deletion', version: 2 }))
+    await saveButton(page).trigger('click'); await flushPromises()
+    const snapshot = vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot
+    expect(snapshot.assets).toEqual(source.snapshot.assets)
+    expect(snapshot.clips.map(c => c.id)).toEqual(source.snapshot.clips.filter((_, i) => i !== index).map(c => c.id))
+    expect(snapshot.selectedClipId).toBe(expectedId)
+    expect(network).not.toHaveBeenCalled()
+    expect(getVideoTask).not.toHaveBeenCalled()
+  })
+  it('删除中间段自动紧邻排列，一次撤销/重做恢复原身份、范围和选择', async () => {
+    const { page } = await openSaved()
+    await selectTrackClip(page, 1); await metadata(page, 8)
+    await clickAction(page, '删除片段'); await metadata(page)
+    expect(clipLabels(page)).toEqual(['片段1：0.00～2.00秒', '片段2：3.00～5.00秒'])
+    expect(page.findAll('.video-clip')[1]!.attributes('style')).toContain('left: 50%')
+    expect(page.get('.preview-time').text()).toContain('/ 4.0 秒')
+    await clickAction(page, '撤销编辑'); await metadata(page, 8)
+    expect(clipLabels(page)).toEqual(['片段1：0.00～2.00秒', '片段2：1.00～4.00秒', '片段3：3.00～5.00秒'])
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑'); await metadata(page)
+    expect(clipLabels(page)).toHaveLength(2)
+    expect(uploadEditorVideo).not.toHaveBeenCalled()
+  })
+  it('最后一段可删除，空状态仍可撤销/重做，元数据不清历史或制造新片段ID', async () => {
+    const uuid = vi.spyOn(crypto, 'randomUUID')
+    const { page, video } = await openEditor()
+    await clickAction(page, '删除片段')
+    expect(page.find('video').exists()).toBe(false)
+    expect(page.get('.timeline-empty').text()).toContain('时间线为空')
+    expect(page.findAll('.project-assets li')).toHaveLength(1)
+    expect(actionButton(page, '删除片段').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeUndefined()
+    expect(page.get('.asset-add').attributes('disabled')).toBeUndefined()
+    expect(saveButton(page).attributes('disabled')).toBeUndefined()
+    video.dispatchEvent(new Event('loadedmetadata')); video.dispatchEvent(new Event('timeupdate'))
+    await flushPromises()
+    expect(page.find('video').exists()).toBe(false)
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒'])
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '重做编辑')
+    expect(page.find('video').exists()).toBe(false)
+    expect(uuid).toHaveBeenCalledOnce()
+  })
+  it('DOM尚未卸载时旧metadata到达，也不能把刚删空的时间线初始化', async () => {
+    const { page, video } = await openEditor()
+    actionButton(page, '删除片段').element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    video.dispatchEvent(new Event('loadedmetadata'))
+    video.dispatchEvent(new Event('error'))
+    await flushPromises()
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+    expect(page.find('video').exists()).toBe(false)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeUndefined()
+    expect(page.text()).not.toContain('视频加载失败')
+  })
+  it('删除切源的同一轮DOM更新前，旧素材事件不能冒充新素材元数据或错误', async () => {
+    const { page, video } = await openSaved()
+    actionButton(page, '删除片段').element.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    video.dispatchEvent(new Event('loadedmetadata')); video.dispatchEvent(new Event('error'))
+    await flushPromises()
+    expect(page.get('video').attributes('src')).toBe('/api/assets/b/file')
+    expect(page.text()).not.toContain('视频加载失败')
+    expect(page.text()).toContain('视频就绪后可以设置裁剪范围')
+    await metadata(page, 8)
+    expectRange(page, '1.00', '4.00', '3.00')
+  })
+  it('读取失败的片段也能删除，保留素材并通过撤销重试', async () => {
+    const { page } = await openEditor()
+    await page.get('video').trigger('error')
+    expect(actionButton(page, '删除片段').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '删除片段')
+    expect(page.find('video').exists()).toBe(false)
+    expect(page.text()).not.toContain('视频加载失败')
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    expect(clipLabels(page)).toHaveLength(1)
+  })
+  it('保存删空工程再重新挂载，素材还在但不加载/复活片段；再次入轨可撤销', async () => {
+    const { page } = await openEditor()
+    await clickAction(page, '删除片段')
+    let persisted!: EditorProject
+    vi.mocked(saveEditorProject).mockImplementation(async input => {
+      persisted = structuredClone({ ...input, id: 'empty-saved', version: 1 })
+      return persisted
+    })
+    await saveButton(page).trigger('click'); await flushPromises()
+    expect(persisted.snapshot).toMatchObject({ assetId: 'asset-1', clips: [], selectedClipId: null })
+    expect(persisted.snapshot.assets).toHaveLength(1)
+    page.unmount()
+    vi.mocked(getEditorProject).mockResolvedValue(persisted)
+    // 模拟下一次打开同一个已保存工程，而不是重用保存后的内存状态。
+    wrapper = mount(EditorPage)
+    await flushPromises()
+    expect(wrapper.find('video').exists()).toBe(false)
+    expect(wrapper.findAll('.video-clip')).toHaveLength(0)
+    expect(wrapper.findAll('.project-assets li')).toHaveLength(1)
+    expect(wrapper.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(wrapper, '撤销编辑').attributes('disabled')).toBeDefined()
+    await wrapper.get('.asset-add').trigger('click'); await flushPromises(); await metadata(wrapper)
+    expect(clipLabels(wrapper)).toEqual(['片段1：0.00～5.00秒'])
+    expect(actionButton(wrapper, '撤销编辑').attributes('disabled')).toBeUndefined()
+    expect(readAssetDuration).not.toHaveBeenCalled()
+    await clickAction(wrapper, '撤销编辑')
+    expect(wrapper.findAll('.video-clip')).toHaveLength(0)
+  })
+  it('删空后再上传不覆盖原素材，撤销新增后还能撤销之前的删除', async () => {
+    const { page } = await openEditor()
+    await clickAction(page, '删除片段')
+    const input = page.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['video'], 'B.mp4')] })
+    await input.trigger('change'); await flushPromises(); await metadata(page, 8)
+    expect(page.findAll('.project-assets li')).toHaveLength(2)
+    expect(clipLabels(page)).toEqual(['片段1：0.00～8.00秒'])
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.project-assets li')).toHaveLength(1)
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒'])
+    expect(uploadEditorVideo).toHaveBeenCalledOnce()
+    expect(readAssetDuration).toHaveBeenCalledOnce()
+  })
+  it('删除后立即撤销，不必等另一份文件加载，旧节点事件不能覆盖恢复结果', async () => {
+    const { page } = await openSaved()
+    await clickAction(page, '删除片段') // 选择B，B还没metadata。
+    const b = page.get('video').element
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    b.dispatchEvent(new Event('loadedmetadata')); b.dispatchEvent(new Event('error'))
+    await flushPromises()
+    expect(clipLabels(page)).toHaveLength(3)
+    expect(page.get('video').attributes('src')).toBe('/api/assets/a/file')
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+  })
+  it('恢复阶段媒体未就绪也能删除，后来metadata不会清掉删除历史', async () => {
+    routeState.current!.params = { projectId: 'deletion' }
+    vi.mocked(getEditorProject).mockResolvedValue(saved())
+    wrapper = mount(EditorPage); await flushPromises()
+    await clickAction(wrapper, '删除片段')
+    expect(wrapper.findAll('.project-assets li')[0]!.text()).not.toContain('读取中')
+    await metadata(wrapper, 8)
+    expect(clipLabels(wrapper)).toHaveLength(2)
+    await clickAction(wrapper, '撤销编辑'); await metadata(wrapper)
+    expect(clipLabels(wrapper)).toHaveLength(3)
+  })
+  it('连续编辑、删空、撤销和新分支仍共用原历史', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    await clickAction(page, '删除片段')
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    expectRange(page, '1.00', '5.00', '4.00')
+    await clickAction(page, '撤销编辑')
+    expectRange(page, '0.00', '5.00', '5.00')
+    await clickAction(page, '删除片段')
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeDefined()
+  })
+  it('删除使旧Agent请求失效，撤销回来也不应用旧建议', async () => {
+    const { page } = await openEditor()
+    let finish!: (value: TrimAgentReply) => void
+    let snapshot!: EditorSnapshot
+    let signal!: AbortSignal
+    vi.mocked(requestTrimProposal).mockImplementation((input, currentSignal) => {
+      snapshot = input.snapshot; signal = currentSignal
+      return new Promise(resolve => { finish = resolve })
+    })
+    await askTrim(page)
+    await clickAction(page, '删除片段')
+    expect(signal.aborted).toBe(true)
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    finish(trimReply(snapshot)); await flushPromises()
+    expect(page.find('.agent-trim-proposal').exists()).toBe(false)
+    expect(summarizeTrimResult).not.toHaveBeenCalled()
+  })
+  it('预览期间删到零段，旧play拒绝不进入新状态', async () => {
+    const { page, video } = await openEditor()
+    let reject!: (error: Error) => void
+    vi.mocked(video.play).mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail }))
+    await clickAction(page, '预览成片'); await flushPromises()
+    await clickAction(page, '删除片段')
+    reject(new Error('old play')); await flushPromises()
+    expect(page.text()).not.toContain('成片预览未能继续')
+    expect(page.text()).not.toContain('停止成片预览')
+    expect(page.find('video').exists()).toBe(false)
+    expect(cancelAnimationFrame).toHaveBeenCalled()
+  })
+  it('正在拖拽时禁止删除，取消后不产生空历史', async () => {
+    const { page } = await openEditor()
+    const { start } = prepareHandles(page)
+    await pointer(start, 'pointerdown', 100)
+    expect(actionButton(page, '删除片段').attributes('disabled')).toBeDefined()
+    await clickAction(page, '删除片段')
+    expect(clipLabels(page)).toHaveLength(1)
+    await pointer(start, 'pointercancel', 100)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it('保存旧内容期间删空，旧保存回执不能把当前空工程标为已保存', async () => {
+    const { page } = await openEditor()
+    let finish!: (value: EditorProject) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await saveButton(page).trigger('click')
+    const input = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    await clickAction(page, '删除片段')
+    finish({ ...input, id: 'saved-a', version: 1 }); await flushPromises()
+    expect(page.find('video').exists()).toBe(false)
+    expect(page.get('.project-toolbar').text()).toContain('未保存')
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+  })
+  it('旧空工程时长未知时，点击入轨才读取，成功后一次提交且可撤销', async () => {
+    routeState.current!.params = { projectId: 'old-empty' }
+    vi.mocked(getEditorProject).mockResolvedValue({ id: 'old-empty', name: '旧空工程', version: 1, snapshot: { assetId: 'a', clips: [], selectedClipId: null } })
+    wrapper = mount(EditorPage); await flushPromises()
+    expect(wrapper.find('video').exists()).toBe(false)
+    expect(readAssetDuration).not.toHaveBeenCalled()
+    await wrapper.get('.asset-add').trigger('click'); await flushPromises(); await metadata(wrapper, 8)
+    expect(readAssetDuration).toHaveBeenCalledWith('a', expect.any(AbortSignal))
+    expect(clipLabels(wrapper)).toEqual(['片段1：0.00～8.00秒'])
+    await clickAction(wrapper, '撤销编辑')
+    expect(wrapper.find('video').exists()).toBe(false)
+    expect(wrapper.findAll('.project-assets li')).toHaveLength(1)
+  })
+  it('旧素材时长读取失败不制造片段；切项目会取消未完成读取', async () => {
+    routeState.current!.params = { projectId: 'old-empty' }
+    vi.mocked(getEditorProject).mockResolvedValue({ id: 'old-empty', name: '旧空工程', version: 1, snapshot: { assetId: 'a', clips: [], selectedClipId: null } })
+    wrapper = mount(EditorPage); await flushPromises()
+    vi.mocked(readAssetDuration).mockRejectedValueOnce(new Error('metadata error'))
+    await wrapper.get('.asset-add').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('metadata error')
+    expect(wrapper.findAll('.video-clip')).toHaveLength(0)
+    expect(actionButton(wrapper, '撤销编辑').attributes('disabled')).toBeDefined()
+    let finish!: (n: number) => void
+    vi.mocked(readAssetDuration).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await wrapper.get('.asset-add').trigger('click'); await flushPromises()
+    const signal = vi.mocked(readAssetDuration).mock.calls[1]![1]
+    routeState.current!.params = {}; await flushPromises()
+    expect(signal.aborted).toBe(true)
+    finish(5); await flushPromises()
+    expect(wrapper.findAll('.video-clip')).toHaveLength(0)
+    expect(wrapper.findAll('.project-assets li')).toHaveLength(0)
+  })
+})
+
 describe('项目多素材与逐片段切源', () => {
   async function importB(page: VueWrapper) {
     const input = page.get('input[type="file"]')
@@ -268,8 +2089,8 @@ describe('项目多素材与逐片段切源', () => {
     await saveButton(page).trigger('click'); await flushPromises()
     expect(savedInput()).toEqual(beforeUndo)
     expect(uploadEditorVideo).toHaveBeenCalledOnce()
-    expect(actionButton(page, '预览成片').attributes('disabled')).toBeDefined()
-    expect(page.text()).toContain('跨文件自动连播将在下一步接入')
+    expect(actionButton(page, '预览成片').attributes('disabled')).toBeUndefined()
+    expect(page.text()).toContain('尚非无缝播放')
   })
   it('元数据失败保留原时间线、播放文件及重做分支', async () => {
     const { page, video } = await openEditor()
@@ -299,7 +2120,7 @@ describe('项目多素材与逐片段切源', () => {
   it('同一素材可再次入轨，片段ID独立，不重新上传或读取任务', async () => {
     const { page } = await openEditor()
     await importB(page); await metadata(page, 8)
-    await page.findAll('.project-assets button')[1]!.trigger('click')
+    await page.findAll('.asset-add')[1]!.trigger('click')
     expect(clipLabels(page)).toHaveLength(3)
     vi.mocked(saveEditorProject).mockRejectedValue(new Error('test-only'))
     await saveButton(page).trigger('click'); await flushPromises()
@@ -314,7 +2135,7 @@ describe('项目多素材与逐片段切源', () => {
     const { page, video: oldA } = await openEditor()
     await importB(page)
     const oldB = page.get('video').element
-    await page.findAll('.clip-item')[0]!.trigger('click')
+    await selectTrackClip(page, 0)
     oldB.dispatchEvent(new Event('error'))
     oldA.dispatchEvent(new Event('loadedmetadata'))
     await flushPromises()
@@ -323,7 +2144,7 @@ describe('项目多素材与逐片段切源', () => {
     expect(page.text()).not.toContain('视频加载失败')
     await metadata(page, 5)
     expectRange(page, '0.00', '5.00', '5.00')
-    await page.findAll('.clip-item')[1]!.trigger('click'); await metadata(page, 8)
+    await selectTrackClip(page, 1); await metadata(page, 8)
     await clickAction(page, '预览所选区间')
     expect(page.get('video').element.play).toHaveBeenCalled()
     expectRange(page, '0.00', '8.00', '8.00')
@@ -343,7 +2164,7 @@ describe('项目多素材与逐片段切源', () => {
     expect(page.get('.project-toolbar').text()).toContain('已保存')
     video.currentTime = 2
     await clickAction(page, '将当前位置设为起点')
-    await page.findAll('.clip-item')[0]!.trigger('click'); await metadata(page, 8)
+    await selectTrackClip(page, 0); await metadata(page, 8)
     await clickAction(page, '撤销编辑'); await metadata(page, 3)
     expectRange(page, '1.00', '3.00', '2.00')
     expect(clipLabels(page)).toHaveLength(2)
@@ -366,7 +2187,7 @@ describe('项目多素材与逐片段切源', () => {
   it('跨素材点击成片位置后，等待对应文件元数据再定位到它的源时间', async () => {
     const { page } = await openEditor()
     await importB(page); await metadata(page, 8)
-    await page.findAll('.clip-item')[0]!.trigger('click'); await metadata(page, 5)
+    await selectTrackClip(page, 0); await metadata(page, 5)
     vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 1300 } as DOMRect)
     // 轴13秒，点成片第7秒，应定位到B的第2秒，而非写入A的第7秒。
     await page.get('.timeline-body').trigger('click', { clientX: 800 })
@@ -379,9 +2200,9 @@ describe('项目多素材与逐片段切源', () => {
     await importB(page)
     await page.get('video').trigger('error')
     expect(page.text()).toContain('视频加载失败')
-    await page.findAll('.clip-item')[0]!.trigger('click'); await metadata(page, 5)
+    await selectTrackClip(page, 0); await metadata(page, 5)
     expectRange(page, '0.00', '5.00', '5.00')
-    await page.findAll('.clip-item')[1]!.trigger('click'); await metadata(page, 8)
+    await selectTrackClip(page, 1); await metadata(page, 8)
     expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeUndefined()
     await clickAction(page, '撤销编辑'); await metadata(page, 5)
     expect(clipLabels(page)).toHaveLength(1)
@@ -412,8 +2233,343 @@ describe('项目多素材与逐片段切源', () => {
     await flushPromises()
     expect(signal.aborted).toBe(true)
     finish(8); await flushPromises()
-    expect(page.findAll('.clip-item')).toHaveLength(0)
+    expect(page.findAll('.video-clip')).toHaveLength(0)
     expect(page.findAll('.project-assets li')).toHaveLength(0)
+  })
+})
+
+describe('跨文件成片顺序预览', () => {
+  // 媒体替身只控制事件时序，不把jsdom当作实际解码或无缝播放证明。
+  const project = (): EditorProject => ({ id: 'sequence', name: 'A-B-A', version: 1, snapshot: {
+    assetId: 'a', assets: [{ id: 'a', name: 'A', duration: 5 }, { id: 'b', name: 'B', duration: 8 }],
+    clips: [
+      { id: 'a1', assetId: 'a', sourceStart: 1, sourceEnd: 3 },
+      { id: 'b1', assetId: 'b', sourceStart: 2, sourceEnd: 5 },
+      { id: 'a2', assetId: 'a', sourceStart: 0, sourceEnd: 1 },
+    ], selectedClipId: 'a1',
+  } })
+  async function openSequence(value = project()) {
+    routeState.current!.params = { projectId: value.id }
+    vi.mocked(getEditorProject).mockResolvedValue(value)
+    return openEditor(5)
+  }
+  async function metadata(page: VueWrapper, duration: number, seeking = false) {
+    const video = page.get('video').element as HTMLVideoElement
+    Object.defineProperties(video, {
+      duration: { configurable: true, value: duration },
+      readyState: { configurable: true, value: 1 },
+      seeking: { configurable: true, value: seeking },
+    })
+    await page.get('video').trigger('loadedmetadata')
+    await flushPromises()
+    return video
+  }
+  async function start(page: VueWrapper) {
+    await clickAction(page, '预览成片')
+    await flushPromises()
+  }
+  async function toB(page: VueWrapper, video: HTMLVideoElement) {
+    await start(page)
+    video.currentTime = 3
+    await page.get('video').trigger('timeupdate')
+    await flushPromises()
+    expect(page.get('video').attributes('src')).toBe('/api/assets/b/file')
+  }
+  async function stop(page: VueWrapper) {
+    await page.findAll('button').find(b => b.text() === '停止成片预览')!.trigger('click')
+    await flushPromises()
+  }
+
+  it('预览区播放按钮跨过同源裁剪切点时跳过删掉的范围，播放头不消失', async () => {
+    const value = project()
+    value.snapshot.clips = [{ id: 'a1', assetId: 'a', sourceStart: 0, sourceEnd: 1 },
+      { id: 'a2', assetId: 'a', sourceStart: 2, sourceEnd: 4 }]
+    const { page, video } = await openSequence(value)
+    expect(page.get('.preview-video').attributes('controls')).toBeUndefined()
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 100 })
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('暂停预览')
+    video.currentTime = .4
+    await page.get('video').trigger('timeupdate')
+    expect(page.find('.timeline-playhead').exists()).toBe(true)
+    video.currentTime = 1.01
+    await page.get('video').trigger('timeupdate'); await flushPromises()
+    expect(video.currentTime).toBe(2)
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('33.333')
+    video.currentTime = 2.5
+    await page.get('video').trigger('timeupdate')
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('50%')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(saveEditorProject).not.toHaveBeenCalled()
+  })
+  it('从片段中途继续，而不是回开头；暂停读最新视频位置，再次播放保留位置', async () => {
+    const { page } = await openSequence()
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 400 }) // 成片3秒→B素材3秒。
+    const b = await metadata(page, 8)
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    expect(b.currentTime).toBe(3)
+    expect(page.get('video').attributes('src')).toBe('/api/assets/b/file')
+    b.currentTime = 3.4 // 不发送timeupdate，验证暂停直接读取媒体最新位置。
+    await page.get('.preview-play-toggle').trigger('click')
+    expect(page.get('.transport-time').text()).toBe('3.4 / 6.0 秒')
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('播放成片')
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    expect(b.currentTime).toBe(3.4)
+    b.currentTime = 5
+    await page.get('video').trigger('timeupdate'); await flushPromises()
+    expect(page.get('video').attributes('src')).toBe('/api/assets/a/file')
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('83.333')
+  })
+  it('跨文件等待和seek期间保留目标播放头；等待中暂停、晚到metadata不自动播放，手动可继续', async () => {
+    const { page, video: a } = await openSequence()
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    a.currentTime = 3
+    await page.get('video').trigger('timeupdate'); await flushPromises()
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('33.333')
+    expect(page.get('.transport-time').text()).toBe('2.0 / 6.0 秒')
+    expect(page.get('.preview-play-toggle').attributes('disabled')).toBeUndefined()
+    await page.get('.preview-play-toggle').trigger('click')
+    const b = await metadata(page, 8)
+    expect(b.play).toHaveBeenCalledTimes(1)
+    expect(b.currentTime).toBe(2)
+    expect(page.get('.transport-time').text()).toBe('2.0 / 6.0 秒')
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    expect(b.currentTime).toBe(2)
+    expect(b.play).toHaveBeenCalledTimes(2)
+    expect(page.find('.timeline-playhead').exists()).toBe(true)
+  })
+  it('跨文件异步定位时不使用新视频的0秒制造错误播放头', async () => {
+    const { page, video: a } = await openSequence()
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    a.currentTime = 3
+    await page.get('video').trigger('timeupdate'); await flushPromises()
+    const b = await metadata(page, 8, true)
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('33.333')
+    expect(page.get('.transport-time').text()).toBe('2.0 / 6.0 秒')
+    Object.defineProperty(b, 'seeking', { configurable: true, value: false })
+    await page.get('video').trigger('seeked'); await flushPromises()
+    b.currentTime = 2.6
+    await page.get('video').trigger('timeupdate')
+    expect(page.get('.transport-time').text()).toBe('2.6 / 6.0 秒')
+  })
+  it('成片结束后预览区再次播放会从头开始，原素材预览仍独立使用原生控件', async () => {
+    const { page, video } = await openSequence()
+    // 定位到成片末尾（最后一段的素材终点），然后使用预览区按钮。
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 600 } as DOMRect)
+    await page.get('.timeline-ruler').trigger('click', { clientX: 700 })
+    await page.get('.preview-play-toggle').trigger('click'); await flushPromises()
+    expect(video.currentTime).toBe(1)
+    expect(page.findAll('.video-clip')[0]!.classes()).toContain('is-selected')
+    await page.findAll('.asset-preview-button')[0]!.trigger('click')
+    expect(page.get('.source-preview-video').attributes('controls')).toBeDefined()
+    expect(page.get('.project-transport').isVisible()).toBe(false)
+    expect(page.get('.preview-video').attributes('controls')).toBeUndefined()
+  })
+  it('按A-B-A切文件、等定位后播放，播放头使用成片时间，最后停止且不修改工程', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    expect(a.play).toHaveBeenCalledTimes(1)
+    expect(page.text()).toContain('正在加载下一个片段')
+    const b = await metadata(page, 8, true)
+    expect(b.currentTime).toBe(2)
+    expect(b.play).toHaveBeenCalledTimes(1) // seeked之前没有第二次play。
+    expect(page.text()).toContain('正在定位片段起点')
+    Object.defineProperty(b, 'seeking', { configurable: true, value: false })
+    await page.get('video').trigger('seeked'); await flushPromises()
+    expect(b.play).toHaveBeenCalledTimes(2)
+    b.currentTime = 3
+    await page.get('video').trigger('timeupdate')
+    expect(page.get('.preview-time').text()).toContain('成片定位： 3.0 / 6.0 秒')
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('50%')
+    b.currentTime = 5
+    await page.get('video').trigger('timeupdate'); await flushPromises()
+    expect(page.get('video').attributes('src')).toBe('/api/assets/a/file')
+    // 已卸载B的旧事件不能重复推进到最后或中断新的A。
+    b.dispatchEvent(new Event('ended')); b.dispatchEvent(new Event('error'))
+    const lastA = await metadata(page, 5)
+    expect(lastA.currentTime).toBe(0)
+    expect(lastA.play).toHaveBeenCalledTimes(3)
+    lastA.currentTime = 1.05
+    await page.get('video').trigger('timeupdate')
+    expect(page.text()).not.toContain('停止成片预览')
+    expect(lastA.currentTime).toBe(1)
+    expect(page.get('.timeline-playhead').attributes('style')).toContain('100%')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(clipLabels(page)).toEqual(['片段1：1.00～3.00秒', '片段2：2.00～5.00秒', '片段3：0.00～1.00秒'])
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    expect(getVideoTask).not.toHaveBeenCalled()
+  })
+  it('到原文件末尾的ended和timeupdate不能重复切段', async () => {
+    const value = project()
+    value.snapshot.clips[0]!.sourceEnd = 5
+    const { page, video: a } = await openSequence(value)
+    await start(page)
+    Object.defineProperties(a, { ended: { value: true }, paused: { value: true } })
+    a.currentTime = 5
+    await page.get('video').trigger('pause')
+    await page.get('video').trigger('ended'); await flushPromises()
+    a.dispatchEvent(new Event('timeupdate')); a.dispatchEvent(new Event('ended'))
+    await metadata(page, 8)
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
+    expect(a.play).toHaveBeenCalledTimes(2)
+  })
+  it('加载中可停止，晚到metadata不自动播放，也不会遮住停止按钮', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    expect(page.get('.preview-wait-controls button').text()).toBe('停止成片预览')
+    await stop(page)
+    await metadata(page, 8)
+    expect(a.play).toHaveBeenCalledTimes(1)
+    expect(page.text()).not.toContain('停止成片预览')
+    expect(page.text()).not.toContain('成片预览未能继续')
+  })
+  it('定位期间停止，晚到seeked不重新播放', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    const b = await metadata(page, 8, true)
+    await stop(page)
+    Object.defineProperty(b, 'seeking', { configurable: true, value: false })
+    await page.get('video').trigger('seeked'); await flushPromises()
+    expect(b.play).toHaveBeenCalledTimes(1)
+    expect(page.text()).not.toContain('成片预览未能继续')
+  })
+  it('手动选择其他片段会退出旧队列，晚到旧加载不能接管', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    const oldB = page.get('video').element
+    await selectTrackClip(page, 0)
+    oldB.dispatchEvent(new Event('loadedmetadata')); oldB.dispatchEvent(new Event('error'))
+    await metadata(page, 5)
+    expect(page.text()).not.toContain('停止成片预览')
+    expect(a.play).toHaveBeenCalledTimes(1)
+    expect(page.get('video').attributes('src')).toBe('/api/assets/a/file')
+  })
+  it('旧play拒绝不覆盖重新开始的预览', async () => {
+    const { page, video: a } = await openSequence()
+    let reject!: (error: Error) => void
+    vi.mocked(a.play).mockReturnValueOnce(new Promise<void>((_, fail) => { reject = fail }))
+    await start(page)
+    await stop(page)
+    await start(page)
+    reject(new Error('old play failed')); await flushPromises()
+    expect(page.text()).toContain('停止成片预览')
+    expect(page.text()).not.toContain('成片预览未能继续')
+  })
+  it.each(['error', 'range'])('素材%s失败中断并说明，保留原片段及保存基线', async kind => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    if (kind === 'error') await page.get('video').trigger('error')
+    else await metadata(page, 4) // B保存到第5秒，但实际只有4秒。
+    await flushPromises()
+    expect(page.text()).toContain('成片预览中断')
+    expect(page.text()).not.toContain('停止成片预览')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(clipLabels(page)[1]).toBe('片段2：2.00～5.00秒')
+    await selectTrackClip(page, 0); await metadata(page, 5)
+    expect(actionButton(page, '预览成片').attributes('disabled')).toBeUndefined()
+  })
+  it('加载超时后明确失败，选回片段可重试，不永久停在读取中', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { page, video: a } = await openSequence()
+      await toB(page, a)
+      await vi.advanceTimersByTimeAsync(15000); await flushPromises()
+      expect(page.text()).toContain('读取视频时长超时')
+      expect(page.text()).not.toContain('停止成片预览')
+      await selectTrackClip(page, 1); await metadata(page, 8)
+      expect(actionButton(page, '预览成片').attributes('disabled')).toBeUndefined()
+      expect(a.play).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+  it('缓存已就绪而元数据事件尚未送达，也能校验和播放；重复事件不清队列', async () => {
+    const { page, video: a } = await openSequence()
+    // 使用真实DOM创建时立即模拟缓存就绪，不先主动触发loadedmetadata。
+    const original = document.createElement.bind(document)
+    vi.spyOn(document, 'createElement').mockImplementation((tag, options) => {
+      const element = original(tag, options)
+      if (tag === 'video') Object.defineProperties(element, {
+        duration: { configurable: true, value: 8 }, readyState: { configurable: true, value: 1 },
+      })
+      return element
+    })
+    await toB(page, a)
+    await flushPromises()
+    expect(a.play).toHaveBeenCalledTimes(2)
+    await page.get('video').trigger('loadedmetadata')
+    expect(page.text()).toContain('停止成片预览')
+    expect(a.play).toHaveBeenCalledTimes(2)
+  })
+  it('缓冲时只读媒体时间，不根据墙钟让播放头虚假前进', async () => {
+    const { page, video: a } = await openSequence()
+    await start(page)
+    a.currentTime = 2
+    await page.get('video').trigger('waiting')
+    const calls = vi.mocked(requestAnimationFrame).mock.calls
+    calls[calls.length - 1]![0](10000)
+    await flushPromises()
+    expect(page.get('.preview-time').text()).toContain('成片定位： 1.0 / 6.0 秒')
+    expect(a.play).toHaveBeenCalledTimes(1)
+  })
+  it('加载时切项目会清理等待，旧事件不污染新页面', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    const oldB = page.get('video').element
+    routeState.current!.params = {}
+    await flushPromises()
+    oldB.dispatchEvent(new Event('loadedmetadata')); oldB.dispatchEvent(new Event('error'))
+    await flushPromises()
+    expect(page.text()).toContain('这是一个空项目')
+    expect(page.text()).not.toContain('成片预览未能继续')
+    expect(a.play).toHaveBeenCalledTimes(1)
+  })
+  it('加载时卸载清理等待，晚到metadata不再播放', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    const oldB = page.get('video').element
+    page.unmount(); wrapper = undefined
+    oldB.dispatchEvent(new Event('loadedmetadata'))
+    await flushPromises()
+    expect(a.play).toHaveBeenCalledTimes(1)
+    expect(cancelAnimationFrame).toHaveBeenCalled()
+  })
+  it('B播放被拒绝时中断且允许重新开始，不把文件错误当作工程丢失', async () => {
+    const { page, video: a } = await openSequence()
+    await toB(page, a)
+    vi.mocked(a.play).mockRejectedValueOnce(new Error('NotAllowedError'))
+    await metadata(page, 8)
+    expect(page.text()).toContain('成片预览未能继续：NotAllowedError')
+    expect(page.text()).not.toContain('停止成片预览')
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
+    expect(actionButton(page, '预览成片').attributes('disabled')).toBeUndefined()
+  })
+  it('seek超时会停止而非继续播放，编辑范围不受影响', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { page, video: a } = await openSequence()
+      await toB(page, a)
+      await metadata(page, 8, true)
+      await vi.advanceTimersByTimeAsync(15000); await flushPromises()
+      expect(page.text()).toContain('定位视频区间超时')
+      expect(page.text()).not.toContain('停止成片预览')
+      expect(a.play).toHaveBeenCalledTimes(1)
+      expect(clipLabels(page)[1]).toBe('片段2：2.00～5.00秒')
+    } finally { vi.useRealTimers() }
+  })
+  it('预览后编辑仍只产生原有的一条历史，撤销能恢复预览前范围', async () => {
+    const { page, video: a } = await openSequence()
+    a.currentTime = 2
+    await clickAction(page, '将当前位置设为起点')
+    await start(page)
+    await stop(page)
+    await clickAction(page, '撤销编辑')
+    expectRange(page, '1.00', '3.00', '2.00')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(page.get('.project-toolbar').text()).toContain('已保存')
   })
 })
 
@@ -609,6 +2765,20 @@ function prepareHandles(page: VueWrapper, width = 500) {
     })
   }
   return { start, end }
+}
+
+function prepareTimelineScrub(page: VueWrapper, width = 400) {
+  const timeline = page.get('.timeline-body')
+  vi.spyOn(timeline.element, 'getBoundingClientRect').mockReturnValue({ left: 100, width } as DOMRect)
+  let captured: number | null = null
+  const capture = vi.fn<(id: number) => void>(id => { captured = id })
+  const release = vi.fn<() => void>(() => { captured = null })
+  Object.defineProperties(timeline.element, {
+    setPointerCapture: { configurable: true, value: capture },
+    hasPointerCapture: { configurable: true, value: (id: number) => captured === id },
+    releasePointerCapture: { configurable: true, value: release },
+  })
+  return { timeline, capture, release }
 }
 
 async function pointer(handle: { element: EventTarget }, type: string, clientX: number,
@@ -814,7 +2984,9 @@ describe('时间线手柄拖拽裁剪', () => {
     const timeline = page.get('.timeline-body')
     await timeline.trigger('click', { clientX: 300 })
     expect(video.currentTime).toBe(1)
+    prepareTimelineScrub(page, 500)
     await pointer(timeline, 'pointerdown', 400)
+    await pointer({ element: window }, 'pointerup', 400)
     await timeline.trigger('click', { clientX: 400 })
     // 当前保留素材1～5，成片第2.4秒对应素材第3.4秒。
     expect(video.currentTime).toBeCloseTo(3.4)
@@ -1157,9 +3329,20 @@ describe('人工裁剪的撤销与重做专项', () => {
   })
 })
 
-// 检查用户可见的列表，不依赖组件内部的ref或手动暴露编辑状态。
+// 从轨道悬停提示检查源范围，不依赖组件内部状态。
 function clipLabels(page: VueWrapper) {
-  return page.findAll('.clip-item').map(item => item.text().replace(/\s/g, ''))
+  return page.findAll('.video-clip').map(item => item.attributes('title')!.replace(/\s/g, ''))
+}
+
+// 删除重复列表后，选择片段改走实际轨道入口。
+async function selectTrackClip(page: VueWrapper, index: number) {
+  const { clip } = prepareClipReorder(page, index)
+  if (page.findAll('.video-clip').length > 1) {
+    await pointer(clip, 'pointerdown', 100)
+    await pointer({ element: window }, 'pointerup', 100)
+  } else {
+    await clip.trigger('click', { clientX: 100 })
+  }
 }
 
 describe('片段分割、选择与建议目标隔离', () => {
@@ -1172,10 +3355,10 @@ describe('片段分割、选择与建议目标隔离', () => {
     expectRange(page, '0.00', '2.00', '2.00')
     expect(uuid).toHaveBeenCalledTimes(2)
 
-    await page.findAll('.clip-item')[1]!.trigger('click')
+    await selectTrackClip(page, 1)
     expectRange(page, '2.00', '5.00', '3.00')
     expect(video.currentTime).toBe(2)
-    expect(page.findAll('.clip-item')[1]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
     await clickAction(page, '预览所选区间')
     expect(video.currentTime).toBe(2)
     video.currentTime = 5.1
@@ -1236,7 +3419,7 @@ describe('片段分割、选择与建议目标隔离', () => {
     const { page, video } = await openEditor()
     video.currentTime = 2
     await clickAction(page, '分割')
-    await page.findAll('.clip-item')[1]!.trigger('click')
+    await selectTrackClip(page, 1)
     video.currentTime = 3
     await clickAction(page, '将当前位置设为起点')
     video.currentTime = 4
@@ -1259,7 +3442,9 @@ describe('片段分割、选择与建议目标隔离', () => {
     await pointer(start, 'pointerdown', 100)
     await pointer(start, 'pointermove', 150)
     expect(actionButton(page, '分割').attributes('disabled')).toBeDefined()
-    expect(page.findAll('.clip-item').every(item => item.attributes('disabled') !== undefined)).toBe(true)
+    await pointer(page.findAll('.video-clip')[1]!, 'pointerdown', 400, { pointerId: 2 })
+    await page.findAll('.video-clip')[1]!.trigger('click', { clientX: 400 })
+    expect(page.findAll('.video-clip')[0]!.classes()).toContain('is-selected')
     await pointer(start, 'pointercancel', 150)
     expect(clipLabels(page)).toEqual(['片段1：0.00～2.00秒', '片段2：2.00～5.00秒'])
   })
@@ -1277,7 +3462,7 @@ describe('片段分割、选择与建议目标隔离', () => {
       return new Promise(resolve => { finish = resolve })
     })
     await askTrim(page)
-    await page.findAll('.clip-item')[1]!.trigger('click')
+    await selectTrackClip(page, 1)
     expect(signal.aborted).toBe(true)
     finish(trimReply(snapshot, 0.5, 1.5))
     await flushPromises()
@@ -1294,7 +3479,7 @@ describe('片段分割、选择与建议目标隔离', () => {
     vi.mocked(requestTrimProposal).mockImplementationOnce(async input => trimReply(input.snapshot, 0.5, 1.5))
     await askTrim(page)
     const oldApply = page.findAll('.agent-trim-actions button').find(item => item.text() === '应用建议')!
-    await page.findAll('.clip-item')[1]!.trigger('click')
+    await selectTrackClip(page, 1)
     await oldApply.trigger('click')
     expectRange(page, '2.00', '5.00', '3.00')
     expect(clipLabels(page)).toEqual(['片段1：0.00～2.00秒', '片段2：2.00～5.00秒'])
@@ -1305,7 +3490,7 @@ describe('片段分割、选择与建议目标隔离', () => {
     const { page, video } = await openEditor()
     video.currentTime = 2
     await clickAction(page, '分割')
-    await page.findAll('.clip-item')[1]!.trigger('click')
+    await selectTrackClip(page, 1)
     let finish!: (value: TrimAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
@@ -1332,7 +3517,7 @@ describe('片段分割、选择与建议目标隔离', () => {
     const { page, video } = await openEditor()
     video.currentTime = 2
     await clickAction(page, '分割')
-    await page.findAll('.clip-item')[1]!.trigger('click')
+    await selectTrackClip(page, 1)
     let reject!: (reason: Error) => void
     vi.mocked(requestTrimProposal).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
     await askTrim(page)
@@ -1349,7 +3534,7 @@ async function openGapProject() {
   const result = await openEditor()
   result.video.currentTime = 2
   await clickAction(result.page, '分割')
-  await result.page.findAll('.clip-item')[1]!.trigger('click')
+  await selectTrackClip(result.page, 1)
   result.video.currentTime = 3
   await clickAction(result.page, '将当前位置设为起点')
   return result
@@ -1390,7 +3575,7 @@ describe('成片轴布局、定位与历史一致性', () => {
     } as DOMRect)
     await timeline.trigger('click', { clientX: x })
     expect(video.currentTime).toBeCloseTo(sourceTime)
-    expect(page.findAll('.clip-item')[index]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[index]!.classes()).toContain('is-selected')
     expect(parseFloat((page.get('.timeline-playhead').element as HTMLElement).style.left))
       .toBeCloseTo(percent)
     expect(requestTrimProposal).not.toHaveBeenCalled()
@@ -1506,7 +3691,7 @@ async function openThreeClips() {
   const result = await openEditor()
   result.video.currentTime = 2
   await clickAction(result.page, '分割')
-  await result.page.findAll('.clip-item')[1]!.trigger('click')
+  await selectTrackClip(result.page, 1)
   result.video.currentTime = 3
   await clickAction(result.page, '分割')
   return result
@@ -1520,14 +3705,14 @@ describe('片段主体排序与统一历史', () => {
     await clickAction(page, '前移')
     expect(clipLabels(page)).toEqual(['片段1：2.00～3.00秒', '片段2：0.00～2.00秒', '片段3：3.00～5.00秒'])
     expectClipLayout(page, [[0, 20], [20, 40], [60, 40]])
-    expect(page.findAll('.clip-item')[0]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[0]!.classes()).toContain('is-selected')
     expect(actionButton(page, '前移').attributes('disabled')).toBeDefined()
     prepareClipReorder(page, 0)
     await page.get('.timeline-body').trigger('click', { clientX: 200 })
     expect(video.currentTime).toBe(0)
     await clickAction(page, '撤销编辑')
     expect(clipLabels(page)).toEqual(threeClipLabels)
-    expect(page.findAll('.clip-item')[1]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
     await clickAction(page, '重做编辑')
     await clickAction(page, '后移')
     expect(clipLabels(page)).toEqual(threeClipLabels)
@@ -1539,7 +3724,7 @@ describe('片段主体排序与统一历史', () => {
   it('重排后按新顺序跳过空白，原文件ended不提前结束，晚到的旧事件不重复切段', async () => {
     const { page, video } = await openThreeClips()
     // A移到最后，播放顺序B(2～3)、C(3～5)、A(0～2)。
-    await page.findAll('.clip-item')[0]!.trigger('click')
+    await selectTrackClip(page, 0)
     await clickAction(page, '后移')
     await clickAction(page, '后移')
     let paused = false
@@ -1558,7 +3743,7 @@ describe('片段主体排序与统一历史', () => {
     video.currentTime = 3.05
     await page.get('video').trigger('timeupdate')
     expect(video.currentTime).toBe(3)
-    expect(page.findAll('.clip-item')[1]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
     video.currentTime = 5
     paused = true
     ended = true
@@ -1567,7 +3752,7 @@ describe('片段主体排序与统一历史', () => {
     await page.get('video').trigger('ended')
     expect(video.currentTime).toBe(0)
     expect(video.play).toHaveBeenCalledTimes(3)
-    expect(page.findAll('.clip-item')[2]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[2]!.classes()).toContain('is-selected')
     // seek/play之后，旧pause/ended才到达；此时媒体已恢复，不应该再次跳段。
     await page.get('video').trigger('pause')
     await page.get('video').trigger('ended')
@@ -1613,12 +3798,12 @@ describe('片段主体排序与统一历史', () => {
     await pointer({ element: window }, 'pointermove', 850)
     await pointer({ element: window }, 'pointerup', 850)
     expect(clipLabels(page)).toEqual(['片段1：2.00～3.00秒', '片段2：3.00～5.00秒', '片段3：0.00～2.00秒'])
-    expect(page.findAll('.clip-item')[2]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[2]!.classes()).toContain('is-selected')
     expect(page.find('.clip-insert-marker').exists()).toBe(false)
     expect(releasePointerCapture).toHaveBeenCalledTimes(1)
     await clickAction(page, '撤销编辑')
     expect(clipLabels(page)).toEqual(threeClipLabels)
-    expect(page.findAll('.clip-item')[0]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[0]!.classes()).toContain('is-selected')
     await clickAction(page, '重做编辑')
     expect(clipLabels(page)[2]).toBe('片段3：0.00～2.00秒')
     expect(uuid).toHaveBeenCalledTimes(3)
@@ -1647,7 +3832,7 @@ describe('片段主体排序与统一历史', () => {
     // 消费松手补发的click，不再使用它的坐标跳到其他片段。
     await clip.trigger('click', { clientX: 465 })
     expect(video.currentTime).toBeCloseTo(1.98)
-    expect(page.findAll('.clip-item')[1]!.classes()).toContain('is-selected')
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
   })
 
   it('排序与裁剪、按钮、撤销、播放和AI提交互斥，取消后恢复可用', async () => {
@@ -1657,7 +3842,9 @@ describe('片段主体排序与统一历史', () => {
     const { start } = prepareHandles(page)
     await pointer(clip, 'pointerdown', 350)
     expect(page.findAll('.trim-actions button').every(button => button.attributes('disabled') !== undefined)).toBe(true)
-    expect(page.findAll('.clip-item').every(button => button.attributes('disabled') !== undefined)).toBe(true)
+    await pointer(page.findAll('.video-clip')[0]!, 'pointerdown', 150, { pointerId: 2 })
+    await page.findAll('.video-clip')[0]!.trigger('click', { clientX: 150 })
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
     expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
     expect(page.get('video').attributes('controls')).toBeUndefined()
     await page.get('.agent-trim-form').trigger('submit')
@@ -1666,7 +3853,8 @@ describe('片段主体排序与统一历史', () => {
     expect(page.text()).not.toContain('松手确认')
     await pointer({ element: window }, 'pointercancel', 350)
     expect(actionButton(page, '前移').attributes('disabled')).toBeUndefined()
-    expect(page.get('video').attributes('controls')).toBeDefined()
+    expect(page.get('video').attributes('controls')).toBeUndefined()
+    expect(page.get('.preview-play-toggle').attributes('disabled')).toBeUndefined()
   })
 
   it.each(['原位', 'Escape', 'pointercancel', 'lostpointercapture', 'blur', 'resize', 'scroll'])(
@@ -1775,7 +3963,10 @@ describe('编辑器裁剪范围选择', () => {
   it('媒体尚未就绪时不提供裁剪按钮', async () => {
     wrapper = mount(EditorPage)
     await flushPromises()
-    expect(wrapper.find('.trim-actions').exists()).toBe(false)
+    // 删除/历史属于工程操作，可以显示；依赖真实时长的裁剪仍不可操作。
+    expect(wrapper.findAll('.trim-actions button').some(b => b.text() === '将当前位置设为起点')).toBe(false)
+    expect(actionButton(wrapper, '删除片段').attributes('disabled')).toBeDefined()
+    expect(actionButton(wrapper, '撤销编辑').attributes('disabled')).toBeDefined()
     expect(wrapper.get('.property-panel').text()).toContain('视频就绪后')
   })
 

@@ -33,6 +33,103 @@ beforeEach(() => {
 });
 
 describe('独立编辑项目', () => {
+  const music = () => ({ assetId: 'music-1', name: '背景音乐', duration: 8, volume: .5 });
+  const audioPieces = () => [{ ...music(), id: 'a1', start: 0, sourceStart: 1, sourceEnd: 3 },
+    { ...music(), id: 'a2', start: 2, sourceStart: 5, sourceEnd: 8, volume: .2 }];
+  it('同一资产分割多段只检查一次，原JSON接口完整保存和返回片段范围与音量', async () => {
+    db.asset.findUnique.mockImplementation(async ({ where }) => ({ type: where.id === 'music-1' ? 'audio' : 'video' }));
+    const body = { ...input(), snapshot: { ...input().snapshot, audioClips: audioPieces() } };
+    await service.create(body);
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: body });
+    expect(db.asset.findUnique.mock.calls.map(c => c[0].where.id)).toEqual(['upload-a', 'music-1']);
+    db.editorProject.updateMany.mockResolvedValue({ count: 1 });
+    expect(await service.update('p1', { ...body, version: 1 })).toEqual({ id: 'p1', version: 2, ...body });
+  });
+  it('新数组为空时不复活旧音乐，不查询已移除的资产；旧对象仍可读取', async () => {
+    const body = { ...input(), snapshot: { ...input().snapshot, audioClips: [], backgroundAudio: music() } };
+    await service.create(body);
+    expect(db.asset.findUnique).toHaveBeenCalledOnce();
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: { ...body, snapshot: { ...input().snapshot, audioClips: [] } } });
+  });
+  it.each([null, { type: 'video' }])('片段数组引用音频不存在或类型错误时不写入：%j', async asset => {
+    db.asset.findUnique.mockResolvedValueOnce({ type: 'video' }).mockResolvedValueOnce(asset);
+    await expect(service.create({ ...input(), snapshot: { ...input().snapshot, audioClips: audioPieces() } })).rejects.toThrow('音频素材不存在');
+    expect(db.editorProject.create).not.toHaveBeenCalled();
+  });
+  it.each(['duplicate', 'overlap', 'asset', 'duration', 'limit', 'missing-range', 'range', 'volume', 'missing-id', 'not-array'])(
+    'HTTP音频数组拒绝%s，不写数据库', async kind => {
+      const clips: Record<string, unknown>[] = audioPieces();
+      if (kind === 'duplicate') clips[1]!.id = 'a1';
+      if (kind === 'overlap') clips[1]!.start = 1.99;
+      if (kind === 'asset') clips[1]!.assetId = 'another';
+      if (kind === 'duration') clips[1]!.duration = 9;
+      if (kind === 'limit') clips.push(...Array.from({ length: 99 }, (_, i) => ({ ...clips[0], id: `extra-${i}`, start: 20 + i * 5 })));
+      if (kind === 'missing-range') delete clips[0]!.sourceStart;
+      if (kind === 'range') clips[0]!.sourceEnd = 9;
+      if (kind === 'volume') clips[0]!.volume = 2;
+      if (kind === 'missing-id') delete clips[0]!.id;
+      await expect(service.create({ ...input(), snapshot: { ...input().snapshot, audioClips: kind === 'not-array' ? {} : clips } })).rejects.toThrow('无效');
+      expect(db.editorProject.create).not.toHaveBeenCalled();
+    },
+  );
+  it('音乐跟随原JSON及版本保存；视频集合与音频引用分开验证', async () => {
+    db.asset.findUnique.mockImplementation(async ({ where }) => ({ type: where.id === 'music-1' ? 'audio' : 'video' }));
+    const body = { ...input(), snapshot: { ...input().snapshot, backgroundAudio: music() } };
+    await service.create(body);
+    expect(db.asset.findUnique.mock.calls.map(c => c[0].where.id)).toEqual(['upload-a', 'music-1']);
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: body });
+    db.editorProject.updateMany.mockResolvedValue({ count: 1 });
+    expect(await service.update('p1', { ...body, version: 1 })).toEqual({ id: 'p1', version: 2, ...body });
+    const removed = { ...body, snapshot: { ...body.snapshot, backgroundAudio: null } };
+    expect(parseProjectInput(removed)).toEqual(removed);
+  });
+  it.each([null, { type: 'video' }])('音乐引用不存在或类型错误不保存：%j', async asset => {
+    db.asset.findUnique.mockResolvedValueOnce({ type: 'video' }).mockResolvedValueOnce(asset);
+    await expect(service.create({ ...input(), snapshot: { ...input().snapshot, backgroundAudio: music() } })).rejects.toThrow('音频素材不存在');
+    expect(db.editorProject.create).not.toHaveBeenCalled();
+  });
+  it.each([{ assetId: '' }, { name: '' }, { duration: 0 }, { duration: Infinity }, { duration: 3601 },
+    { volume: -1 }, { volume: 1.01 }, { volume: NaN }, { start: -1 }, { start: null }, { start: 720001 },
+    { sourceStart: -1 }, { sourceEnd: 9 }, { sourceStart: 8 }, { sourceStart: 5, sourceEnd: 5 }])('HTTP入口拒绝无效音乐参数：%o', patch => {
+    expect(() => parseProjectInput({ ...input(), snapshot: { ...input().snapshot, backgroundAudio: { ...music(), ...patch } } })).toThrow('无效');
+  });
+  it('音频独立的成片位置和源裁剪范围可以保存，旧音乐JSON不被改写', () => {
+    const backgroundAudio = { ...music(), start: 10, sourceStart: 2, sourceEnd: 6 };
+    expect(parseProjectInput({ ...input(), snapshot: { ...input().snapshot, backgroundAudio } }).snapshot.backgroundAudio).toEqual(backgroundAudio);
+    expect(parseProjectInput({ ...input(), snapshot: { ...input().snapshot, backgroundAudio: music() } }).snapshot.backgroundAudio).toEqual(music());
+  });
+  const subtitle = () => ({ id: 's1', text: '你好', start: 0, end: 3, fontSize: 36, color: '#ffffff' });
+  it('原项目JSON接口保存并返回字幕，无需新增表或媒体处理任务', async () => {
+    const body = { ...input(), snapshot: { ...input().snapshot, subtitles: [subtitle()] } };
+    await service.create(body);
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: body });
+    db.editorProject.updateMany.mockResolvedValue({ count: 1 });
+    expect(await service.update('p1', { ...body, version: 1 })).toEqual({ id: 'p1', version: 2, ...body });
+    // 视频删空后也保留字幕，不用片长变化静默删除用户文字。
+    expect(parseProjectInput({ ...body, snapshot: { ...body.snapshot, clips: [], selectedClipId: null } }).snapshot.subtitles).toEqual([subtitle()]);
+  });
+  it.each([
+    { id: '' }, { text: '' }, { text: 'x'.repeat(201) }, { start: -1 }, { start: 3 },
+    { end: Infinity }, { end: 720001 }, { fontSize: 11 }, { fontSize: 72.5 }, { color: 'red' },
+  ])('HTTP入口拒绝无效字幕：%o', async patch => {
+    const body = { ...input(), snapshot: { ...input().snapshot, subtitles: [{ ...subtitle(), ...patch }] } };
+    await expect(service.create(body)).rejects.toThrow('无效');
+    expect(db.editorProject.create).not.toHaveBeenCalled();
+  });
+  it('拒绝重复字幕ID和超过100条，不修改原工程', () => {
+    const body = input();
+    expect(() => parseProjectInput({ ...body, snapshot: { ...body.snapshot, subtitles: [subtitle(), subtitle()] } })).toThrow('无效');
+    expect(() => parseProjectInput({ ...body, snapshot: { ...body.snapshot, subtitles: Array.from({ length: 101 }, (_, i) => ({ ...subtitle(), id: `s${i}` })) } })).toThrow('无效');
+  });
+  it('删除全部片段后保留素材集合，原接口能保存，不把工程清空等同删除资产', async () => {
+    const body = { name: '删空工程', snapshot: { assetId: 'upload-a', assets: [{ id: 'upload-a', name: 'A', duration: 5 }], clips: [], selectedClipId: null } };
+    await service.create(body);
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: body });
+    db.editorProject.updateMany.mockResolvedValue({ count: 1 });
+    expect(await service.update('empty', { ...body, version: 1 })).toEqual({ id: 'empty', version: 2, ...body });
+    expect(db.asset.findUnique).toHaveBeenCalledWith({ where: { id: 'upload-a' } });
+    expect(() => parseProjectInput({ ...body, snapshot: { ...body.snapshot, selectedClipId: 'deleted' } })).toThrow('无效');
+  });
   const multi = () => ({ ...input(), snapshot: { ...input().snapshot, assets: [
     { id: 'upload-a', name: 'A', duration: 5 }, { id: 'upload-b', name: 'B', duration: 8 },
   ], clips: [...input().snapshot.clips, { id: 'clip-b', assetId: 'upload-b', sourceStart: 2, sourceEnd: 8 }] } });

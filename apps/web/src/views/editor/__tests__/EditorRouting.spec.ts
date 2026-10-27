@@ -61,7 +61,8 @@ describe('真实路由下的新建与保存地址切换', () => {
   })
   it('首次保存切换路由记录时不阻断自己，也不丢保存期间的新编辑', async () => {
     const router = await open('/editor/task-a')
-    const video = page!.get('video')
+    // 素材卡片也有独立 video；元数据事件必须发给正式播放器。
+    const video = page!.get('.preview-video')
     Object.defineProperty(video.element, 'duration', { value: 5 })
     await video.trigger('loadedmetadata')
     let finish!: (value: Awaited<ReturnType<typeof saveEditorProject>>) => void

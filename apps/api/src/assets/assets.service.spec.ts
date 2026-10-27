@@ -25,6 +25,34 @@ beforeEach(() => {
   create.mockResolvedValue({ id: 'upload-a' });
 });
 describe('上传素材不依赖生成任务', () => {
+  it.each([
+    ['ID3', 'audio/mpeg', 'mp3'], ['RIFF0000WAVE', 'audio/wav', 'wav'],
+  ])('上传音频%s保存为独立资产，复用文件访问，不伪造任务', async (header, mime, ext) => {
+    const buffer = Buffer.from(header + 'payload');
+    await service.uploadAudio({ originalname: '../../music.wav', size: buffer.length, buffer });
+    const data = create.mock.calls[0]![0].data;
+    expect(data.type).toBe('audio');
+    expect(data.mimeType).toBe(mime);
+    expect(data.storageKey).toMatch(new RegExp(`^audio/upload-[\\w-]+\\.${ext}$`));
+    expect(data.generationTaskId).toBeUndefined();
+    expect(writeFile).toHaveBeenCalledWith(expect.any(String), buffer);
+  });
+  it('无ID3的MPEG音频帧头也可识别，ADTS头不能冒充MP3', async () => {
+    await service.uploadAudio({ originalname: 'a.mp3', size: 4, buffer: Buffer.from([0xff, 0xfb, 0x90, 0x00]) });
+    expect(create).toHaveBeenCalledOnce();
+    await expect(service.uploadAudio({ originalname: 'bad.mp3', size: 4, buffer: Buffer.from([0xff, 0xf1, 0x50, 0x00]) })).rejects.toThrow('内容无效');
+  });
+  it.each([undefined, { ...mp4(), size: 0 }, { ...mp4(), size: 21 * 1024 * 1024 }, mp4(),
+    { ...mp4(), buffer: Buffer.from('fake.mp3') }])('音频拒绝无效输入，不写文件：%j', async file => {
+    await expect(service.uploadAudio(file)).rejects.toThrow();
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+  it('音频数据库写入失败只清理本次文件', async () => {
+    create.mockRejectedValueOnce(new Error('db unavailable'));
+    await expect(service.uploadAudio({ originalname: 'a.wav', size: 12, buffer: Buffer.from('RIFF0000WAVE') })).rejects.toThrow('db unavailable');
+    expect(unlink).toHaveBeenCalledWith(vi.mocked(writeFile).mock.calls[0]![0]);
+  });
   it('使用随机安全文件名，持久化成功后创建无任务资产', async () => {
     expect(await service.uploadVideo(mp4())).toEqual({ id: 'upload-a' });
     const data = create.mock.calls[0]![0].data;

@@ -58,16 +58,20 @@ onMounted(()=>{
           :key="asset.id"
           class="asset-card"
         >
-          <div class="asset-preview">
+          <div class="asset-preview" :class="{ 'is-audio': asset.type === 'audio' }">
             <video v-if="asset.type==='video'" :src="getAssetFileUrl(asset.id)" preload="metadata" controls ></video>
+            <audio v-else-if="asset.type==='audio'" :src="getAssetFileUrl(asset.id)" preload="metadata" controls></audio>
           </div>
           <div class="asset-info">
             <div class="asset-name">{{ asset.name }}</div>
           </div>
           <div class="asset-meta">
+            <template v-if="asset.type==='audio'">音频 · {{ asset.duration === null ? '时长以实际播放为准' : asset.duration + '秒' }}</template>
+            <template v-else>
             {{ asset.ratio||'未知比例' }}
             ·
             {{ asset.duration??0 }}秒
+            </template>
           </div>
         </article>
       </div>
@@ -114,6 +118,8 @@ onMounted(()=>{
   height: 100%;
   object-fit: contain;
 }
+.asset-preview.is-audio { display: grid; place-items: center; background: #eef8f3; }
+.asset-preview audio { width: calc(100% - 24px); }
 .asset-info{
   padding: 14px;
 }

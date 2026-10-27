@@ -6,6 +6,7 @@ import type { ProjectClip } from './projectTimeline'
 type Options = {
   canStart: () => boolean
   getClips: () => readonly ProjectClip[]
+  getDuration: () => number
   getTimeline: () => HTMLElement | null
   getRevision: () => number
   prepare: (id: string) => void
@@ -19,6 +20,7 @@ type ReorderDrag = {
   element: HTMLElement
   startX: number
   width: number
+  axisDuration: number
   revision: number
   fromIndex: number
   targetIndex: number
@@ -52,8 +54,7 @@ export function useClipReorder(options: Options) {
 
     const next = remaining[item.targetIndex]
     const last = remaining[remaining.length - 1]
-    const duration =
-      item.layout[item.layout.length - 1]?.projectEnd ?? 0
+    const duration = item.axisDuration
 
     if (!last || duration <= 0) return null
 
@@ -102,6 +103,7 @@ export function useClipReorder(options: Options) {
       element,
       startX: event.clientX,
       width,
+      axisDuration: options.getDuration(),
       revision: options.getRevision(),
       fromIndex,
       targetIndex: fromIndex,
@@ -139,8 +141,7 @@ export function useClipReorder(options: Options) {
     event.preventDefault()
 
     const clip = item.layout[item.fromIndex]!
-    const duration =
-      item.layout[item.layout.length - 1]!.projectEnd
+    const duration = item.axisDuration
 
     // 原片段中心 + 鼠标位移对应的时间。
     // 不能直接把鼠标位置当作片段中心，否则抓住边缘就会突然换位。
