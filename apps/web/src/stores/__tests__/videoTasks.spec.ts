@@ -1,0 +1,154 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, disposePinia, setActivePinia, type Pinia } from 'pinia'
+import { getVideoTask, createVideoTask, cancelVideoTask, type GetVideoTaskResponse } from '@/shared/api/videoTasks'
+import { requestAgentResult } from '@/shared/api/conversations'
+import { useVideoTasksStore } from '../videoTasks'
+
+vi.mock('@/shared/api/videoTasks', () => ({ getVideoTask: vi.fn<typeof getVideoTask>(), createVideoTask: vi.fn<typeof createVideoTask>(), cancelVideoTask: vi.fn<typeof cancelVideoTask>() }))
+vi.mock('@/shared/api/conversations', () => ({ requestAgentResult: vi.fn<typeof requestAgentResult>() }))
+const source = (taskId = 'a', conversationId = 'conversation-a') => ({ taskId, conversationId,
+  turnId: `turn-${taskId}`, prompt: '猫视频', status: 'queued' as const, videoUrl: '', duration: null })
+const result = (status: GetVideoTaskResponse['status'] = 'running', taskId = 'a'): GetVideoTaskResponse => ({
+  taskId, status, duration: 5, assetId: status === 'succeeded' ? 'asset-a' : null,
+  videoUrl: null, errorMessage: status === 'failed' ? '生成模型拒绝' : null,
+})
+let pinia: Pinia
+beforeEach(() => {
+  vi.resetAllMocks()
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  pinia = createPinia(); setActivePinia(pinia)
+  vi.mocked(getVideoTask).mockResolvedValue(result())
+})
+afterEach(() => { disposePinia(pinia); vi.useRealTimers() })
+
+describe('应用级视频任务跟踪', () => {
+  it('同一ID重复注册、查询中重查等待同一个在途GET，不产生并发', async () => {
+    let finish!: (value: GetVideoTaskResponse) => void
+    vi.mocked(getVideoTask).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const store = useVideoTasksStore()
+    const first = store.track(source()), second = store.track(source()), third = store.refresh('a')
+    await vi.advanceTimersByTimeAsync(9000)
+    expect(getVideoTask).toHaveBeenCalledOnce()
+    finish(result()); await Promise.all([first, second, third])
+    await store.track(source()); expect(getVideoTask).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(2999); expect(getVideoTask).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(1); expect(getVideoTask).toHaveBeenCalledTimes(2)
+  })
+  it('不同任务独立查询，当前可见对话变化不停止其他任务', async () => {
+    const store = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockImplementation(async id => result('running', id))
+    await store.track(source()); await store.track(source('b', 'conversation-b'))
+    expect(Object.keys(store.tasks)).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(getVideoTask).toHaveBeenCalledTimes(4)
+    expect(store.tasks.a!.conversationId).toBe('conversation-a')
+    expect(store.tasks.b!.conversationId).toBe('conversation-b')
+  })
+  it.each(['succeeded', 'failed', 'cancelled'] as const)('%s终态停止，仅成功标记完成，不被旧running快照倒退', async status => {
+    const store = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockResolvedValueOnce(result()).mockResolvedValueOnce(result(status))
+    await store.track(source()); await vi.advanceTimersByTimeAsync(3000)
+    expect(store.completedConversations.has('conversation-a')).toBe(status === 'succeeded')
+    expect(store.tasks.a!.status).toBe(status)
+    expect(store.tasks.a!.videoUrl).toBe(status === 'succeeded' ? '/api/assets/asset-a/file' : '')
+    expect(store.tasks.a!.errorMessage).toBe(status === 'failed' ? '生成模型拒绝' : '')
+    store.markConversationRead('conversation-a'); expect(store.completedConversations.size).toBe(0)
+    await store.track(source()); await vi.advanceTimersByTimeAsync(12000)
+    expect(getVideoTask).toHaveBeenCalledTimes(2)
+    expect(store.tasks.a!.status).toBe(status)
+    expect(store.completedConversations.size).toBe(0)
+    expect(createVideoTask).not.toHaveBeenCalled(); expect(cancelVideoTask).not.toHaveBeenCalled(); expect(requestAgentResult).not.toHaveBeenCalled()
+  })
+  it('同一对话多个结果只标记一次，查看仅清本对话，新结果完成可再次标记', async () => {
+    const store = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockImplementation(async id => result('succeeded', id))
+    await store.track(source()); await store.track(source('a2'))
+    await store.track(source('b', 'conversation-b'))
+    expect([...store.completedConversations]).toEqual(['conversation-b', 'conversation-a'])
+    store.markConversationRead('conversation-a')
+    expect([...store.completedConversations]).toEqual(['conversation-b'])
+    await store.track(source()) // 旧任务重复注册，不恢复已清除的标记。
+    expect(store.completedConversations.has('conversation-a')).toBe(false)
+    await store.track(source('a3'))
+    expect(store.completedConversations.has('conversation-a')).toBe(true)
+  })
+  it('查询失败保留生成状态并暂停；重复注册不隐式重试，手动重查仍只GET', async () => {
+    const store = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockRejectedValueOnce(new Error('offline'))
+    await store.track(source())
+    expect(store.tasks.a).toMatchObject({ status: 'queued', queryError: 'offline', isChecking: false, unread: false })
+    await store.track(source()); await vi.advanceTimersByTimeAsync(15000)
+    expect(getVideoTask).toHaveBeenCalledOnce()
+    vi.mocked(getVideoTask).mockResolvedValueOnce(result('succeeded'))
+    await store.refresh('a')
+    expect(store.tasks.a).toMatchObject({ status: 'succeeded', queryError: '', videoUrl: '/api/assets/asset-a/file' })
+    expect(createVideoTask).not.toHaveBeenCalled()
+  })
+  it('收到其他任务ID的响应时暂停，不把错误终态映射进当前任务', async () => {
+    const store = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockResolvedValueOnce(result('succeeded', 'other'))
+    await store.track(source())
+    expect(store.tasks.a!.status).toBe('queued')
+    expect(store.tasks.a!.queryError).toContain('不一致')
+    expect(store.tasks.a!.videoUrl).toBe('')
+  })
+  it('初始已完成但首次读取地址失败时仍可手动重查，不展示假视频', async () => {
+    const store = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockRejectedValueOnce(new Error('offline'))
+    await store.track({ ...source(), status: 'succeeded' })
+    expect(store.tasks.a!.videoUrl).toBe('')
+    vi.mocked(getVideoTask).mockResolvedValueOnce(result('succeeded'))
+    await store.refresh('a')
+    expect(store.tasks.a!.videoUrl).toBe('/api/assets/asset-a/file')
+    expect(store.tasks.a!.queryError).toBe('')
+  })
+  it('等待中的GET取消确认后失效；晚到成功不能覆盖已取消，不能恢复轮询', async () => {
+    const store = useVideoTasksStore()
+    let finish!: (value: GetVideoTaskResponse) => void
+    vi.mocked(getVideoTask).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = store.track(source())
+    store.acceptCancellation('a')
+    finish(result('succeeded')); await pending; await vi.advanceTimersByTimeAsync(9000)
+    expect(store.tasks.a).toMatchObject({ status: 'cancelled', unread: false, isChecking: false })
+    expect(getVideoTask).toHaveBeenCalledOnce(); expect(cancelVideoTask).not.toHaveBeenCalled()
+  })
+  it('更晚读取的历史终态可终止在途旧GET；旧running不能再覆盖', async () => {
+    const store = useVideoTasksStore()
+    let finish!: (value: GetVideoTaskResponse) => void
+    vi.mocked(getVideoTask).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = store.track(source())
+    await store.track({ ...source(), status: 'succeeded', videoUrl: '/saved.mp4', duration: 5 })
+    finish(result()); await pending; await vi.advanceTimersByTimeAsync(9000)
+    expect(store.tasks.a).toMatchObject({ status: 'succeeded', videoUrl: '/saved.mp4', unread: true, isChecking: false })
+    expect(getVideoTask).toHaveBeenCalledOnce()
+  })
+  it('删除一轮忘记其全部重试任务，不影响其他轮；晚到响应不复活删除项', async () => {
+    const store = useVideoTasksStore()
+    let finish!: (value: GetVideoTaskResponse) => void
+    vi.mocked(getVideoTask).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const pending = store.track(source())
+    vi.mocked(getVideoTask).mockImplementation(async id => result('running', id))
+    await store.track({ ...source('a2'), turnId: 'turn-a' })
+    await store.track(source('b', 'conversation-b'))
+    store.forgetTurn('conversation-a', 'turn-a')
+    finish(result('succeeded')); await pending
+    expect(Object.keys(store.tasks)).toEqual(['b'])
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(getVideoTask).toHaveBeenLastCalledWith('b')
+    expect(getVideoTask).toHaveBeenCalledTimes(4)
+  })
+  it('应用停止或Store释放只清浏览器跟踪，不取消远端，也不让晚到失败污染状态', async () => {
+    const store = useVideoTasksStore()
+    let fail!: (error: Error) => void
+    vi.mocked(getVideoTask).mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    const pending = store.track(source())
+    store.stopAll(); fail(new Error('late')); await pending
+    expect(store.tasks.a).toMatchObject({ status: 'queued', queryError: '', isChecking: false })
+    vi.mocked(getVideoTask).mockResolvedValue(result('running', 'b'))
+    await store.track(source('b'))
+    disposePinia(pinia)
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(getVideoTask).toHaveBeenCalledTimes(2)
+    expect(cancelVideoTask).not.toHaveBeenCalled()
+  })
+})

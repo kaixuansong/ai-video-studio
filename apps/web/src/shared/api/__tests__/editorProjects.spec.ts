@@ -6,6 +6,19 @@ const input = () => ({ name: '草稿', snapshot: { assetId: 'asset-a', clips: [{
 beforeEach(() => { vi.resetAllMocks(); vi.stubGlobal('fetch', fetchMock) })
 afterEach(() => vi.unstubAllGlobals())
 describe('编辑项目与上传协议', () => {
+  it.each([0, .35, 1])('片段原声音量%j通过原JSON保存和读取，0不丢失', async volume => {
+    const body = input(), snapshot = { ...body.snapshot, clips: [{ ...body.snapshot.clips[0]!, volume }] }
+    fetchMock.mockResolvedValueOnce(Response.json({ id: 'p', version: 1, name: body.name, snapshot }))
+    expect((await saveEditorProject({ ...body, snapshot })).snapshot.clips[0]!.volume).toBe(volume)
+    expect(JSON.parse(fetchMock.mock.calls[0]![1]!.body as string).snapshot.clips[0].volume).toBe(volume)
+  })
+  it.each([-1, 1.01, NaN, Infinity, null, '0.5'])('HTTP片段原声拒绝非法音量%j', volume => {
+    const body = input()
+    expect(projectSnapshotSchema.safeParse({ ...body.snapshot, clips: [{ ...body.snapshot.clips[0]!, volume }] }).success).toBe(false)
+  })
+  it('旧工程无原声音量字段时读取不改写JSON', () => {
+    expect(projectSnapshotSchema.parse(input().snapshot)).toEqual(input().snapshot)
+  })
   const audio = () => ({ id: 'a1', assetId: 'music', name: '音乐', duration: 300, volume: .5, start: 1, sourceStart: 60, sourceEnd: 65 })
   it('音频片段数组完整保存，旧对象读时转换，明确的空数组不复活旧音乐', () => {
     const snapshot = { ...input().snapshot, audioClips: [audio(), { ...audio(), id: 'a2', start: 6, sourceStart: 65, sourceEnd: 70 }] }

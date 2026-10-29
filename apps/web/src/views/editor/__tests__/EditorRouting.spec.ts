@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { createPinia, setActivePinia } from 'pinia'
 import EditorPage from '../EditorPage.vue'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import { getEditorProject, getEditorProjectList, saveEditorProject } from '@/shared/api/editorProjects'
@@ -11,6 +12,7 @@ vi.mock('@/shared/api/editorProjects', async original => ({
 }))
 let page: VueWrapper | undefined
 beforeEach(() => {
+  setActivePinia(createPinia())
   vi.resetAllMocks()
   vi.mocked(getEditorProjectList).mockResolvedValue([])
   vi.mocked(getVideoTask).mockResolvedValue({ taskId: 'task-a', assetId: 'asset-a', status: 'succeeded', duration: 5, videoUrl: null, errorMessage: null })

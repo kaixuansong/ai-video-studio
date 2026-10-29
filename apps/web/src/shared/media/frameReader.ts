@@ -62,7 +62,9 @@ export function createFrameReader(source: string | File, onReadError: (error: un
     }
     if (disposed) throw new Error('素材已关闭。')
     metadata = { duration, startTimestamp, width, height, codec: codec ?? '未知' }
-    sink = new VideoSampleSink(track)
+    // 辅助取帧优先软件解码，避免与原生播放器争用硬件解码资源。
+    // 这是取帧的偏好提示，不修改浏览器设置，也不替换主播放器。
+    sink = new VideoSampleSink(track, { hardwareAcceleration: 'prefer-software' })
     return metadata
   }
 

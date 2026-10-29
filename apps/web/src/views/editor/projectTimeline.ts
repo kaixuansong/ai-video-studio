@@ -6,6 +6,8 @@ export type SourceClip = {
   assetId: string
   sourceStart: number
   sourceEnd: number
+  // 原声音量属于这次片段引用；缺省为1，兼容已有工程。
+  volume?: number
 }
 
 // 在原有素材信息上，增加计算出来的成片位置。额外知道片段在成片中的位置

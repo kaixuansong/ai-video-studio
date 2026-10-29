@@ -7,7 +7,16 @@ import {
 import { mkdir, writeFile, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { isUtf8 } from 'node:buffer';
 import { PrismaService } from '../prisma/prisma.service.js';
+
+// multipart 普通 filename 被按 Latin-1 读取时，中文的 UTF-8 字节会变成乱码。
+// 只还原能完整解码的字节；正常中文和非 UTF-8 的重音字符保持原样。
+function normalizeAssetName(name: string) {
+  if ([...name].some(char => char.charCodeAt(0) > 255)) return name;
+  const bytes = Buffer.from(name, 'latin1');
+  return isUtf8(bytes) ? bytes.toString('utf8') : name;
+}
 
 export type SaveGeneratedVideoInput = {
   generationTaskId: string;
@@ -46,7 +55,7 @@ export class AssetsService {
       // generationTaskId留空：上传文件是资产，不是生成任务。
       return await this.prisma.asset.create({
         data: {
-          name: file.originalname.slice(0, 80) || '上传视频',
+          name: normalizeAssetName(file.originalname).slice(0, 80) || '上传视频',
           type: 'video',
           storageKey,
           mimeType: mp4 ? 'video/mp4' : 'video/webm',
@@ -129,7 +138,7 @@ export class AssetsService {
     await writeFile(path, b);
     try {
       return await this.prisma.asset.create({ data: {
-        name: file.originalname.slice(0, 80) || '背景音乐', type: 'audio', storageKey,
+        name: normalizeAssetName(file.originalname).slice(0, 80) || '背景音乐', type: 'audio', storageKey,
         mimeType: mp3 ? 'audio/mpeg' : 'audio/wav',
       } });
     } catch (error) {
@@ -139,7 +148,7 @@ export class AssetsService {
   }
 
   async findAll() {
-    return this.prisma.asset.findMany({
+    const assets = await this.prisma.asset.findMany({
       orderBy: {
         createdAt: 'desc',
       },
@@ -153,6 +162,8 @@ export class AssetsService {
         createdAt: true,
       },
     });
+    // 兼容此前已保存的乱码名称，只修正响应，不批量改写旧资产或文件。
+    return assets.map(asset => ({ ...asset, name: normalizeAssetName(asset.name) }));
   }
 
   async getFilePath(assetId: string) {

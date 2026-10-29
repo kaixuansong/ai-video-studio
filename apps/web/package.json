@@ -8,6 +8,7 @@
     "build": "run-p typecheck \"build-only {@}\" --",
     "preview": "vite preview",
     "test:unit": "vitest",
+    "test:e2e": "playwright test",
     "build-only": "vite build",
     "typecheck": "vue-tsc --build",
     "lint": "run-s lint:oxlint lint:eslint",
@@ -20,6 +21,7 @@
     "format:check": "prettier --check src/"
   },
   "dependencies": {
+    "@webav/av-cliper": "1.2.8",
     "element-plus": "^2.14.5",
     "eventsource-parser": "^3.1.1",
     "mediabunny": "^1.61.3",
@@ -29,6 +31,7 @@
     "zod": "^4.5.4"
   },
   "devDependencies": {
+    "@playwright/test": "1.62.1",
     "@tsconfig/node24": "^24.0.4",
     "@types/jsdom": "^28.0.3",
     "@types/node": "^24.13.3",

@@ -1,29 +1,31 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { getAssetFileUrl } from '@/shared/api/assets'
+import { ref, watch } from 'vue'
+import { readAssetThumbnail } from './timelineThumbnails'
 import EditorIcon from './EditorIcon.vue'
 
-defineProps<{ assetId: string }>()
-const loaded = ref(false)
-const failed = ref(false)
-// 外层素材列表以asset.id为key，不同素材会新建组件，无需再watch并重置一遍。
-// 素材卡片只展示浏览器读取的首帧，不播放，也不接入正式播放器的事件。
-// 缩略图失败只回退到图标，不能把工程或当前视频标记成失败。
+const props = defineProps<{ assetId: string }>()
+const src = ref('')
+const error = ref('')
+// 取完一帧就释放reader，页面仅保留小图片。失败只影响封面，不影响原生视频播放。
+watch(() => props.assetId, async (assetId, _, onCleanup) => {
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
+  src.value = ''
+  error.value = ''
+  try {
+    const image = await readAssetThumbnail(assetId, controller.signal)
+    if (!controller.signal.aborted) src.value = image
+  } catch {
+    if (!controller.signal.aborted) error.value = '封面暂不可用，可点击预览原视频'
+  }
+}, { immediate: true })
 </script>
 
 <template>
-  <div class="asset-thumbnail">
+  <div class="asset-thumbnail" :title="error || undefined">
     <EditorIcon name="film" />
-    <video
-      v-if="!failed"
-      :src="getAssetFileUrl(assetId)"
-      muted
-      playsinline
-      preload="metadata"
-      :class="{ loaded }"
-      @loadeddata="loaded = true"
-      @error="failed = true"
-    ></video>
+    <img v-if="src" :src="src" alt="视频封面" draggable="false"
+      @error="src = ''; error = '封面暂不可用，可点击预览原视频'" />
   </div>
 </template>
 
@@ -42,16 +44,12 @@ const failed = ref(false)
   width: 30px;
   height: 30px;
 }
-.asset-thumbnail video {
+.asset-thumbnail img {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0;
   pointer-events: none;
-}
-.asset-thumbnail video.loaded {
-  opacity: 1;
 }
 </style>

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
+import { createPinia, setActivePinia, disposePinia, getActivePinia } from 'pinia'
 import {
   addConversationTurn,
   getConversationDetail,
@@ -11,20 +11,24 @@ import {
   type ConversationReply,
   type ConversationTurn,
 } from '@/shared/api/conversations'
-import { createVideoTask, getVideoTask } from '@/shared/api/videoTasks'
+import { createVideoTask, getVideoTask, cancelVideoTask, type GetVideoTaskResponse } from '@/shared/api/videoTasks'
+import { reactive } from 'vue'
+import { useVideoTasksStore } from '@/stores/videoTasks'
 import { useCreationHistoryStore } from '@/stores/creationHistory'
 import CreatePage from '../CreatePage.vue'
 
 vi.mock('@/shared/api/conversations', () => ({
-  createConversation: vi.fn(), addConversationTurn: vi.fn(),
-  deleteConversationTurn: vi.fn(), requestConversationReply: vi.fn(), confirmAgentGeneration: vi.fn(),
-  requestAgentResult: vi.fn(),
-  getConversationDetail: vi.fn(), getConversationList: vi.fn(),
+  createConversation: vi.fn<typeof import('@/shared/api/conversations').createConversation>(), addConversationTurn: vi.fn<typeof addConversationTurn>(),
+  deleteConversationTurn: vi.fn<typeof import('@/shared/api/conversations').deleteConversationTurn>(), requestConversationReply: vi.fn<typeof requestConversationReply>(), confirmAgentGeneration: vi.fn<typeof confirmAgentGeneration>(),
+  requestAgentResult: vi.fn<typeof requestAgentResult>(),
+  getConversationDetail: vi.fn<typeof getConversationDetail>(), getConversationList: vi.fn<typeof getConversationList>(),
 }))
 vi.mock('@/shared/api/videoTasks', () => ({
-  createVideoTask: vi.fn(), getVideoTask: vi.fn(), cancelVideoTask: vi.fn(),
+  createVideoTask: vi.fn<typeof createVideoTask>(), getVideoTask: vi.fn<typeof getVideoTask>(), cancelVideoTask: vi.fn<typeof cancelVideoTask>(),
 }))
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
+const navigation = vi.hoisted(() => ({ route: null as { query: { conversationId?: string; turnId?: string } } | null,
+  push: vi.fn<(to: { query?: { conversationId?: string; turnId?: string } }) => Promise<void>>() }))
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: navigation.push }), useRoute: () => navigation.route!, onBeforeRouteUpdate: vi.fn<typeof import('vue-router').onBeforeRouteUpdate>() }))
 
 let wrapper: VueWrapper | undefined
 const timestamp = '2026-10-15T08:00:00Z'
@@ -61,6 +65,8 @@ function generationButtons(page: VueWrapper) {
 beforeEach(() => {
   vi.resetAllMocks()
   setActivePinia(createPinia())
+  navigation.route = reactive({ query: {} })
+  navigation.push.mockImplementation(async (to: { query?: { conversationId?: string; turnId?: string } }) => { navigation.route!.query = to.query ?? {} })
   vi.mocked(getConversationList).mockResolvedValue([])
   vi.mocked(createVideoTask).mockResolvedValue({ taskId: 'task-1', status: 'queued' })
   vi.mocked(confirmAgentGeneration).mockResolvedValue({
@@ -88,6 +94,121 @@ beforeEach(() => {
 afterEach(() => {
   wrapper?.unmount()
   wrapper = undefined
+  disposePinia(getActivePinia()!)
+  vi.restoreAllMocks()
+})
+
+describe('共享任务状态与页面归属', () => {
+  const generatingTurn = (status: 'queued' | 'running' = 'running') => savedTurn({
+    action: 'generate_video', generationPrompt: '猫视频', executionState: 'submitted', canSummarizeResult: true,
+    generationTasks: [{ id: 'task-1', status, ratio: '16:9', duration: 5, resolution: '720p', videoUrl: null,
+      errorMessage: null, createdAt: timestamp, asset: null }],
+  })
+  it.each(['success', 'failure'])('旧页面历史%s晚返回不能抢走新对话、弹旧错误或恢复旧查询', async mode => {
+    let finish!: (value: Awaited<ReturnType<typeof getConversationDetail>>) => void
+    let fail!: (error: Error) => void
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {})
+    navigation.route!.query = { conversationId: 'old-conversation' }
+    vi.mocked(getConversationDetail).mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject }))
+    const old = await openPage([])
+    old.unmount(); wrapper = undefined
+    navigation.route!.query = { conversationId: 'new-conversation' }
+    const page = await openPage([savedTurn({ prompt: '新页面的需求' })])
+    if (mode === 'success') finish({ id: 'old-conversation', title: '旧对话', createdAt: timestamp, updatedAt: timestamp, turns: [generatingTurn()] })
+    else fail(new Error('旧历史读取失败'))
+    await flushPromises()
+    expect(useCreationHistoryStore().activeConversationId).toBe('new-conversation')
+    expect(page.text()).toContain('新页面的需求')
+    expect(getVideoTask).not.toHaveBeenCalled()
+    expect(alert).not.toHaveBeenCalled()
+  })
+  it('离开页面后仍查询；返回历史消费已完成状态，不重复GET或自动调用模型总结', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      vi.mocked(getVideoTask).mockResolvedValueOnce({ taskId: 'task-1', status: 'running', videoUrl: null, assetId: null, duration: 5, errorMessage: null })
+      const page = await openPage([generatingTurn()])
+      page.unmount(); wrapper = undefined
+      await vi.advanceTimersByTimeAsync(3000); await flushPromises()
+      expect(useVideoTasksStore().tasks['task-1']!.status).toBe('succeeded')
+      expect(getVideoTask).toHaveBeenCalledTimes(2)
+      expect(requestAgentResult).not.toHaveBeenCalled()
+      const restored = await openPage([generatingTurn()]) // 数据库夹具仍running，不能倒退应用中已观察到的终态。
+      expect(restored.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+      expect(restored.text()).toContain('让 Agent 总结结果')
+      expect(getVideoTask).toHaveBeenCalledTimes(2)
+      expect(requestAgentResult).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
+    } finally { useVideoTasksStore().stopAll(); vi.useRealTimers() }
+  })
+  it('任务query切到另一对话并定位目标轮，旧任务更新不写进新对话', async () => {
+    vi.mocked(getVideoTask).mockResolvedValueOnce({ taskId: 'task-1', status: 'running', videoUrl: null, assetId: null, duration: 5, errorMessage: null })
+    const page = await openPage([generatingTurn()])
+    vi.mocked(getConversationDetail).mockResolvedValueOnce({ id: 'conversation-b', title: 'B', createdAt: timestamp, updatedAt: timestamp,
+      turns: [savedTurn({ id: 'turn-b', prompt: '这是B的需求', assistantContent: '这是B的回复' })] })
+    const scroll = vi.fn<() => void>()
+    vi.spyOn(document, 'getElementById').mockReturnValue({ scrollIntoView: scroll } as unknown as HTMLElement)
+    navigation.route!.query = { conversationId: 'conversation-b', turnId: 'turn-b' }; await flushPromises()
+    expect(page.text()).toContain('这是B的需求')
+    expect(page.text()).not.toContain('视频任务：')
+    expect(useCreationHistoryStore().activeConversationId).toBe('conversation-b')
+    await useVideoTasksStore().refresh('task-1'); await flushPromises()
+    expect(page.text()).not.toContain('视频任务：已完成')
+    expect(page.get('#turn-turn-b').classes()).toContain('is-target-turn')
+    expect(scroll).toHaveBeenCalled()
+    expect(requestAgentResult).not.toHaveBeenCalled()
+  })
+  it('查询失败显示暂停而不是生成失败，在原消息中重新查询，不重新生成', async () => {
+    vi.mocked(getVideoTask).mockRejectedValueOnce(new Error('offline'))
+    const page = await openPage([generatingTurn()])
+    expect(page.text()).toContain('任务查询已暂停：offline')
+    expect(page.text()).toContain('视频任务：生成中')
+    await page.findAll('button').find(button => button.text() === '重新查询')!.trigger('click')
+    await flushPromises()
+    expect(getVideoTask).toHaveBeenCalledTimes(2)
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+    expect(page.text()).not.toContain('任务查询已暂停')
+    expect(page.find('.task-center-trigger').exists()).toBe(false)
+    expect(createVideoTask).not.toHaveBeenCalled()
+  })
+  it('打开对话清除已有完成标记；点击当前对话也能清除后来完成的标记', async () => {
+    const tasks = useVideoTasksStore()
+    const source = { taskId: 'task-1', conversationId: 'conversation-1', turnId: 'turn-1', prompt: '猫', status: 'running' as const, videoUrl: '', duration: 5 }
+    await tasks.track(source)
+    vi.mocked(getVideoTask).mockResolvedValueOnce({ taskId: 'other-task', status: 'succeeded', videoUrl: '/other.mp4', assetId: null, duration: 5, errorMessage: null })
+    await tasks.track({ ...source, taskId: 'other-task', conversationId: 'other-conversation', status: 'succeeded', videoUrl: '/other.mp4' })
+    expect(tasks.completedConversations.has('conversation-1')).toBe(true)
+    const page = await openPage([generatingTurn()])
+    expect(tasks.completedConversations.has('conversation-1')).toBe(false)
+    tasks.tasks['task-1']!.unread = true
+    page.findComponent({ name: 'CreationHistoryPanel' }).vm.$emit('select-chat', 'conversation-1')
+    await flushPromises()
+    expect(tasks.completedConversations.has('conversation-1')).toBe(false)
+    expect(tasks.completedConversations.has('other-conversation')).toBe(true)
+    expect(getConversationDetail).toHaveBeenCalledOnce()
+  })
+  it('切换对话读取失败时，不把未显示的对话标记为已读', async () => {
+    const page = await openPage([])
+    const tasks = useVideoTasksStore()
+    vi.mocked(getVideoTask).mockResolvedValueOnce({ taskId: 'task-b', status: 'succeeded', videoUrl: '/b.mp4', assetId: null, duration: 5, errorMessage: null })
+    await tasks.track({ taskId: 'task-b', conversationId: 'conversation-b', turnId: 'turn-b', prompt: 'B', status: 'running', videoUrl: '', duration: 5 })
+    vi.mocked(getConversationDetail).mockRejectedValueOnce(new Error('读取失败'))
+    vi.spyOn(window, 'alert').mockImplementation(() => {})
+    page.findComponent({ name: 'CreationHistoryPanel' }).vm.$emit('select-chat', 'conversation-b')
+    await flushPromises()
+    expect(tasks.completedConversations.has('conversation-b')).toBe(true)
+    expect(useCreationHistoryStore().activeConversationId).toBe('conversation-1')
+  })
+  it('确认取消后在途GET成功也不能复活消息卡片', async () => {
+    let finish!: (value: GetVideoTaskResponse) => void
+    vi.mocked(getVideoTask).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    vi.mocked(cancelVideoTask).mockResolvedValueOnce({ taskId: 'task-1', status: 'cancelled' })
+    const page = await openPage([generatingTurn('queued')])
+    await page.findAll('button').find(button => button.text() === '取消生成')!.trigger('click'); await flushPromises()
+    finish({ taskId: 'task-1', status: 'succeeded', videoUrl: null, assetId: 'asset-1', duration: 5, errorMessage: null }); await flushPromises()
+    expect(page.text()).toContain('视频任务：已取消')
+    expect(page.find('video').exists()).toBe(false)
+    expect(useVideoTasksStore().tasks['task-1']!.status).toBe('cancelled')
+    expect(requestAgentResult).not.toHaveBeenCalled()
+  })
 })
 
 describe('生成确认入口分流', () => {

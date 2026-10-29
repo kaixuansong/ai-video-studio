@@ -63,6 +63,8 @@ export const projectSnapshotSchema = z.object({
   assets: z.array(projectAssetSchema).max(10).optional(),
   clips: z.array(z.object({
     id, assetId: id, sourceStart: z.number().finite().nonnegative(), sourceEnd: z.number().finite().positive(),
+    // 缺省仍为原声100%；不重写旧JSON，也不把静音0当作缺省值。
+    volume: z.number().finite().min(0).max(1).optional(),
   }).strict()).max(200),
   selectedClipId: id.nullable(),
   // 旧工程没有此字段，编辑器读取时补空数组；不需要迁移旧JSON。

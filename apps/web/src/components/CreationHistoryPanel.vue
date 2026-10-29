@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import {ref} from 'vue'
 import { useCreationHistoryStore } from '@/stores/creationHistory';
+import { useVideoTasksStore } from '@/stores/videoTasks'
 const creationHistoryStore=useCreationHistoryStore()
+const videoTasks = useVideoTasksStore()
 
 const isCollapsed=ref(false)
 // const histories=[
@@ -16,32 +18,57 @@ const emit=defineEmits(['new-chat','select-chat'])
 </script>
 
 <template>
-  <aside class="history-panel" :class="{'history-panel-collapsed' : isCollapsed}" >
+  <aside
+    class="history-panel"
+    :class="{ 'history-panel-collapsed': isCollapsed }"
+  >
     <!-- 当折叠状态时，显示展开按钮 -->
-    <button v-show="isCollapsed" class="expand-button" @click="isCollapsed=false">
-      >
+    <button
+      v-show="isCollapsed"
+      class="expand-button"
+      type="button"
+      title="展开历史记录"
+      @click="isCollapsed = false"
+    >
+      <svg viewBox="0 0 24 24">
+        <path d="M4 5h16v14H4zM9 5v14m4-10 3 3-3 3" />
+      </svg>
     </button>
     <!-- 展开状态 -->
-      <div v-show="!isCollapsed">
-        <div class="history-header">
-          <span>开启创作</span>
-          <button class="collapse-btn" @click="isCollapsed=true">
-            &lt;
-          </button>
-        </div>
-        <div class="history-content">
-          <button class="new-chat" @click="emit('new-chat')">
-          新对话
-          </button>
-          <p class="history-label">最近</p>
-          <button class="history-item" 
-            v-for="item in creationHistoryStore.conversations" 
-            :key="item.id" 
-            :class="{'history-item-active':item.id===creationHistoryStore.activeConversationId}"
-            @click="emit('select-chat',item.id)"
-          >
-          <!-- 如果标题长度大于12个字符就要滚动样式，如果小于12个字符则直接显示,也就是跑马灯效果 -->
-            <span v-if="item.title.length>12" class="history-title-track">
+    <div v-show="!isCollapsed" class="history-expanded">
+      <div class="history-header">
+        <span>创作记录</span>
+        <button
+          class="collapse-btn"
+          type="button"
+          title="收起历史记录"
+          @click="isCollapsed = true"
+        >
+          <svg viewBox="0 0 24 24">
+            <path d="M4 5h16v14H4zM9 5v14m7-10-3 3 3 3" />
+          </svg>
+        </button>
+      </div>
+      <div class="history-content">
+        <button class="new-chat" type="button" @click="emit('new-chat')">
+          <span class="new-chat-icon">＋</span>新对话
+        </button>
+        <p class="history-label">最近的创作</p>
+        <button
+          class="history-item"
+          v-for="item in creationHistoryStore.conversations"
+          :key="item.id"
+          :class="{
+            'history-item-active':
+              item.id === creationHistoryStore.activeConversationId,
+          }"
+          :title="item.title"
+          type="button"
+          @click="emit('select-chat', item.id)"
+        >
+          <span class="history-title">
+            <!-- 标题可以滚动，但完成标记留在右边，不跟着标题移动。 -->
+            <span v-if="item.title.length > 12" class="history-title-track">
               <span class="history-title-text">
                 {{ item.title }}
               </span>
@@ -53,107 +80,185 @@ const emit=defineEmits(['new-chat','select-chat'])
             <span v-else>
               {{ item.title }}
             </span>
-          </button>
-        </div>
+          </span>
+          <span
+            v-if="videoTasks.completedConversations.has(item.id)"
+            class="conversation-complete-badge"
+            >已完成</span
+          >
+        </button>
+        <p
+          v-if="creationHistoryStore.conversations.length === 0"
+          class="history-empty"
+        >
+          开始新对话后，创作记录会保留在这里。
+        </p>
+      </div>
     </div>
   </aside>
 </template>
 
 <style scoped>
-.history-panel{
-  position: relative;
-  width: 240px;
-  height: 100vh;
-  flex-shrink: 0; /*常用于需要保持特定尺寸的元素，父容器空间不足时，该元素保持原始尺寸，不会被压缩，0不压缩1压缩 */
-  padding: 20px 16px;
-  background-color: white;
-  border-left: 1px solid rgb(218, 215, 215);
-  border-right: 1px solid rgb(218, 215, 215);
-  transition: width 0.2s ease;
+.history-panel {
+  display: flex;
+  flex-shrink: 0;
+  width: 232px;
+  height: 100dvh;
+  padding: 24px 14px;
+  background: #fff;
+  border-right: 1px solid #e7edf3;
+  transition: width 180ms ease;
 }
-.history-panel-collapsed{
-  width: 0;
-  padding: 0;
-  
+.history-panel-collapsed {
+  width: 52px;
+  padding: 22px 8px;
 }
-.history-header{
+.history-expanded {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.history-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-bottom: 10px;
-  padding-left: 6px;
+  margin-bottom: 24px;
+  padding: 0 6px;
+  color: #34475f;
+  font-size: 14px;
+  font-weight: 600;
 }
-.new-chat{
-  padding-left: 6px ;
-  border: 1px solid white;
-  width: 200px;
-  text-align: left;
-  margin-bottom: 5px;
-}
-.expand-button{
-  position:absolute;
-  top: 42%;
-  left: 0;
-  width: 24px;
-  height: 44px;
-  padding: 0;
-  background-color: white;
-  border: 1px solid rgb(218, 215, 215);
-  border-radius: 0 8px 8px 0;
-  font-size: 22px;
-}
-.history-label{
-  padding: 1px 6px;
-  margin-block: 6px;
-  color: rgb(184, 181, 181);
-}
-.history-item{
-  margin-bottom: 5px;
-  border: none;
-  width: 200px;
-  text-align: left;
+.collapse-btn,
+.expand-button {
+  display: grid;
+  place-items: center;
+  width: 30px;
   height: 30px;
-  transition: all 0.2s ease;
-  overflow: hidden;
-  white-space: nowrap;
-  padding: 0 8px;
-  box-sizing: border-box;
-
-  /* 控制title的字数，超出的部分显示省略号 */
-  /* white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis; */
+  padding: 6px;
+  color: #8b99a9;
+  background: transparent;
+  border: 0;
+  border-radius: 7px;
 }
-.history-title-track{
+.collapse-btn:hover,
+.expand-button:hover {
+  color: #348eae;
+  background: #f0f7fa;
+}
+.collapse-btn svg,
+.expand-button svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.history-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #dce4ed transparent;
+}
+.new-chat {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  height: 42px;
+  margin-bottom: 28px;
+  color: #168eb1;
+  background: #eff9fd;
+  border: 1px solid #d8edf6;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.new-chat:hover {
+  background: #e4f5fc;
+  border-color: #bce1ef;
+}
+.new-chat-icon {
+  font-size: 20px;
+  font-weight: 400;
+}
+.history-label {
+  margin: 0 0 10px;
+  padding: 0 10px;
+  color: #9aa7b6;
+  font-size: 11px;
+}
+.history-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 42px;
+  margin-bottom: 6px;
+  padding: 10px 12px;
+  overflow: hidden;
+  color: #64758a;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  white-space: nowrap;
+  transition: background-color 150ms ease;
+}
+.history-item:hover {
+  background: #f4f7fa;
+}
+.history-item-active,
+.history-item-active:hover {
+  color: #148eb3;
+  background: #eaf6fc;
+  border-color: #dbedf6;
+}
+.history-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.conversation-complete-badge {
+  flex-shrink: 0;
+  padding: 2px 5px;
+  border-radius: 5px;
+  color: #27916b;
+  background: #e8f7ef;
+  font-size: 10px;
+  line-height: 16px;
+}
+.history-title-track {
   display: inline-flex;
   width: max-content;
 }
-.history-title-text{
+.history-title-text {
   flex-shrink: 0;
   padding-right: 32px;
 }
-
-.history-item:hover .history-title-track{
-  /* margin-bottom: 5px; */
-  /* border: 1px solid rgb(218, 215, 215); */
-  background-color: rgb(236, 234, 234);
+.history-item:hover .history-title-track {
   animation: history-title-scroll 6s linear infinite;
 }
-@keyframes history-title-scroll{
-  from{transform: translateX(0);}
-  to{transform: translateX(-50%);}
+.history-empty {
+  padding: 0 10px;
+  color: #9aa7b6;
+  font-size: 12px;
+  line-height: 1.8;
 }
-.collapse-btn{
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  background: var(--color-bg-hover);
-  border: 0;
-  border-radius: 8px;
-  font-size: 22px;
-}
-.history-item-active {
-  color: var(--color-primary);
-  background-color: #eaf7fc;
+@keyframes history-title-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
 }
 </style>

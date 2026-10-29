@@ -2,16 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import EditorPage from '../EditorPage.vue'
-import { requestTrimProposal, summarizeTrimResult, type EditorSnapshot, type TrimAgentReply } from '@/shared/api/editorAgent'
+import { requestEditorProposal, summarizeEditorResult, type EditorSnapshot, type EditorAgentReply } from '@/shared/api/editorAgent'
 import { reactive } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
 import { getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
 import { uploadEditorVideo, uploadEditorAudio } from '@/shared/api/assets'
 import BackgroundAudio from '../BackgroundAudio.vue'
 import TimelineThumbnails from '../TimelineThumbnails.vue'
+import ProjectExport from '../ProjectExport.vue'
+import AssetPicker from '../AssetPicker.vue'
 import { readAssetDuration } from '../assetMetadata'
 
 // 缩略图有自己的媒体节点与单元测试；本文件只模拟正式播放器事件。
 vi.mock('../AssetThumbnail.vue', () => ({ default: { template: '<div class="asset-thumbnail-stub"></div>' } }))
+vi.mock('../AssetPicker.vue', () => ({ default: { props: ['existingIds', 'adding', 'error'], emits: ['select', 'close'], template: '<div class="asset-picker-stub"></div>' } }))
 vi.mock('../TimelineThumbnails.vue', () => ({ default: { props: ['assetId', 'sourceStart', 'sourceEnd'], template: '<div class="timeline-thumbnails-stub"></div>' } }))
 
 // 只在自动化测试中替代网络与路由，不调用真实付费服务。
@@ -26,7 +30,7 @@ vi.mock('@/shared/api/assets', async original => ({
 }))
 vi.mock('@/shared/api/editorAgent', async importOriginal => ({
   ...await importOriginal<typeof import('@/shared/api/editorAgent')>(),
-  requestTrimProposal: vi.fn<typeof requestTrimProposal>(), summarizeTrimResult: vi.fn<typeof summarizeTrimResult>(),
+  requestEditorProposal: vi.fn<typeof requestEditorProposal>(), summarizeEditorResult: vi.fn<typeof summarizeEditorResult>(),
 }))
 const routeState = vi.hoisted(() => ({ current: null as { params: { taskId?: string; projectId?: string } } | null, replace: vi.fn<(to: { name: string; params: { projectId: string } }) => Promise<void>>() }))
 vi.mock('vue-router', () => ({
@@ -40,6 +44,7 @@ vi.mock('vue-router', () => ({
 let wrapper: VueWrapper | undefined
 
 beforeEach(() => {
+  setActivePinia(createPinia())
   routeState.current = reactive({ params: { taskId: 'task-1' } })
   vi.mocked(getEditorProject).mockReset()
   vi.mocked(getEditorProjectList).mockReset().mockResolvedValue([])
@@ -50,8 +55,8 @@ beforeEach(() => {
   routeState.replace.mockReset().mockImplementation(async (to: { params: { projectId: string } }) => {
     routeState.current!.params = to.params
   })
-  vi.mocked(requestTrimProposal).mockReset()
-  vi.mocked(summarizeTrimResult).mockReset().mockResolvedValue('编辑器报告已应用本次裁剪，可以撤销。')
+  vi.mocked(requestEditorProposal).mockReset()
+  vi.mocked(summarizeEditorResult).mockReset().mockResolvedValue('编辑器报告已应用本次裁剪，可以撤销。')
   vi.mocked(getVideoTask).mockResolvedValue({
     taskId: 'task-1',
     status: 'succeeded',
@@ -62,6 +67,7 @@ beforeEach(() => {
   })
   // jsdom不播放媒体；单独模拟暂停，让测试专注于界面和范围数据。
   vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
   // 不依赖测试机器的刷新频率；需要检查终点时，由测试手动执行帧回调。
   vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
@@ -77,6 +83,288 @@ async function selectOneToFour() {
   vi.mocked(result.video.pause).mockClear()
   return result
 }
+
+describe('从资产库加入已有视频', () => {
+  const libraryVideo = { id: 'library-b', name: '小狗.mp4', type: 'video' as const, mimeType: 'video/mp4', ratio: '16:9', duration: 99, createdAt: '2026-10-29' }
+  async function metadata(page: VueWrapper, duration = 5) {
+    Object.defineProperty(page.get('video').element, 'duration', { configurable: true, value: duration })
+    await page.get('video').trigger('loadedmetadata')
+    await flushPromises()
+  }
+  async function picker(page: VueWrapper) {
+    await page.get('.choose-library-video').trigger('click')
+    return page.findComponent(AssetPicker)
+  }
+  it('按真实时长追加素材与片段，一次撤销/重做，原范围保持', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 1; await clickAction(page, '将当前位置设为起点')
+    const dialog = await picker(page)
+    expect(dialog.props('existingIds')).toEqual(['asset-1'])
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    dialog.vm.$emit('select', libraryVideo); await flushPromises(); await metadata(page, 8)
+    expect(readAssetDuration).toHaveBeenCalledWith('library-b', expect.any(AbortSignal))
+    expect(page.findAll('.project-assets li')).toHaveLength(2)
+    expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒', '片段2：0.00～8.00秒'])
+    expect(page.findComponent(AssetPicker).exists()).toBe(false)
+    await clickAction(page, '撤销编辑'); await metadata(page)
+    expect(page.findAll('.project-assets li')).toHaveLength(1)
+    expect(clipLabels(page)).toEqual(['片段1：1.00～5.00秒'])
+    await clickAction(page, '重做编辑'); await metadata(page, 8)
+    expect(clipLabels(page)).toHaveLength(2)
+    expect(uploadEditorVideo).not.toHaveBeenCalled()
+  })
+  it('空项目的第一份资产也作为一次编辑，元数据到达不清除历史', async () => {
+    routeState.current!.params = {}
+    wrapper = mount(EditorPage); await flushPromises()
+    const dialog = await picker(wrapper)
+    dialog.vm.$emit('select', libraryVideo); await flushPromises(); await metadata(wrapper, 8)
+    expect(clipLabels(wrapper)).toEqual(['片段1：0.00～8.00秒'])
+    await clickAction(wrapper, '撤销编辑')
+    expect(wrapper.findAll('.project-assets li')).toHaveLength(0)
+    expect(wrapper.findAll('.video-clip')).toHaveLength(0)
+    expect(wrapper.find('video').exists()).toBe(false)
+    await clickAction(wrapper, '重做编辑'); await metadata(wrapper, 8)
+    expect(clipLabels(wrapper)).toHaveLength(1)
+    expect(getVideoTask).not.toHaveBeenCalled()
+    expect(uploadEditorVideo).not.toHaveBeenCalled()
+  })
+  it('读取失败不改变工程、历史与重做；已有素材也不重复插入', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 1; await clickAction(page, '将当前位置设为起点')
+    await clickAction(page, '撤销编辑')
+    vi.mocked(readAssetDuration).mockRejectedValueOnce(new Error('素材文件不可读'))
+    const dialog = await picker(page)
+    dialog.vm.$emit('select', libraryVideo); await flushPromises()
+    expect(dialog.props('error')).toBe('素材文件不可读')
+    expect(page.findAll('.project-assets li')).toHaveLength(1)
+    expect(clipLabels(page)).toHaveLength(1)
+    dialog.vm.$emit('select', { ...libraryVideo, id: 'asset-1' }); await flushPromises()
+    expect(dialog.props('error')).toContain('已在当前项目')
+    expect(readAssetDuration).toHaveBeenCalledOnce()
+    dialog.vm.$emit('close'); await flushPromises()
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+    await clickAction(page, '重做编辑')
+    expectRange(page, '1.00', '5.00', '4.00')
+  })
+  it('取消后重新打开，旧读取晚回不能加入素材或清掉新读取状态', async () => {
+    const { page } = await openEditor()
+    let oldFinish!: (duration: number) => void, newFinish!: (duration: number) => void
+    let oldSignal!: AbortSignal
+    vi.mocked(readAssetDuration).mockImplementationOnce((_id, signal) => {
+      oldSignal = signal; return new Promise(resolve => { oldFinish = resolve })
+    }).mockImplementationOnce(() => new Promise(resolve => { newFinish = resolve }))
+    const oldDialog = await picker(page)
+    oldDialog.vm.$emit('select', libraryVideo); await flushPromises()
+    expect(oldDialog.props('adding')).toBe(true)
+    oldDialog.vm.$emit('close'); await flushPromises()
+    expect(oldSignal.aborted).toBe(true)
+    const newDialog = await picker(page)
+    newDialog.vm.$emit('select', { ...libraryVideo, id: 'library-c' }); await flushPromises()
+    oldFinish(8); await flushPromises()
+    expect(newDialog.props('adding')).toBe(true)
+    expect(page.findAll('.project-assets li')).toHaveLength(1)
+    newFinish(6); await flushPromises(); await metadata(page, 6)
+    expect(page.get('video').attributes('src')).toBe('/api/assets/library-c/file')
+    expect(clipLabels(page)).toEqual(['片段1：0.00～5.00秒', '片段2：0.00～6.00秒'])
+  })
+  it('切项目会关闭窗口并取消读取，旧结果不能写进新项目', async () => {
+    const { page } = await openEditor()
+    let finish!: (duration: number) => void, signal!: AbortSignal
+    vi.mocked(readAssetDuration).mockImplementationOnce((_id, value) => { signal = value; return new Promise(resolve => { finish = resolve }) })
+    const dialog = await picker(page)
+    dialog.vm.$emit('select', libraryVideo); await flushPromises()
+    routeState.current!.params = {}; await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(page.findComponent(AssetPicker).exists()).toBe(false)
+    finish(8); await flushPromises()
+    expect(page.findAll('.project-assets li')).toHaveLength(0)
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+  })
+  it('关闭未选择的窗口不改内容或历史，Space不能穿过窗口播放', async () => {
+    const { page, video } = await openEditor()
+    const dialog = await picker(page)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(video.play).not.toHaveBeenCalled()
+    dialog.vm.$emit('close'); await flushPromises()
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(clipLabels(page)).toHaveLength(1)
+    expect(readAssetDuration).not.toHaveBeenCalled()
+  })
+  it.each(['assets', 'clips'])('项目达到%s容量时，不能继续打开加入入口', async kind => {
+    routeState.current!.params = { projectId: 'capacity' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'capacity', name: '容量', version: 1, snapshot: {
+      assetId: 'a', assets: Array.from({ length: kind === 'assets' ? 10 : 1 }, (_, index) => ({ id: index ? `a-${index}` : 'a', name: '视频', duration: 5 })),
+      clips: Array.from({ length: kind === 'clips' ? 200 : 1 }, (_, index) => ({ id: `c-${index}`, assetId: 'a', sourceStart: 0, sourceEnd: 1 })),
+      selectedClipId: 'c-0',
+    } })
+    const { page } = await openEditor()
+    expect(page.get('.choose-library-video').attributes('disabled')).toBeDefined()
+    expect(page.findComponent(AssetPicker).exists()).toBe(false)
+  })
+  it('离开编辑器取消元数据读取，不让旧完成结果再提交', async () => {
+    const { page } = await openEditor()
+    let finish!: (duration: number) => void, signal!: AbortSignal
+    vi.mocked(readAssetDuration).mockImplementationOnce((_id, current) => { signal = current; return new Promise(resolve => { finish = resolve }) })
+    const dialog = await picker(page)
+    dialog.vm.$emit('select', libraryVideo); await flushPromises()
+    page.unmount()
+    expect(signal.aborted).toBe(true)
+    finish(8); await flushPromises()
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    wrapper = undefined
+  })
+})
+
+describe('Space播放与时间线右键菜单', () => {
+  function space(target: EventTarget = window, options: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true, cancelable: true, ...options })
+    target.dispatchEvent(event)
+    return event
+  }
+  async function menuAction(page: VueWrapper, label: string) {
+    await page.get('.timeline-context-menu').findAll('button').find(b => b.text() === label)!.trigger('click')
+    await flushPromises()
+  }
+  async function openTracks() {
+    routeState.current!.params = { projectId: 'menu-project' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'menu-project', name: '右键工程', version: 1, snapshot: {
+      assetId: 'asset-1', clips: [{ id: 'v', assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 }], selectedClipId: 'v',
+      subtitles: [{ id: 's', text: '字幕', start: 0, end: 4, fontSize: 36, color: '#ffffff' }],
+      audioClips: [{ id: 'a', assetId: 'music-1', name: '背景音乐', duration: 5, start: 0, sourceStart: 0, sourceEnd: 5, volume: 1 }],
+    } })
+    return openEditor()
+  }
+  it('Space复用成片播放/暂停，从最新视频位置续播，播放不增加历史', async () => {
+    const { page, video } = await openEditor()
+    Object.defineProperties(video, { readyState: { configurable: true, value: 4 }, seeking: { configurable: true, value: false } })
+    video.currentTime = 1.25
+    expect(space().defaultPrevented).toBe(true)
+    await flushPromises()
+    expect(video.play).toHaveBeenCalledOnce()
+    expect(video.currentTime).toBe(1.25)
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('暂停预览')
+    expect(space(window, { repeat: true }).defaultPrevented).toBe(true)
+    await flushPromises()
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('暂停预览')
+    space(); await flushPromises()
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('播放成片')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+  })
+  it.each(['input', 'textarea', 'select', 'contenteditable'])('在%s输入和选择时保留原生Space', async tag => {
+    const { page, video } = await openEditor()
+    document.body.append(page.element)
+    const target = document.createElement(tag === 'contenteditable' ? 'div' : tag)
+    if (tag === 'contenteditable') target.setAttribute('contenteditable', 'true')
+    page.element.append(target)
+    expect(space(target).defaultPrevented).toBe(false)
+    await flushPromises()
+    expect(video.play).not.toHaveBeenCalled()
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('播放成片')
+  })
+  it('修饰键/输入法组合不处理，导出期间和卸载后不响应Space', async () => {
+    const { page, video } = await openEditor()
+    for (const options of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }, { isComposing: true }]) {
+      expect(space(window, options).defaultPrevented).toBe(false)
+    }
+    await page.get('.export-button').trigger('click')
+    expect(space().defaultPrevented).toBe(false)
+    expect(video.play).not.toHaveBeenCalled()
+    page.unmount(); wrapper = undefined
+    expect(space().defaultPrevented).toBe(false)
+    expect(video.play).not.toHaveBeenCalled()
+  })
+  it('视频右键阻止默认菜单，按播放头分割，一次撤销恢复整段', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 700, clientY: 500 })
+    page.get('.video-clip').element.dispatchEvent(event); await flushPromises()
+    expect(event.defaultPrevented).toBe(true)
+    expect(page.get('.timeline-context-menu p').text()).toBe('视频片段')
+    expect(video.currentTime).toBe(2)
+    await menuAction(page, '在播放头处分割')
+    expect(page.find('.timeline-context-menu').exists()).toBe(false)
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+  })
+  it('连播时右键当前片段先暂停，避免自动切换后菜单删错片段；卸载释放Space', async () => {
+    const { page, video } = await openEditor()
+    Object.defineProperties(video, { readyState: { configurable: true, value: 4 }, seeking: { configurable: true, value: false } })
+    space(); await flushPromises()
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('暂停预览')
+    await page.get('.video-clip').trigger('contextmenu'); await flushPromises()
+    expect(page.get('.preview-play-toggle').attributes('title')).toBe('播放成片')
+    expect(page.find('.timeline-context-menu').exists()).toBe(true)
+    const playCount = vi.mocked(video.play).mock.calls.length
+    page.unmount(); wrapper = undefined
+    expect(space().defaultPrevented).toBe(false)
+    expect(video.play).toHaveBeenCalledTimes(playCount)
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+  })
+  it('右键另一视频片段先选中它，删除正确对象，可从菜单撤销和重做', async () => {
+    const { page, video } = await openEditor()
+    video.currentTime = 2; await clickAction(page, '分割')
+    await page.findAll('.video-clip')[1]!.trigger('contextmenu')
+    expect(page.findAll('.video-clip')[1]!.classes()).toContain('is-selected')
+    await menuAction(page, '删除片段')
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+    expectRange(page, '0.00', '2.00', '2.00')
+    await page.get('.timeline-ruler').trigger('contextmenu'); await menuAction(page, '撤销编辑')
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+    await page.get('.timeline-ruler').trigger('contextmenu'); await menuAction(page, '重做编辑')
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+  })
+  it.each(['subtitle', 'audio'] as const)('右键%s只操作该轨道，选择不seek；删除与分割共用历史', async kind => {
+    const { page, video } = await openTracks()
+    video.currentTime = 2
+    await page.get(`.${kind}-clip`).trigger('contextmenu')
+    expect(page.get(`.${kind}-clip`).classes()).toContain('is-selected')
+    expect(video.currentTime).toBe(2)
+    await menuAction(page, '在播放头处分割')
+    expect(page.findAll(`.${kind}-clip`)).toHaveLength(2)
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll(`.${kind}-clip`)).toHaveLength(1)
+    await page.get(`.${kind}-clip`).trigger('contextmenu')
+    await menuAction(page, kind === 'subtitle' ? '删除字幕' : '删除音频')
+    expect(page.findAll(`.${kind}-clip`)).toHaveLength(0)
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll(`.${kind}-clip`)).toHaveLength(1)
+  })
+  it('空白处没有误删/分割入口，可添加字幕；打开关闭菜单不标脏或产生历史', async () => {
+    const { page } = await openTracks()
+    await page.get('.timeline-ruler').trigger('contextmenu')
+    const menu = page.get('.timeline-context-menu')
+    expect(menu.text()).not.toContain('删除')
+    expect(menu.text()).not.toContain('分割')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await flushPromises()
+    expect(page.find('.timeline-context-menu').exists()).toBe(false)
+    expect(page.get('.save-status').text()).toBe('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    const native = new MouseEvent('contextmenu', { bubbles: true, cancelable: true })
+    page.get('.editor-header').element.dispatchEvent(native)
+    expect(native.defaultPrevented).toBe(false)
+    await page.get('.timeline-ruler').trigger('contextmenu'); await menuAction(page, '添加字幕')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+  })
+  it.each(['pointerdown', 'scroll', 'resize', 'blur'] as const)('%s关闭菜单，窗口边缘按真实尺寸收回', async type => {
+    const { page } = await openEditor()
+    const original = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains('timeline-context-menu') ? { width: 196, height: 200 } as DOMRect : original.call(this)
+    })
+    await page.get('.timeline-ruler').trigger('contextmenu', { clientX: 10000, clientY: 10000 })
+    await flushPromises()
+    expect(page.get('.timeline-context-menu').attributes('style')).toContain(`left: ${window.innerWidth - 204}px`)
+    expect(page.get('.timeline-context-menu').attributes('style')).toContain(`top: ${window.innerHeight - 208}px`)
+    if (type === 'pointerdown') document.body.dispatchEvent(new Event(type, { bubbles: true }))
+    else window.dispatchEvent(new Event(type))
+    await flushPromises()
+    expect(page.find('.timeline-context-menu').exists()).toBe(false)
+  })
+})
 
 describe('时间线缩略图与编辑状态隔离', () => {
   it('传正式源范围；草稿、取消和缩放不改变取帧参数，提交/撤销才更新', async () => {
@@ -107,6 +395,71 @@ describe('时间线缩略图与编辑状态隔离', () => {
     expect(page.findAll('.video-clip')).toHaveLength(2)
     await clickAction(page, '撤销编辑')
     expect(page.findAllComponents(TimelineThumbnails)).toHaveLength(1)
+  })
+})
+
+describe('视频片段原声音量', () => {
+  it('旧工程缺省100%与显式100%内容等价，调低再改回不误标未保存', async () => {
+    routeState.current!.params = { projectId: 'legacy-volume' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'legacy-volume', name: '旧工程', version: 1, snapshot: {
+      assetId: 'asset-1', clips: [{ id: 'v', assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 }], selectedClipId: 'v',
+    } })
+    const { page } = await openEditor()
+    await page.get('.video-volume').setValue('35'); expect(page.get('.save-status').text()).toBe('未保存')
+    await page.get('.video-volume').setValue('100'); expect(page.get('.save-status').text()).toBe('已保存')
+    await clickAction(page, '撤销编辑'); expect(page.get('.video-volume').element).toHaveProperty('value', '35')
+    expect(page.get('.save-status').text()).toBe('未保存')
+  })
+  it('旧工程默认100%，静音/恢复各一次历史，预览/保存/恢复均保留0', async () => {
+    const { page, video } = await openEditor()
+    expect(page.get('.video-volume').element).toHaveProperty('value', '100')
+    expect(video.volume).toBe(1)
+    await page.get('.video-volume').setValue('35')
+    expect(video.volume).toBe(.35)
+    await page.get('.video-mute').trigger('click')
+    expect(video.volume).toBe(0)
+    expect(page.get('.video-mute').text()).toBe('恢复原声100%')
+    await clickAction(page, '撤销编辑'); expect(video.volume).toBe(.35)
+    await clickAction(page, '重做编辑'); expect(video.volume).toBe(0)
+    vi.mocked(saveEditorProject).mockImplementationOnce(async body => ({ id: 'volume', version: 1, ...body }))
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    const body = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    expect(body.snapshot.clips[0]!.volume).toBe(0)
+    page.unmount(); routeState.current!.params = { projectId: 'volume' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'volume', version: 1, ...body })
+    const restored = await openEditor()
+    expect(restored.video.volume).toBe(0)
+    expect(restored.page.get('.save-status').text()).toBe('已保存')
+    expect(actionButton(restored.page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await restored.page.get('.video-mute').trigger('click'); expect(restored.video.volume).toBe(1)
+    await clickAction(restored.page, '撤销编辑'); expect(restored.video.volume).toBe(0)
+  })
+  it.each(['', '-1', '101'])('输入%s无效，不改音量、不清空重做', async value => {
+    const { page, video } = await openEditor()
+    await page.get('.video-volume').setValue('35'); await clickAction(page, '撤销编辑')
+    await page.get('.video-volume').setValue(value)
+    expect(video.volume).toBe(1)
+    expect(page.get('.video-volume').element).toHaveProperty('value', '100')
+    expect(actionButton(page, '重做编辑').attributes('disabled')).toBeUndefined()
+  })
+  it('无变化不记历史；分割继承音量，同素材片段独立修改、重排与撤销保持音量', async () => {
+    const { page, video } = await openEditor()
+    vi.spyOn(page.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ left: 100, width: 500 } as DOMRect)
+    await page.get('.video-volume').setValue('100')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await page.get('.video-volume').setValue('35')
+    video.currentTime = 2; await clickAction(page, '分割')
+    await page.findAll('.video-clip')[0]!.trigger('click', { clientX: 200 })
+    expect(video.volume).toBe(.35)
+    await page.findAll('.video-clip')[1]!.trigger('click', { clientX: 450 })
+    expect(video.volume).toBe(.35)
+    await page.get('.video-mute').trigger('click'); expect(video.volume).toBe(0)
+    await page.findAll('.video-clip')[0]!.trigger('click', { clientX: 200 }); expect(video.volume).toBe(.35)
+    await page.findAll('.video-clip')[1]!.trigger('click', { clientX: 450 })
+    await clickAction(page, '前移'); expect(video.volume).toBe(0)
+    await clickAction(page, '撤销编辑'); expect(video.volume).toBe(0)
+    await page.get('.export-button').trigger('click')
+    expect(page.getComponent(ProjectExport).props('snapshot').clips.map(c => c.volume)).toEqual([.35, 0])
   })
 })
 
@@ -517,7 +870,8 @@ describe('最小背景音乐轨', () => {
     expect(page.findAll('.audio-clip')).toHaveLength(1)
     expect(page.get('.audio-inspector').text()).toContain('我的配乐.wav')
     expect(page.find('button[title="分割"]').exists()).toBe(false)
-    expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
+    // 编辑助手现在可以新增字幕；能输入不代表开放了视频裁剪工具。
+    expect(page.get('#trim-instruction').attributes('disabled')).toBeUndefined()
     expect(page.get('.upload-audio input').attributes('disabled')).toBeDefined()
     expect(page.get('.project-toolbar').text()).toContain('未保存')
     await clickAction(page, '撤销编辑')
@@ -1247,7 +1601,7 @@ describe('字幕轨编辑、时间映射与保存', () => {
     expect(video.currentTime).toBe(1)
     expect(page.get('.subtitle-content').element).toHaveProperty('value', '第二句')
     expect(page.find('button[title="分割"]').exists()).toBe(false)
-    expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
+    expect(page.get('#trim-instruction').attributes('disabled')).toBeUndefined()
     expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
     expect(page.get('.project-toolbar').text()).toContain('已保存')
     await selectTrackClip(page, 0)
@@ -1408,6 +1762,178 @@ describe('字幕轨编辑、时间映射与保存', () => {
   })
 })
 
+describe('已有项目串行自动保存', () => {
+  const project = (): EditorProject => ({ id: 'autosave-a', name: '自动保存测试', version: 1, snapshot: {
+    assetId: 'asset-1', clips: [{ id: 'clip-a', assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 }], selectedClipId: 'clip-a',
+  } })
+  async function openSaved() {
+    routeState.current!.params = { projectId: 'autosave-a' }
+    vi.mocked(getEditorProject).mockResolvedValue(project())
+    vi.mocked(saveEditorProject).mockImplementation(async (input, existing) => ({ ...input, id: existing!.id, version: existing!.version + 1 }))
+    return openEditor()
+  }
+  async function advance(ms = 1000) { await vi.advanceTimersByTimeAsync(ms); await flushPromises() }
+  beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] }))
+  afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.useRealTimers() })
+
+  it('新草稿不自动创建；首次手动保存后自动保存后续内容，地址切换不重置编辑', async () => {
+    const { page } = await openEditor()
+    await page.get('.video-volume').setValue('35')
+    await advance(5000)
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    expect(page.get('.autosave-note').text()).toBe('首次需手动保存')
+    vi.mocked(saveEditorProject).mockImplementation(async (input, existing) => ({ ...input, id: 'created-a', version: (existing?.version ?? 0) + 1 }))
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    await page.get('.video-volume').setValue('50'); await advance()
+    expect(saveEditorProject).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(saveEditorProject).mock.calls[1]![1]).toEqual({ id: 'created-a', version: 1 })
+    expect(getEditorProject).not.toHaveBeenCalled()
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+  it('恢复不保存；连续未保存改动重置1秒，仅提交最新一份，不增加编辑历史', async () => {
+    const { page } = await openSaved()
+    await advance(3000); expect(saveEditorProject).not.toHaveBeenCalled()
+    await page.get('.video-volume').setValue('35'); await advance(800)
+    await page.get('.video-volume').setValue('50'); await advance(999)
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    await advance(1)
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+    expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.clips[0]!.volume).toBe(.5)
+    expect(page.get('.save-status').text()).toBe('已保存')
+    await advance(5000); expect(saveEditorProject).toHaveBeenCalledOnce()
+    // 保存不占历史；一次撤销直接回到上一份真正编辑内容35%，而非撤销“保存”。
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.video-volume').element).toHaveProperty('value', '35')
+  })
+  it('A保存时连续修改B/C，不并发；A成功只能确认A，随后携带新version补存C', async () => {
+    const { page } = await openSaved()
+    let finish!: (value: EditorProject) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await page.get('.video-volume').setValue('35'); await advance()
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    await page.get('.video-volume').setValue('50'); await page.get('.video-volume').setValue('75')
+    await advance(5000); expect(saveEditorProject).toHaveBeenCalledOnce()
+    expect(page.get('.save-status').text()).toBe('保存中…')
+    finish({ ...submitted, id: 'autosave-a', version: 2 }); await flushPromises()
+    expect(page.get('.save-status').text()).toBe('未保存')
+    expect(page.get('.video-volume').element).toHaveProperty('value', '75')
+    await advance()
+    expect(saveEditorProject).toHaveBeenCalledTimes(2)
+    expect(vi.mocked(saveEditorProject).mock.calls[1]![1]).toEqual({ id: 'autosave-a', version: 2 })
+    expect(vi.mocked(saveEditorProject).mock.calls[1]![0].snapshot.clips[0]!.volume).toBe(.75)
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+  it('定时器前手动保存不会再补一次；手动请求期间的新修改仍自动补存', async () => {
+    const { page } = await openSaved()
+    await page.get('.video-volume').setValue('35'); await advance(800)
+    let finish!: (value: EditorProject) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await page.get('.save-button').trigger('click')
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    await page.get('.video-volume').setValue('50'); await advance(4000)
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+    finish({ ...submitted, id: 'autosave-a', version: 2 }); await flushPromises(); await advance()
+    expect(saveEditorProject).toHaveBeenCalledTimes(2)
+    await advance(3000); expect(saveEditorProject).toHaveBeenCalledTimes(2)
+  })
+  it.each(['offline', '项目版本冲突'])('%s失败保留编辑并暂停；继续编辑不重试，手动成功才恢复', async error => {
+    const { page } = await openSaved()
+    vi.mocked(saveEditorProject).mockRejectedValueOnce(new Error(error))
+    await page.get('.video-volume').setValue('35'); await advance()
+    expect(page.get('.project-error').text()).toBe(error)
+    expect(page.get('.autosave-note').text()).toContain('已暂停')
+    expect(page.get('.save-status').text()).toBe('未保存')
+    await page.get('.video-volume').setValue('50'); await advance(5000)
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+    expect(page.get('.video-volume').element).toHaveProperty('value', '50')
+    // 成功响应只代表网络恢复/版本仍合法；409不会自动获取新version再强行覆盖。
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    expect(page.get('.autosave-note').text()).toBe('改动后自动保存')
+    await page.get('.video-volume').setValue('75'); await advance()
+    expect(saveEditorProject).toHaveBeenCalledTimes(3)
+  })
+  it('非法名称只提示一次并暂停，不无限自动重试', async () => {
+    const { page } = await openSaved()
+    await page.get('.project-name input').setValue(''); await advance(5000)
+    expect(page.get('.project-error').text()).toContain('1～80字')
+    expect(page.get('.autosave-note').text()).toContain('已暂停')
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    await page.get('.project-name input').setValue('新名称'); await advance(5000)
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+  it('改回已保存内容取消定时器；选择、播放进度、缩放不触发', async () => {
+    const { page, video } = await openSaved()
+    await page.get('.video-volume').setValue('35'); await advance(500)
+    await clickAction(page, '撤销编辑')
+    video.currentTime = 2; await page.get('video').trigger('timeupdate')
+    await page.get('.timeline-zoom-input').setValue('1')
+    await page.get('.video-clip').trigger('click'); await advance(5000)
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+  it('拖拽中不保存正式旧内容或草稿；松手后才保存新范围，取消后不保存', async () => {
+    const { page } = await openSaved()
+    const { start } = prepareHandles(page)
+    await page.get('.video-volume').setValue('35')
+    await pointer(start, 'pointerdown', 100); await pointer(start, 'pointermove', 200)
+    await advance(2000); expect(saveEditorProject).not.toHaveBeenCalled()
+    await pointer(start, 'pointerup', 200); await advance()
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+    expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.clips[0]!.sourceStart).toBe(1)
+    await pointer(start, 'pointerdown', 200); await pointer(start, 'pointermove', 250)
+    await advance(2000); await pointer(start, 'pointercancel', 250); await advance(2000)
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+  })
+  it('跨素材加载期间暂停，元数据就绪后恢复；只读取元数据不保存', async () => {
+    const p = project()
+    p.snapshot.assets = [{ id: 'asset-1', name: 'A', duration: 5 }, { id: 'asset-2', name: 'B', duration: 5 }]
+    p.snapshot.clips.push({ id: 'clip-b', assetId: 'asset-2', sourceStart: 0, sourceEnd: 5 })
+    routeState.current!.params = { projectId: p.id }
+    vi.mocked(getEditorProject).mockResolvedValue(p)
+    vi.mocked(saveEditorProject).mockImplementation(async (input, existing) => ({ ...input, id: existing!.id, version: existing!.version + 1 }))
+    const { page } = await openEditor()
+    await page.get('.video-volume').setValue('35')
+    await selectTrackClip(page, 1); await advance(3000)
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    Object.defineProperty(page.get('video').element, 'duration', { configurable: true, value: 5 })
+    await page.get('video').trigger('loadedmetadata'); await advance()
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+  })
+  it('切项目取消旧定时器；旧保存失败不能暂停新工程', async () => {
+    const { page } = await openSaved()
+    await page.get('.video-volume').setValue('35'); await advance(500)
+    const p = { ...project(), id: 'autosave-b', name: '项目B' }
+    vi.mocked(getEditorProject).mockResolvedValue(p)
+    routeState.current!.params = { projectId: p.id }; await flushPromises()
+    Object.defineProperty(page.get('video').element, 'duration', { configurable: true, value: 5 })
+    await page.get('video').trigger('loadedmetadata'); await advance(2000)
+    expect(saveEditorProject).not.toHaveBeenCalled()
+    let fail!: (reason: Error) => void
+    vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+    await page.get('.video-volume').setValue('50'); await advance()
+    const c = { ...project(), id: 'autosave-c', name: '项目C' }
+    vi.mocked(getEditorProject).mockResolvedValue(c)
+    routeState.current!.params = { projectId: c.id }; await flushPromises()
+    Object.defineProperty(page.get('video').element, 'duration', { configurable: true, value: 5 })
+    await page.get('video').trigger('loadedmetadata')
+    fail(new Error('旧保存失败')); await flushPromises(); await advance(2000)
+    expect(page.get('.project-name input').element).toHaveProperty('value', '项目C')
+    expect(page.get('.autosave-note').text()).toBe('改动后自动保存')
+    expect(page.find('.project-error').exists()).toBe(false)
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+  })
+  it('卸载取消待发保存；删空时间线仍可自动保存为空工程', async () => {
+    const { page } = await openSaved()
+    await clickAction(page, '删除片段'); await advance()
+    expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.clips).toEqual([])
+    await page.get('.project-name input').setValue('待发')
+    page.unmount(); wrapper = undefined; await advance(3000)
+    expect(saveEditorProject).toHaveBeenCalledOnce()
+  })
+})
+
 describe('独立编辑项目与保存恢复', () => {
   const saved = (id = 'project-a', asset = 'asset-a'): EditorProject => ({
     id, name: `项目${id}`, version: 1,
@@ -1450,10 +1976,10 @@ describe('独立编辑项目与保存恢复', () => {
     Object.defineProperty(video, 'duration', { value: 5 })
     await wrapper.get('video').trigger('loadedmetadata')
     await wrapper.get('#trim-instruction').setValue('保留1到4秒')
-    vi.mocked(requestTrimProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '请确认', proposal: null }))
+    vi.mocked(requestEditorProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '请确认', proposal: null }))
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    const snapshot = vi.mocked(requestTrimProposal).mock.calls[0]![0].snapshot
+    const snapshot = vi.mocked(requestEditorProposal).mock.calls[0]![0].snapshot
     expect(snapshot).toMatchObject({ assetId: 'uploaded-asset', duration: 5 })
     expect(snapshot.taskId).toBeUndefined()
     expect(getVideoTask).not.toHaveBeenCalled()
@@ -1593,7 +2119,7 @@ describe('编辑工作台布局与页签', () => {
     expectRange(page, '0.00', '5.00', '5.00')
     expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
     expect(saveEditorProject).not.toHaveBeenCalled()
-    expect(requestTrimProposal).not.toHaveBeenCalled()
+    expect(requestEditorProposal).not.toHaveBeenCalled()
   })
 
   it('素材卡片加号复用原入轨操作，可以撤销', async () => {
@@ -1961,10 +2487,10 @@ describe('删除片段、空时间线和恢复', () => {
   })
   it('删除使旧Agent请求失效，撤销回来也不应用旧建议', async () => {
     const { page } = await openEditor()
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
-    vi.mocked(requestTrimProposal).mockImplementation((input, currentSignal) => {
+    vi.mocked(requestEditorProposal).mockImplementation((input, currentSignal) => {
       snapshot = input.snapshot; signal = currentSignal
       return new Promise(resolve => { finish = resolve })
     })
@@ -1974,7 +2500,7 @@ describe('删除片段、空时间线和恢复', () => {
     await clickAction(page, '撤销编辑'); await metadata(page)
     finish(trimReply(snapshot)); await flushPromises()
     expect(page.find('.agent-trim-proposal').exists()).toBe(false)
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
   it('预览期间删到零段，旧play拒绝不进入新状态', async () => {
     const { page, video } = await openEditor()
@@ -2169,17 +2695,17 @@ describe('项目多素材与逐片段切源', () => {
     expectRange(page, '1.00', '3.00', '2.00')
     expect(clipLabels(page)).toHaveLength(2)
     await page.get('#trim-instruction').setValue('保留1到2秒')
-    vi.mocked(requestTrimProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '确认', proposal: null }))
+    vi.mocked(requestEditorProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '确认', proposal: null }))
     await page.get('form').trigger('submit'); await flushPromises()
-    expect(vi.mocked(requestTrimProposal).mock.calls[0]![0].snapshot).toMatchObject({ projectId: 'two', assetId: 'asset-b', duration: 3 })
+    expect(vi.mocked(requestEditorProposal).mock.calls[0]![0].snapshot).toMatchObject({ projectId: 'two', assetId: 'asset-b', duration: 3 })
   })
   it('生成入口新导入B时，Agent不能把任务A的taskId配给B', async () => {
     const { page } = await openEditor()
     await importB(page); await metadata(page, 8)
     await page.get('#trim-instruction').setValue('保留1到4秒')
-    vi.mocked(requestTrimProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '确认', proposal: null }))
+    vi.mocked(requestEditorProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '确认', proposal: null }))
     await page.get('form').trigger('submit'); await flushPromises()
-    const s = vi.mocked(requestTrimProposal).mock.calls[0]![0].snapshot
+    const s = vi.mocked(requestEditorProposal).mock.calls[0]![0].snapshot
     expect(s.assetId).toBe('uploaded-asset')
     expect(s.taskId).toBeUndefined()
     expect(s.projectId).toBeUndefined()
@@ -2693,7 +3219,8 @@ describe('所选区间预览', () => {
     await page.get('video').trigger('error')
     expect(page.text()).toContain('视频加载失败')
     expect(cancelAnimationFrame).toHaveBeenCalledWith(1)
-    expect(video.pause).toHaveBeenCalledTimes(1)
+    expect(video.pause).toHaveBeenCalled()
+    expect(video.getAttribute('src')).toBeNull()
   })
 
   it('卸载页面时暂停并取消帧检查，忽略尚未完成的play结果', async () => {
@@ -2706,7 +3233,9 @@ describe('所选区间预览', () => {
     page.unmount()
     wrapper = undefined
     expect(cancelAnimationFrame).toHaveBeenCalledWith(1)
-    expect(video.pause).toHaveBeenCalledTimes(1)
+    expect(video.pause).toHaveBeenCalled()
+    expect(video.getAttribute('src')).toBeNull()
+    expect(video.load).toHaveBeenCalled()
     rejectPlay(new Error('页面已卸载'))
     await flushPromises()
   })
@@ -3020,10 +3549,10 @@ describe('时间线手柄拖拽裁剪', () => {
   })
 })
 
-function trimReply(snapshot: EditorSnapshot, start = 1, end = 4): TrimAgentReply {
+function trimReply(snapshot: EditorSnapshot, start = 1, end = 4): EditorAgentReply {
   return {
     snapshot, message: '建议保留1到4秒，确认后才会应用。',
-    proposal: { range: { start, end }, call: { id: 'call-trim-1', type: 'function',
+    proposal: { kind: 'trim_video', range: { start, end }, call: { id: 'call-trim-1', type: 'function',
       function: { name: 'trim_video', arguments: JSON.stringify({ start, end, message: '建议保留1到4秒' }) } } },
   }
 }
@@ -3042,9 +3571,103 @@ function actionButton(page: VueWrapper, label: string) {
   return page.findAll('.trim-actions button').find(item => item.text() === label)!
 }
 
+describe('Agent固定成片裁剪加字幕', () => {
+  function replyCombined(range: { start: number; end: number }, subtitle = { text: '小猫出发了', start: 0, end: 2 }) {
+    vi.mocked(requestEditorProposal).mockImplementationOnce(async ({ snapshot }) => ({ snapshot, message: '固定两步等待确认', proposal: {
+      kind: 'trim_project_with_subtitle', range, subtitle,
+      call: { id: 'combo-page', type: 'function', function: { name: 'trim_project_with_subtitle', arguments: JSON.stringify({ ...range, subtitle, message: '等待确认' }) } },
+    } }))
+  }
+  it.each([false, true])('组合保持一次提交/撤销，完整范围%j也因新增字幕增加版本；元数据事件不清回执', async whole => {
+    const { page } = await openEditor()
+    const range = whole ? { start: 0, end: 5 } : { start: 1, end: 4 }
+    replyCombined(range); await askTrim(page)
+    expect(page.get('.agent-combined-steps').text()).toContain('裁剪后新成片 0.00 ～ 2.00 秒')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await agentAction(page, '应用建议')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(page.findAllComponents(TimelineThumbnails)[0]!.props()).toMatchObject({ sourceStart: range.start, sourceEnd: range.end })
+    const request = vi.mocked(summarizeEditorResult).mock.calls[0]![0]
+    expect(request.result).toMatchObject({ status: 'applied', revision: request.snapshot.revision + 1,
+      duration: range.end - range.start, subtitleCount: 1, subtitle: { text: '小猫出发了', start: 0, end: 2 } })
+    await page.get('.preview-video').trigger('loadedmetadata'); await flushPromises()
+    expect(page.find('.agent-trim-proposal').exists()).toBe(true)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(page.findAllComponents(TimelineThumbnails)[0]!.props()).toMatchObject({ sourceStart: 0, sourceEnd: 5 })
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑'); expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(summarizeEditorResult).toHaveBeenCalledOnce()
+    vi.mocked(saveEditorProject).mockImplementationOnce(async body => ({ id: 'combined-saved', version: 1, ...body }))
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot).toMatchObject({ clips: [{ sourceStart: range.start, sourceEnd: range.end }], subtitles: [{ text: '小猫出发了', start: 0, end: 2 }] })
+  })
+  it('名义8秒裁后实际仅2秒，新增3～4秒字幕失败，工程/保存/历史都不变', async () => {
+    routeState.current!.params = { projectId: 'blank-tail' }
+    vi.mocked(getEditorProject).mockResolvedValueOnce({ id: 'blank-tail', name: '有空白', version: 1, snapshot: {
+      assetId: 'asset-1', clips: [{ id: 'v', assetId: 'asset-1', sourceStart: 0, sourceEnd: 2, volume: .35 }], selectedClipId: 'v', subtitles: [],
+      audioClips: [{ id: 'm', assetId: 'music', name: '音乐', duration: 5, volume: .5, start: 10, sourceStart: 0, sourceEnd: 2 }],
+    } })
+    const { page } = await openEditor()
+    replyCombined({ start: 0, end: 8 }, { text: '超出实际内容', start: 3, end: 4 }); await askTrim(page)
+    await agentAction(page, '应用建议')
+    expect(page.get('.agent-trim-proposal').text()).toContain('尚未应用')
+    expect(page.text()).toContain('组合修改未应用')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(page.findAllComponents(TimelineThumbnails)[0]!.props()).toMatchObject({ sourceStart: 0, sourceEnd: 2 })
+    expect(page.get('.save-status').text()).toBe('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+  })
+})
+
 describe('Agent建议、确认与人工编辑共用历史', () => {
   beforeEach(() => {
-    vi.mocked(requestTrimProposal).mockImplementation(async input => trimReply(input.snapshot))
+    vi.mocked(requestEditorProposal).mockImplementation(async input => trimReply(input.snapshot))
+  })
+
+  it('导出窗口持有独立片段副本，打开/关闭不编辑工程且窗口期间禁用内容手势', async () => {
+    const { page } = await openEditor()
+    await page.get('.export-button').trigger('click')
+    const dialog = page.getComponent({ name: 'ProjectExport' })
+    expect(dialog.props('snapshot').clips).toEqual([{ id: expect.any(String), assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 }])
+    expect(dialog.text()).toContain('中文字幕、视频原声和背景音乐')
+    expect(page.get('.inspector-start').attributes('disabled')).toBeDefined()
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await dialog.findAll('button').find(button => button.text() === '关闭')!.trigger('click')
+    expect(page.find('.video-export-dialog').exists()).toBe(false)
+    expect(page.get('.inspector-start').attributes('disabled')).toBeUndefined()
+    expectRange(page, '0.00', '5.00', '5.00')
+    expect(requestEditorProposal).not.toHaveBeenCalled()
+  })
+
+  it('显示澄清问答和继续补充入口，手动编辑清空旧上下文但保留新输入', async () => {
+    vi.mocked(requestEditorProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '字幕写什么？', proposal: null }))
+    const { page, video } = await openEditor()
+    await askTrim(page)
+    expect(page.get('.agent-clarifications').text()).toContain('字幕写什么？')
+    expect(page.get('.agent-trim-form button').text()).toBe('继续补充')
+    expect((page.get('#trim-instruction').element as HTMLTextAreaElement).value).toBe('')
+    await page.get('#trim-instruction').setValue('刚写的新内容')
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点')
+    expect(page.find('.agent-clarifications').exists()).toBe(false)
+    expect((page.get('#trim-instruction').element as HTMLTextAreaElement).value).toBe('刚写的新内容')
+    await askTrim(page)
+    expect(vi.mocked(requestEditorProposal).mock.calls[1]![0].history).toEqual([])
+  })
+
+  it('四轮后明确提示并停止提交，重新开始清空问答且不改工程历史', async () => {
+    vi.mocked(requestEditorProposal).mockImplementation(async ({ snapshot }) => ({ snapshot, message: '请补充', proposal: null }))
+    const { page } = await openEditor()
+    for (let i = 0; i < 4; i++) await askTrim(page)
+    expect(page.get('.agent-clarifications').text()).toContain('已达到4轮澄清')
+    expect(page.get('.agent-trim-form button').attributes('disabled')).toBeDefined()
+    await page.get('.agent-clarifications button').trigger('click')
+    expect(page.find('.agent-clarifications').exists()).toBe(false)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expectRange(page, '0.00', '5.00', '5.00')
   })
 
   it('建议和预览不改正式范围，预览按建议终点停止，不增加撤销记录', async () => {
@@ -3052,7 +3675,7 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     await askTrim(page)
     expectRange(page, '0.00', '5.00', '5.00')
     expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
     await agentAction(page, '预览建议区间')
     expect(video.currentTime).toBe(1)
     expectRange(page, '0.00', '5.00', '5.00')
@@ -3068,7 +3691,7 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     await askTrim(page)
     await agentAction(page, '应用建议')
     expectRange(page, '1.00', '4.00', '3.00')
-    expect(summarizeTrimResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    expect(summarizeEditorResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       result: { status: 'applied', range: { start: 1, end: 4 }, revision: 2 },
       call: expect.objectContaining({ id: 'call-trim-1' }),
     }), expect.any(AbortSignal))
@@ -3079,16 +3702,16 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     expect(page.text()).toContain('可能已撤销')
     await clickAction(page, '重做编辑')
     expectRange(page, '1.00', '4.00', '3.00')
-    expect(requestTrimProposal).toHaveBeenCalledTimes(1)
-    expect(summarizeTrimResult).toHaveBeenCalledTimes(1)
+    expect(requestEditorProposal).toHaveBeenCalledTimes(1)
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
     expect(getVideoTask).toHaveBeenCalledTimes(1)
     expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
   })
 
   it('等待建议期间手动修改又撤销，即使范围相同，旧建议仍因版本变化而过期', async () => {
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
-    vi.mocked(requestTrimProposal).mockImplementation(input => {
+    vi.mocked(requestEditorProposal).mockImplementation(input => {
       snapshot = input.snapshot
       return new Promise(resolve => { finish = resolve })
     })
@@ -3103,7 +3726,7 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     expect(page.text()).toContain('旧建议已过期')
     await agentAction(page, '应用建议')
     expectRange(page, '0.00', '5.00', '5.00')
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it('建议返回后手动编辑也使它过期；放弃建议不改变范围和历史', async () => {
@@ -3120,18 +3743,18 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
   })
 
   it('建议无变化时不产生空历史，结果明确为unchanged', async () => {
-    vi.mocked(requestTrimProposal).mockImplementation(async input => trimReply(input.snapshot, 0, 5))
+    vi.mocked(requestEditorProposal).mockImplementation(async input => trimReply(input.snapshot, 0, 5))
     const { page } = await openEditor()
     await askTrim(page)
     await agentAction(page, '应用建议')
     expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
-    expect(summarizeTrimResult).toHaveBeenCalledWith(expect.objectContaining({
+    expect(summarizeEditorResult).toHaveBeenCalledWith(expect.objectContaining({
       result: { status: 'unchanged', range: { start: 0, end: 5 }, revision: 1 },
     }), expect.any(AbortSignal))
   })
 
   it('模型只澄清时没有应用入口；请求失败保留用户输入', async () => {
-    vi.mocked(requestTrimProposal).mockImplementationOnce(async input => ({
+    vi.mocked(requestEditorProposal).mockImplementationOnce(async input => ({
       snapshot: input.snapshot, message: '请指定保留哪个时间段', proposal: null,
     })).mockRejectedValueOnce(new Error('文本模型暂不可用'))
     const { page } = await openEditor()
@@ -3145,7 +3768,8 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
   })
 
   it('越界建议不显示可执行入口，也不改变范围', async () => {
-    vi.mocked(requestTrimProposal).mockImplementation(async input => trimReply(input.snapshot, 1, 6))
+    // 运行时非法响应由shared/api入口拒绝，组件消费的是该入口的失败结果。
+    vi.mocked(requestEditorProposal).mockRejectedValue(new Error('模型编辑区间无效'))
     const { page } = await openEditor()
     await askTrim(page)
     expect(page.text()).toContain('区间无效')
@@ -3154,7 +3778,7 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
   })
 
   it('应用结果总结失败不回滚裁剪，仍可撤销，不自动重试模型', async () => {
-    vi.mocked(summarizeTrimResult).mockRejectedValueOnce(new Error('总结超时'))
+    vi.mocked(summarizeEditorResult).mockRejectedValueOnce(new Error('总结超时'))
     const { page } = await openEditor()
     await askTrim(page)
     await agentAction(page, '应用建议')
@@ -3162,12 +3786,12 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     expectRange(page, '1.00', '4.00', '3.00')
     await clickAction(page, '撤销编辑')
     expectRange(page, '0.00', '5.00', '5.00')
-    expect(summarizeTrimResult).toHaveBeenCalledTimes(1)
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
   })
 
   it('结果总结未返回时，重复应用不会重复记录；晚到说明不覆盖后续人工修改', async () => {
     let finish!: (text: string) => void
-    vi.mocked(summarizeTrimResult).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.mocked(summarizeEditorResult).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     const { page, video } = await openEditor()
     await askTrim(page)
     const applyButton = page.findAll('.agent-trim-actions button').find(button => button.text() === '应用建议')!
@@ -3181,7 +3805,7 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     await flushPromises()
     expectRange(page, '2.00', '4.00', '2.00')
     expect(page.text()).toContain('只记录那次应用的结果')
-    expect(summarizeTrimResult).toHaveBeenCalledTimes(1)
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
     await clickAction(page, '撤销编辑')
     expectRange(page, '1.00', '4.00', '3.00')
     await clickAction(page, '撤销编辑')
@@ -3195,7 +3819,7 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     await pointer(start, 'pointerdown', 100)
     await pointer(start, 'pointermove', 150)
     await agentAction(page, '应用建议')
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
     await pointer(start, 'pointercancel', 150)
     expect(page.text()).not.toContain('旧建议已过期')
     await agentAction(page, '应用建议')
@@ -3203,10 +3827,10 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
   })
 
   it('媒体错误后忽略晚到建议，不能隐式应用', async () => {
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
-    vi.mocked(requestTrimProposal).mockImplementation((input, currentSignal) => {
+    vi.mocked(requestEditorProposal).mockImplementation((input, currentSignal) => {
       snapshot = input.snapshot; signal = currentSignal
       return new Promise(resolve => { finish = resolve })
     })
@@ -3217,15 +3841,15 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     finish(trimReply(snapshot))
     await flushPromises()
     expect(page.find('.agent-trim-proposal').exists()).toBe(false)
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
     page.unmount(); wrapper = undefined
   })
 
   it('卸载页面后中止接收，晚到结果不会调用执行反馈', async () => {
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
-    vi.mocked(requestTrimProposal).mockImplementation((input, currentSignal) => {
+    vi.mocked(requestEditorProposal).mockImplementation((input, currentSignal) => {
       snapshot = input.snapshot; signal = currentSignal
       return new Promise(resolve => { finish = resolve })
     })
@@ -3235,14 +3859,14 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     expect(signal.aborted).toBe(true)
     finish(trimReply(snapshot))
     await flushPromises()
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it('同一页面切换素材后取消旧建议，晚到响应不进入新素材', async () => {
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
-    vi.mocked(requestTrimProposal).mockImplementation((input, currentSignal) => {
+    vi.mocked(requestEditorProposal).mockImplementation((input, currentSignal) => {
       snapshot = input.snapshot; signal = currentSignal
       return new Promise(resolve => { finish = resolve })
     })
@@ -3258,12 +3882,12 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     await flushPromises()
     expect(page.get('video').attributes('src')).toBe('/api/assets/asset-2/file')
     expect(page.find('.agent-trim-proposal').exists()).toBe(false)
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it('请求新建议时清理旧总结，旧总结晚到不能清空或覆盖新回复', async () => {
     let finish!: (text: string) => void
-    vi.mocked(summarizeTrimResult).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    vi.mocked(summarizeEditorResult).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
     const { page } = await openEditor()
     await askTrim(page)
     await agentAction(page, '应用建议')
@@ -3273,6 +3897,293 @@ describe('Agent建议、确认与人工编辑共用历史', () => {
     await flushPromises()
     expect(page.text()).not.toContain('旧总结不能进入新建议')
     expect(page.find('.agent-trim-actions').exists()).toBe(true)
+  })
+})
+
+describe('Agent成片范围裁剪', () => {
+  function saved(): EditorProject {
+    return { id: 'project-trim', name: '成片裁剪工程', version: 1, snapshot: {
+      assetId: 'asset-1', assets: [{ id: 'asset-1', name: 'A', duration: 5.04 }, { id: 'asset-2', name: 'B', duration: 5.04 }],
+      clips: [ { id: 'a', assetId: 'asset-1', sourceStart: 0, sourceEnd: 5.04 },
+        { id: 'b', assetId: 'asset-2', sourceStart: 0, sourceEnd: 5.04 } ], selectedClipId: 'a',
+      subtitles: [{ id: 's', text: '字幕', start: .5, end: 10, fontSize: 36, color: '#ffffff' }],
+      audioClips: [{ id: 'm', assetId: 'music', name: '音乐', duration: 300, volume: .5, start: 0, sourceStart: 20, sourceEnd: 30.08 }],
+    } }
+  }
+  async function open(project = saved()) {
+    routeState.current!.params = { projectId: project.id }
+    vi.mocked(getEditorProject).mockResolvedValueOnce(project)
+    return openEditor(5.04)
+  }
+  async function ask(page: VueWrapper, start = 1, end = 9) {
+    vi.mocked(requestEditorProposal).mockImplementationOnce(async ({ snapshot }) => ({ snapshot, message: '确认后同步截取三轨',
+      proposal: { kind: 'trim_project', range: { start, end }, call: { id: 'call-project', type: 'function',
+        function: { name: 'trim_project', arguments: JSON.stringify({ start, end, message: '等待确认' }) } } },
+    }))
+    await page.get('#trim-instruction').setValue(`保留成片第${start}到${end}秒`)
+    await page.get('.agent-trim-form').trigger('submit'); await flushPromises()
+  }
+  const sourceRanges = (page: VueWrapper) => page.findAllComponents(TimelineThumbnails).map(c => [c.props('sourceStart'), c.props('sourceEnd')])
+
+  it('显示成片建议而不是单素材范围，确认前不改三轨，也不提供误导性的单素材预览', async () => {
+    const { page } = await open()
+    await ask(page)
+    expect(page.get('.agent-trim-proposal').text()).toContain('原成片时长：10.08 秒')
+    expect(page.get('.agent-trim-proposal').text()).toContain('保留成片范围：1.00 ～ 9.00 秒')
+    expect(page.get('.agent-trim-proposal').text()).toContain('字幕和音乐一起截取并前移')
+    expect(page.findAll('.agent-trim-actions button').map(b => b.text())).toEqual(['应用建议', '放弃建议'])
+    expect(sourceRanges(page)).toEqual([[0, 5.04], [0, 5.04]])
+    expect(page.get('.save-status').text()).toBe('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+  })
+  it('跨片段裁到8秒，三轨一次撤销/重做，连点不重复提交或请求模型', async () => {
+    const { page } = await open(); await ask(page)
+    const apply = page.findAll('.agent-trim-actions button').find(b => b.text() === '应用建议')!
+    await agentAction(page, '应用建议'); await apply.trigger('click'); await flushPromises()
+    expect(sourceRanges(page)[0]).toEqual([1, 5.04])
+    expect(sourceRanges(page)[1]![1]).toBeCloseTo(3.96)
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]).toMatchObject({ id: 'm', start: 0, sourceStart: 21, sourceEnd: 29, volume: .5 })
+    expect(page.findComponent(BackgroundAudio).props('projectDuration')).toBeCloseTo(8)
+    const receipt = vi.mocked(summarizeEditorResult).mock.calls[0]![0]
+    expect(receipt).toMatchObject({ call: { id: 'call-project' }, result: {
+      status: 'applied', range: { start: 1, end: 9 }, duration: 8,
+      videoClipCount: 2, subtitleCount: 1, audioClipCount: 1, revision: receipt.snapshot.revision + 1,
+    } })
+    await clickAction(page, '撤销编辑')
+    expect(sourceRanges(page)).toEqual([[0, 5.04], [0, 5.04]])
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(page.get('.save-status').text()).toBe('已保存')
+    await clickAction(page, '重做编辑')
+    expect(sourceRanges(page)[0]).toEqual([1, 5.04])
+    expect(requestEditorProposal).toHaveBeenCalledTimes(1)
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
+  })
+  it('裁掉当前素材后自动切到B，元数据不能清掉应用回执，保存并重开恢复三轨', async () => {
+    const { page } = await open(); await ask(page, 6, 9); await agentAction(page, '应用建议')
+    expect(page.get('.preview-video').attributes('src')).toBe('/api/assets/asset-2/file')
+    // 切源后Vue创建了新的video节点，jsdom不会替它读取真实媒体元数据。
+    Object.defineProperty(page.get('.preview-video').element, 'duration', { configurable: true, value: 5.04 })
+    await page.get('.preview-video').trigger('loadedmetadata'); await flushPromises()
+    expect(page.get('.agent-trim-proposal').text()).toContain('这条建议已处理')
+    expect(page.get('.agent-trim-proposal').text()).not.toContain('此后编辑状态已发生变化')
+    expect(sourceRanges(page)).toHaveLength(1)
+    expect(sourceRanges(page)[0]![0]).toBeCloseTo(.96)
+    expect(page.get('.preview-video').element).toHaveProperty('currentTime', .96)
+    vi.mocked(saveEditorProject).mockImplementationOnce(async input => ({ id: 'project-trim', version: 2, ...input }))
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    const submitted = vi.mocked(saveEditorProject).mock.calls[0]![0]
+    expect(submitted.snapshot.selectedClipId).toBe('b')
+    expect(submitted.snapshot.subtitles).toEqual([{ id: 's', text: '字幕', start: 0, end: 3, fontSize: 36, color: '#ffffff' }])
+    expect(submitted.snapshot.audioClips![0]).toMatchObject({ sourceStart: 26, sourceEnd: 29, start: 0 })
+    const expectedRanges = sourceRanges(page)
+    page.unmount()
+    const { page: restored } = await open({ id: 'project-trim', version: 2, ...submitted })
+    expect(sourceRanges(restored)).toEqual(expectedRanges)
+    expect(restored.get('.save-status').text()).toBe('已保存')
+    expect(restored.findComponent(BackgroundAudio).props('projectDuration')).toBeCloseTo(3)
+  })
+  it('保留纯音频部分时删除视频引用但保留资产，结果反馈和一次撤销仍然可用', async () => {
+    const project = saved(); project.snapshot.audioClips![0]!.sourceEnd = 40
+    const { page } = await open(project); await ask(page, 12, 15); await agentAction(page, '应用建议')
+    expect(page.findAll('.video-clip')).toHaveLength(0)
+    expect(page.findAll('.project-asset')).toHaveLength(2)
+    expect(page.get('.agent-trim-proposal').text()).toContain('这条建议已处理')
+    expect(page.get('.agent-trim-proposal').text()).not.toContain('此后编辑状态已发生变化')
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(summarizeEditorResult).mock.calls[0]![0].result).toMatchObject({ videoClipCount: 0, subtitleCount: 0, audioClipCount: 1, duration: 3 })
+    await clickAction(page, '撤销编辑'); await flushPromises()
+    expect(page.findAll('.video-clip')).toHaveLength(2)
+  })
+  it('完整范围不提交历史，结果标为unchanged', async () => {
+    const { page } = await open(); await ask(page, 0, 10.08); await agentAction(page, '应用建议')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    const receipt = vi.mocked(summarizeEditorResult).mock.calls[0]![0]
+    expect(receipt.result).toMatchObject({ status: 'unchanged', duration: 10.08, revision: receipt.snapshot.revision })
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+  it('完全空白的保留范围不删空工程、不提交历史，也不报告应用成功', async () => {
+    const project = saved()
+    project.snapshot.clips.pop(); project.snapshot.subtitles = []
+    project.snapshot.audioClips![0]!.start = 10
+    const { page } = await open(project); await ask(page, 6, 9); await agentAction(page, '应用建议')
+    expect(page.text()).toContain('所选范围没有可保留内容')
+    expect(sourceRanges(page)).toEqual([[0, 5.04]])
+    expect(page.findComponent(BackgroundAudio).props('clips')[0]!.start).toBe(10)
+    expect(page.get('.save-status').text()).toBe('已保存')
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+  })
+  it('等待后手工修改又撤销，旧成片建议不能覆盖新版本', async () => {
+    const { page, video } = await open(); await ask(page)
+    video.currentTime = .5; await clickAction(page, '将当前位置设为起点'); await clickAction(page, '撤销编辑')
+    expect(page.text()).toContain('旧建议已过期')
+    await agentAction(page, '应用建议')
+    expect(sourceRanges(page)).toEqual([[0, 5.04], [0, 5.04]])
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+  })
+  it('说明请求失败不回滚三轨，不自动重新执行', async () => {
+    vi.mocked(summarizeEditorResult).mockRejectedValueOnce(new Error('超时'))
+    const { page } = await open(); await ask(page); await agentAction(page, '应用建议')
+    expect(page.text()).toContain('裁剪已应用，仍可撤销')
+    expect(sourceRanges(page)[0]).toEqual([1, 5.04])
+    await clickAction(page, '撤销编辑')
+    expect(sourceRanges(page)).toEqual([[0, 5.04], [0, 5.04]])
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
+  })
+  it('切点不足0.1秒的保留段，元数据校验不误报为损坏工程', async () => {
+    const { page } = await open(); await ask(page, 5, 6); await agentAction(page, '应用建议')
+    await page.get('.preview-video').trigger('loadedmetadata')
+    expect(page.text()).not.toContain('保存的片段超出当前素材范围')
+    expect(sourceRanges(page)[0]).toEqual([5, 5.04])
+  })
+})
+
+describe('Agent新增字幕与人工编辑共用入口', () => {
+  function subtitleReply(snapshot: EditorSnapshot, start = 1, end = 3): EditorAgentReply {
+    const subtitle = { text: '今天也要开心', start, end }
+    return { snapshot, message: '确认后添加字幕', proposal: { kind: 'add_subtitle', subtitle,
+      call: { id: 'call-subtitle-1', type: 'function', function: { name: 'add_subtitle',
+        arguments: JSON.stringify({ ...subtitle, message: '等待确认' }) } } } }
+  }
+  async function askSubtitle(page: VueWrapper) {
+    await page.get('#trim-instruction').setValue('在成片1到3秒添加字幕：今天也要开心')
+    await page.get('.agent-trim-form').trigger('submit')
+    await flushPromises()
+  }
+  beforeEach(() => {
+    vi.mocked(requestEditorProposal).mockImplementation(async input => subtitleReply(input.snapshot))
+    vi.mocked(summarizeEditorResult).mockResolvedValue('编辑器报告已添加字幕，可撤销。')
+  })
+
+  it('建议只显示文案与成片时间，确认前不创建字幕或历史，也不冒充区间预览', async () => {
+    const { page } = await openEditor()
+    await askSubtitle(page)
+    expect(page.get('.agent-trim-proposal').text()).toContain('添加字幕建议')
+    expect(page.get('.agent-trim-proposal').text()).toContain('成片时间：1.00 ～ 3.00 秒')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(page.findAll('.agent-trim-actions button').map(b => b.text())).toEqual(['应用建议', '放弃建议'])
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+    expectRange(page, '0.00', '5.00', '5.00')
+  })
+
+  it('确认创建真实字幕ID/默认样式，消费建议防连点，一次撤销与重做不再调用模型', async () => {
+    const { page } = await openEditor()
+    await askSubtitle(page)
+    const apply = page.findAll('.agent-trim-actions button').find(b => b.text() === '应用建议')!
+    await agentAction(page, '应用建议')
+    await apply.trigger('click'); await flushPromises()
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '今天也要开心')
+    expect(page.get('.subtitle-size').element).toHaveProperty('value', '36')
+    expect(page.get('.subtitle-color').element).toHaveProperty('value', '#ffffff')
+    expect(page.findComponent(TimelineThumbnails).props()).toEqual({ assetId: 'asset-1', sourceStart: 0, sourceEnd: 5 })
+    expect(summarizeEditorResult).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      call: expect.objectContaining({ id: 'call-subtitle-1' }),
+      result: { status: 'applied', revision: 2, subtitle: {
+        id: expect.any(String), text: '今天也要开心', start: 1, end: 3, fontSize: 36, color: '#ffffff',
+      } },
+    }), expect.any(AbortSignal))
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    await clickAction(page, '重做编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    expect(requestEditorProposal).toHaveBeenCalledTimes(1)
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
+  })
+
+  it('Agent字幕进入原保存JSON，重做沿用原ID而非再创建字幕', async () => {
+    const { page } = await openEditor()
+    await askSubtitle(page); await agentAction(page, '应用建议')
+    const result = vi.mocked(summarizeEditorResult).mock.calls[0]![0].result
+    if (!('subtitle' in result)) throw new Error('应为字幕回执')
+    await clickAction(page, '撤销编辑'); await clickAction(page, '重做编辑')
+    vi.mocked(saveEditorProject).mockImplementation(async input => ({ id: 'p-ai', ...input, version: 1 }))
+    await page.get('.save-button').trigger('click'); await flushPromises()
+    expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.subtitles).toEqual([result.subtitle])
+    expect(page.get('.save-status').text()).toBe('已保存')
+  })
+
+  it('等待期间人工修改再撤销，即使内容回来也不能使用旧字幕建议', async () => {
+    let finish!: (reply: EditorAgentReply) => void
+    let captured!: EditorSnapshot
+    vi.mocked(requestEditorProposal).mockImplementation(input => {
+      captured = input.snapshot
+      return new Promise(resolve => { finish = resolve })
+    })
+    const { page, video } = await openEditor()
+    await askSubtitle(page)
+    video.currentTime = 1
+    await clickAction(page, '将当前位置设为起点'); await clickAction(page, '撤销编辑')
+    finish(subtitleReply(captured)); await flushPromises()
+    expect(page.text()).toContain('旧建议已过期')
+    await agentAction(page, '应用建议')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+  })
+
+  it('放弃字幕建议不改作品，不增加历史', async () => {
+    const { page } = await openEditor()
+    await askSubtitle(page); await agentAction(page, '放弃建议')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(actionButton(page, '撤销编辑').attributes('disabled')).toBeDefined()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
+  })
+
+  it('结果说明失败保留已经添加的字幕，仍可撤销且不自动重试', async () => {
+    vi.mocked(summarizeEditorResult).mockRejectedValueOnce(new Error('说明超时'))
+    const { page } = await openEditor()
+    await askSubtitle(page); await agentAction(page, '应用建议')
+    expect(page.text()).toContain('字幕已添加，仍可撤销')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
+    expect(summarizeEditorResult).toHaveBeenCalledTimes(1)
+  })
+
+  it('选中已有字幕时也可请求新增，工具上下文不能把选择说成视频', async () => {
+    const { page } = await openEditor()
+    await clickAction(page, '添加字幕')
+    await askSubtitle(page)
+    expect(vi.mocked(requestEditorProposal).mock.calls[0]![0].snapshot).toMatchObject({
+      selection: 'subtitle', timeline: { duration: 5, subtitleCount: 1 },
+    })
+    await agentAction(page, '应用建议')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(2)
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(1)
+  })
+
+  it('成片有12秒音乐而视频仅5秒时，字幕8～10秒仍可应用', async () => {
+    const { page } = await openEditor()
+    vi.mocked(readAssetDuration).mockResolvedValueOnce(12)
+    const input = page.get('.upload-audio input')
+    Object.defineProperty(input.element, 'files', { value: [new File(['wav'], 'test.wav', { type: 'audio/wav' })] })
+    await input.trigger('change'); await flushPromises()
+    vi.mocked(requestEditorProposal).mockImplementationOnce(async input => subtitleReply(input.snapshot, 8, 10))
+    await askSubtitle(page)
+    expect(vi.mocked(requestEditorProposal).mock.calls[0]![0].snapshot).toMatchObject({ duration: 5, timeline: { duration: 12 }, selection: 'audio' })
+    await agentAction(page, '应用建议')
+    expect(page.get('.subtitle-start').element).toHaveProperty('value', '8.00')
+    expect(page.get('.subtitle-end').element).toHaveProperty('value', '10.00')
+    expect(page.findAll('.video-clip')).toHaveLength(1)
+  })
+
+  it('迟到说明不能覆盖人工改字，回执仍代表那次应用而非最新状态', async () => {
+    let finish!: (text: string) => void
+    vi.mocked(summarizeEditorResult).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const { page } = await openEditor()
+    await askSubtitle(page); await agentAction(page, '应用建议')
+    await page.get('.subtitle-content').setValue('我手动改成的新文案')
+    finish('那次添加了今天也要开心'); await flushPromises()
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '我手动改成的新文案')
+    expect(page.text()).toContain('只记录那次应用的结果')
+    await clickAction(page, '撤销编辑')
+    expect(page.get('.subtitle-content').element).toHaveProperty('value', '今天也要开心')
+    await clickAction(page, '撤销编辑')
+    expect(page.findAll('.subtitle-clip')).toHaveLength(0)
   })
 })
 
@@ -3376,8 +4287,8 @@ describe('片段分割、选择与建议目标隔离', () => {
     expect(uuid).toHaveBeenCalledTimes(2)
     expect(getVideoTask).toHaveBeenCalledTimes(1)
     expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
-    expect(requestTrimProposal).not.toHaveBeenCalled()
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(requestEditorProposal).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it('分割已裁剪范围使用原素材绝对时间，撤销先恢复裁剪范围而非完整素材', async () => {
@@ -3453,10 +4364,10 @@ describe('片段分割、选择与建议目标隔离', () => {
     const { page, video } = await openEditor()
     video.currentTime = 2
     await clickAction(page, '分割')
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
-    vi.mocked(requestTrimProposal).mockImplementationOnce((input, currentSignal) => {
+    vi.mocked(requestEditorProposal).mockImplementationOnce((input, currentSignal) => {
       snapshot = input.snapshot
       signal = currentSignal
       return new Promise(resolve => { finish = resolve })
@@ -3469,21 +4380,21 @@ describe('片段分割、选择与建议目标隔离', () => {
     expectRange(page, '2.00', '5.00', '3.00')
     expect(page.find('.agent-trim-proposal').exists()).toBe(false)
     expect(page.find('.agent-trim-message').exists()).toBe(false)
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it('切换片段清除已返回建议，旧按钮回调也不能应用到新片段', async () => {
     const { page, video } = await openEditor()
     video.currentTime = 2
     await clickAction(page, '分割')
-    vi.mocked(requestTrimProposal).mockImplementationOnce(async input => trimReply(input.snapshot, 0.5, 1.5))
+    vi.mocked(requestEditorProposal).mockImplementationOnce(async input => trimReply(input.snapshot, 0.5, 1.5))
     await askTrim(page)
     const oldApply = page.findAll('.agent-trim-actions button').find(item => item.text() === '应用建议')!
     await selectTrackClip(page, 1)
     await oldApply.trigger('click')
     expectRange(page, '2.00', '5.00', '3.00')
     expect(clipLabels(page)).toEqual(['片段1：0.00～2.00秒', '片段2：2.00～5.00秒'])
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it.each([false, true])('撤销分割移除请求目标后，不展示迟到回复（含工具：%s）', async hasTool => {
@@ -3491,10 +4402,10 @@ describe('片段分割、选择与建议目标隔离', () => {
     video.currentTime = 2
     await clickAction(page, '分割')
     await selectTrackClip(page, 1)
-    let finish!: (value: TrimAgentReply) => void
+    let finish!: (value: EditorAgentReply) => void
     let snapshot!: EditorSnapshot
     let signal!: AbortSignal
-    vi.mocked(requestTrimProposal).mockImplementationOnce((input, currentSignal) => {
+    vi.mocked(requestEditorProposal).mockImplementationOnce((input, currentSignal) => {
       snapshot = input.snapshot
       signal = currentSignal
       return new Promise(resolve => { finish = resolve })
@@ -3510,7 +4421,7 @@ describe('片段分割、选择与建议目标隔离', () => {
     expect(page.find('.agent-trim-proposal').exists()).toBe(false)
     expect(page.text()).not.toContain('正在整理建议')
     expectRange(page, '0.00', '5.00', '5.00')
-    expect(summarizeTrimResult).not.toHaveBeenCalled()
+    expect(summarizeEditorResult).not.toHaveBeenCalled()
   })
 
   it('撤销移除请求目标后，迟到的请求错误也不进入新片段', async () => {
@@ -3519,7 +4430,7 @@ describe('片段分割、选择与建议目标隔离', () => {
     await clickAction(page, '分割')
     await selectTrackClip(page, 1)
     let reject!: (reason: Error) => void
-    vi.mocked(requestTrimProposal).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+    vi.mocked(requestEditorProposal).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
     await askTrim(page)
     await clickAction(page, '撤销编辑')
     reject(new Error('旧右片段请求失败'))
@@ -3578,7 +4489,7 @@ describe('成片轴布局、定位与历史一致性', () => {
     expect(page.findAll('.video-clip')[index]!.classes()).toContain('is-selected')
     expect(parseFloat((page.get('.timeline-playhead').element as HTMLElement).style.left))
       .toBeCloseTo(percent)
-    expect(requestTrimProposal).not.toHaveBeenCalled()
+    expect(requestEditorProposal).not.toHaveBeenCalled()
     expect(getVideoTask).toHaveBeenCalledTimes(1)
 
     // 点击只定位、不编辑。撤销一次应恢复最后的裁剪，而不是撤销点击。
@@ -3809,7 +4720,7 @@ describe('片段主体排序与统一历史', () => {
     expect(uuid).toHaveBeenCalledTimes(3)
     expect(video.duration).toBe(5)
     expect(getVideoTask).toHaveBeenCalledTimes(1)
-    expect(requestTrimProposal).not.toHaveBeenCalled()
+    expect(requestEditorProposal).not.toHaveBeenCalled()
   })
 
   it('小于5px仍可点击定位；抓住片段边缘不会把光标当中心而提前换位', async () => {
@@ -3848,7 +4759,7 @@ describe('片段主体排序与统一历史', () => {
     expect(page.get('#trim-instruction').attributes('disabled')).toBeDefined()
     expect(page.get('video').attributes('controls')).toBeUndefined()
     await page.get('.agent-trim-form').trigger('submit')
-    expect(requestTrimProposal).not.toHaveBeenCalled()
+    expect(requestEditorProposal).not.toHaveBeenCalled()
     await pointer(start, 'pointerdown', 350)
     expect(page.text()).not.toContain('松手确认')
     await pointer({ element: window }, 'pointercancel', 350)

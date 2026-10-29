@@ -9,8 +9,9 @@ vi.mock('node:fs/promises', () => ({
   unlink: vi.fn(),
 }));
 const create = vi.fn();
+const findMany = vi.fn();
 const service = new AssetsService({
-  asset: { create },
+  asset: { create, findMany },
 } as unknown as PrismaService);
 const mp4 = () => ({
   originalname: '../../猫.mp4',
@@ -25,6 +26,34 @@ beforeEach(() => {
   create.mockResolvedValue({ id: 'upload-a' });
 });
 describe('上传素材不依赖生成任务', () => {
+  it.each(['小猫玩球.mp4', 'café.mp4', 'video.mp4', '🎬演示.mp4'])('正常文件名不被误转换：%s', async name => {
+    await service.uploadVideo({ ...mp4(), originalname: name });
+    expect(create.mock.calls[0]![0].data.name).toBe(name);
+  });
+  it('上传入口先还原中文再截长度，音视频复用同一规则', async () => {
+    const name = 'E2E 三轨保存恢复 1793103615558.mp4';
+    await service.uploadVideo({ ...mp4(), originalname: Buffer.from(name).toString('latin1') });
+    expect(create.mock.calls[0]![0].data.name).toBe(name);
+    const audioName = '背景音乐.wav';
+    await service.uploadAudio({ originalname: Buffer.from(audioName).toString('latin1'), size: 12, buffer: Buffer.from('RIFF0000WAVE') });
+    expect(create.mock.calls[1]![0].data.name).toBe(audioName);
+  });
+  it('读取旧资产只修正可还原名称，不删除音频、不改写原记录', async () => {
+    const brokenName = Buffer.from('三轨保存恢复.mp4').toString('latin1');
+    const rows = [{ id: 'v', type: 'video', name: brokenName }, { id: 'a', type: 'audio', name: '音乐.wav' }];
+    findMany.mockResolvedValue(rows);
+    expect(await service.findAll()).toEqual([
+      { id: 'v', type: 'video', name: '三轨保存恢复.mp4' }, rows[1],
+    ]);
+    expect(rows[0]!.name).toBe(brokenName);
+    expect(create).not.toHaveBeenCalled();
+    expect(writeFile).not.toHaveBeenCalled();
+  });
+  it('不完整的历史UTF-8字节保持原值，不用替代字符破坏原名称', async () => {
+    const name = Buffer.from([0xe4, 0xb8]).toString('latin1') + '.mp4';
+    findMany.mockResolvedValue([{ id: 'v', name }]);
+    expect((await service.findAll())[0]!.name).toBe(name);
+  });
   it.each([
     ['ID3', 'audio/mpeg', 'mp3'], ['RIFF0000WAVE', 'audio/wav', 'wav'],
   ])('上传音频%s保存为独立资产，复用文件访问，不伪造任务', async (header, mime, ext) => {

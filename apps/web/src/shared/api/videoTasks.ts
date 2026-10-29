@@ -1,3 +1,4 @@
+import { z } from 'zod'
 export type VideoRatio = '16:9' | '9:16' | '1:1'
 
 export type VideoTaskStatus =
@@ -61,7 +62,12 @@ export async function getVideoTask(
     )
   }
 
-  return (await response.json()) as GetVideoTaskResponse
+  // 共享跟踪入口不能接受未知状态；失败保留原任务并提示重查，不让错误数据驱动轮询。
+  return z.object({
+    taskId: z.string().min(1), status: z.enum(['queued', 'running', 'cancelled', 'succeeded', 'failed']),
+    videoUrl: z.string().nullable(), errorMessage: z.string().nullable(), duration: z.number().finite().positive(),
+    assetId: z.string().min(1).nullable(),
+  }).parse(await response.json())
 }
 export async function cancelVideoTask(
   taskId: string,

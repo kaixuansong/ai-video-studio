@@ -133,8 +133,7 @@ export const useCreationHistoryStore = defineStore(
         }
       })
 
-      activeConversationId.value = conversationId
-
+      // 这里只读取数据；是否切换当前对话由仍然存活的页面决定，旧回包不能抢走导航状态。
       return messages
     }
 

@@ -35,5 +35,8 @@ coverage
 # Vitest
 __screenshots__/
 
+# Playwright：失败截图和轨迹是本地验收产物，不提交仓库。
+/test-results/
+
 # Vite
 *.timestamp-*-*.mjs

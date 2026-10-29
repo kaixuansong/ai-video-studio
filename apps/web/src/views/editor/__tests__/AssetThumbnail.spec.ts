@@ -1,43 +1,52 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import AssetThumbnail from '../AssetThumbnail.vue'
+import { readAssetThumbnail } from '../timelineThumbnails'
 
-describe('素材首帧卡片', () => {
-  it('只读取元数据，不播放、无控件，不冒用正式播放器的类名', async () => {
-    const page = mount(AssetThumbnail, { props: { assetId: 'asset-a' } })
-    const video = page.get('video')
-    expect(video.attributes('src')).toBe('/api/assets/asset-a/file')
-    expect(video.attributes('preload')).toBe('metadata')
-    expect(video.attributes('autoplay')).toBeUndefined()
-    expect(video.attributes('controls')).toBeUndefined()
-    expect(video.classes()).not.toContain('preview-video')
-    expect(video.classes()).not.toContain('loaded')
-    await video.trigger('loadeddata')
-    expect(video.classes()).toContain('loaded')
-    page.unmount()
+vi.mock('../timelineThumbnails', () => ({ readAssetThumbnail: vi.fn<typeof readAssetThumbnail>() }))
+let page: VueWrapper | undefined
+beforeEach(() => vi.mocked(readAssetThumbnail).mockReset().mockResolvedValue('data:image/jpeg;base64,cover'))
+afterEach(() => { page?.unmount(); page = undefined })
+
+describe('静态素材封面', () => {
+  it('只取一张图片，页面不再为封面创建video或audio', async () => {
+    page = mount(AssetThumbnail, { props: { assetId: 'a' } })
+    await flushPromises()
+    expect(readAssetThumbnail).toHaveBeenCalledExactlyOnceWith('a', expect.any(AbortSignal))
+    expect(page.get('img').attributes('src')).toBe('data:image/jpeg;base64,cover')
+    expect(page.get('img').attributes('draggable')).toBe('false')
+    expect(page.find('video, audio').exists()).toBe(false)
   })
-  it('读取失败只回退到图标，不向页面发送编辑事件', async () => {
-    const page = mount(AssetThumbnail, { props: { assetId: 'missing' } })
-    await page.get('video').trigger('error')
-    expect(page.find('video').exists()).toBe(false)
-    expect(page.find('svg').exists()).toBe(true)
+  it('失败只回退图标，不报告正式视频失败，修改素材后可以读取新封面', async () => {
+    vi.mocked(readAssetThumbnail).mockRejectedValueOnce(new Error('格式不支持'))
+    page = mount(AssetThumbnail, { props: { assetId: 'a' } }); await flushPromises()
+    expect(page.find('img').exists()).toBe(false)
+    expect(page.get('.asset-thumbnail').attributes('title')).toContain('可点击预览原视频')
     expect(page.emitted()).not.toHaveProperty('error')
-    page.unmount()
+    await page.setProps({ assetId: 'b' }); await flushPromises()
+    expect(page.get('img').attributes('src')).toBe('data:image/jpeg;base64,cover')
   })
-  it('外层key切换素材时新建卡片，不继承旧素材的失败状态', async () => {
-    const page = mount(
-      defineComponent({
-        components: { AssetThumbnail },
-        props: { id: { type: String, required: true } },
-        template: '<AssetThumbnail :key="id" :asset-id="id" />',
-      }),
-      { props: { id: 'old' } },
-    )
-    await page.get('video').trigger('error')
-    await page.setProps({ id: 'new' })
-    expect(page.get('video').attributes('src')).toBe('/api/assets/new/file')
-    expect(page.get('video').classes()).not.toContain('loaded')
-    page.unmount()
+  it('图片显示失败时不留下损坏图片', async () => {
+    page = mount(AssetThumbnail, { props: { assetId: 'a' } }); await flushPromises()
+    await page.get('img').trigger('error')
+    expect(page.find('img').exists()).toBe(false)
+    expect(page.find('svg').exists()).toBe(true)
+  })
+  it('切换素材会取消旧请求，迟到封面不能覆盖当前图片', async () => {
+    let finish!: (image: string) => void
+    vi.mocked(readAssetThumbnail).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    page = mount(AssetThumbnail, { props: { assetId: 'a' } })
+    const signal = vi.mocked(readAssetThumbnail).mock.calls[0]![1]
+    await page.setProps({ assetId: 'b' }); await flushPromises()
+    expect(signal.aborted).toBe(true)
+    finish('data:image/jpeg;base64,old'); await flushPromises()
+    expect(page.get('img').attributes('src')).toBe('data:image/jpeg;base64,cover')
+  })
+  it('卸载取消排队或读取，不向已卸载组件更新', async () => {
+    vi.mocked(readAssetThumbnail).mockImplementationOnce(() => new Promise(() => {}))
+    page = mount(AssetThumbnail, { props: { assetId: 'a' } })
+    const signal = vi.mocked(readAssetThumbnail).mock.calls[0]![1]
+    page.unmount(); page = undefined
+    expect(signal.aborted).toBe(true)
   })
 })

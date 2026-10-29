@@ -5,6 +5,15 @@ import { createFrameReader } from '@/shared/media/frameReader'
 let queue: Promise<void> = Promise.resolve()
 
 export function readTimelineThumbnails(assetId: string, sourceStart: number, sourceEnd: number, cancel: AbortSignal) {
+  return readImages(assetId, { start: sourceStart, end: sourceEnd }, cancel)
+}
+
+// 封面和时间线共用同一条取帧队列，不再为每张素材卡常驻一个video。
+export async function readAssetThumbnail(assetId: string, cancel: AbortSignal) {
+  return (await readImages(assetId, null, cancel))[0]!
+}
+
+function readImages(assetId: string, range: { start: number; end: number } | null, cancel: AbortSignal) {
   const result = queue.then(async () => {
     cancel.throwIfAborted() // 等待期间已经切换范围/离页的任务不再读取文件。
     if (!window.isSecureContext || !('VideoDecoder' in window)) {
@@ -18,6 +27,10 @@ export function readTimelineThumbnails(assetId: string, sourceStart: number, sou
     try {
       const metadata = await reader.readMetadata()
       signal.throwIfAborted()
+      // 封面取开头约0.1秒的一帧；时间线保持原来的六个区间中点。
+      const sourceStart = range?.start ?? metadata.startTimestamp
+      const sourceEnd = range?.end ?? metadata.startTimestamp + Math.min(.2, metadata.duration)
+      const count = range ? 6 : 1
       if (sourceEnd > metadata.startTimestamp + metadata.duration + 0.000001) {
         throw new Error('片段范围超出实际视频轨道')
       }
@@ -27,9 +40,9 @@ export function readTimelineThumbnails(assetId: string, sourceStart: number, sou
       const context = canvas.getContext('2d')
       if (!context) throw new Error('无法创建缩略图画布')
       const images: string[] = []
-      for (let index = 0; index < 6; index++) {
+      for (let index = 0; index < count; index++) {
         // 取六个等分区间的中点，不采到右端点/下一个片段；始终使用源素材时间。
-        const sourceTime = sourceStart + (index + 0.5) / 6 * (sourceEnd - sourceStart)
+        const sourceTime = sourceStart + (index + 0.5) / count * (sourceEnd - sourceStart)
         // reader的界面时间从首帧归零；编辑器的源时间沿用video.currentTime。
         const sample = await reader.getSample(sourceTime - metadata.startTimestamp)
         try {

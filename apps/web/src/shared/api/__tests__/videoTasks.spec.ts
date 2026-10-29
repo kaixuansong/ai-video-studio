@@ -1,0 +1,21 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { getVideoTask } from '../videoTasks'
+
+afterEach(() => vi.unstubAllGlobals())
+describe('任务查询HTTP入口', () => {
+  const response = { taskId: 'task-1', status: 'running', videoUrl: null, assetId: null, duration: 5, errorMessage: null }
+  it('解析实际任务并编码ID；服务端其他字段不参与跟踪', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...response, source: 'real' })))
+    vi.stubGlobal('fetch', fetchMock)
+    expect(await getVideoTask('a/b')).toEqual(response)
+    expect(fetchMock).toHaveBeenCalledWith('/api/video-tasks/a%2Fb')
+  })
+  it.each([{ status: 'unknown' }, { duration: 0 }, { assetId: 123 }, { taskId: '' }])('拒绝非法响应%j，不让错误值驱动轮询', async patch => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...response, ...patch }))))
+    await expect(getVideoTask('task-1')).rejects.toThrow()
+  })
+  it('HTTP失败保留错误，不作为生成失败终态', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('查询服务暂不可用', { status: 502 })))
+    await expect(getVideoTask('task-1')).rejects.toThrow('查询服务暂不可用')
+  })
+})

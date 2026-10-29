@@ -2,16 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFrameReader } from '../frameReader'
 
 const mocks = vi.hoisted(() => ({
-  canRead: vi.fn(),
-  track: vi.fn(),
-  canDecode: vi.fn(),
-  first: vi.fn(),
-  end: vi.fn(),
-  width: vi.fn(),
-  height: vi.fn(),
-  codec: vi.fn(),
-  getSample: vi.fn(),
-  dispose: vi.fn(),
+  canRead: vi.fn<() => Promise<boolean>>(),
+  track: vi.fn<() => Promise<unknown>>(),
+  canDecode: vi.fn<() => Promise<boolean>>(),
+  first: vi.fn<() => Promise<number>>(),
+  end: vi.fn<() => Promise<number>>(),
+  width: vi.fn<() => Promise<number>>(),
+  height: vi.fn<() => Promise<number>>(),
+  codec: vi.fn<() => Promise<string>>(),
+  getSample: vi.fn<(time: number) => Promise<unknown>>(),
+  dispose: vi.fn<() => void>(),
+  decoderOptions: vi.fn<(options: unknown) => void>(),
 }))
 vi.mock('mediabunny', () => ({
   MP4: {},
@@ -23,6 +24,7 @@ vi.mock('mediabunny', () => ({
     dispose = mocks.dispose
   },
   VideoSampleSink: class {
+    constructor(_track: unknown, options: unknown) { mocks.decoderOptions(options) }
     getSample = mocks.getSample
   },
 }))
@@ -54,6 +56,7 @@ describe('媒体读取边界', () => {
       startTimestamp: 0.04,
       codec: 'avc',
     })
+    expect(mocks.decoderOptions).toHaveBeenCalledWith({ hardwareAcceleration: 'prefer-software' })
     await reader.getSample(1)
     expect(mocks.getSample).toHaveBeenLastCalledWith(1.04)
     await reader.getSample(100)

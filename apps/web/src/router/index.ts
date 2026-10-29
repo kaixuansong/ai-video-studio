@@ -8,6 +8,10 @@ const router = createRouter({
       path: '/labs/media-frame',
       name: 'media-frame-lab',
       component: () => import('@/views/media-lab/MediaFrameLab.vue'),
+    }, {
+      path: '/labs/webav-export',
+      name: 'webav-export-lab',
+      component: () => import('@/views/media-lab/WebavExportLab.vue'),
     }] : []),
     {
       path: '/',

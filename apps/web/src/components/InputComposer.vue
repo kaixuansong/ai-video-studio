@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
 const props = defineProps<{
   disabled?: boolean
+  compact?: boolean // 创建页用紧凑布局；首页仍保留原来的大输入框。
 }>()
 const prompt = ref('')
 const creationMode = ref<'agent' | 'video'>('agent')//创作模式，默认 Agent 模式
@@ -98,80 +99,119 @@ onBeforeUnmount(removeImage)
 </script>
 
 <template>
-    <div class="prompt-composer">
-        <div class="composer-body">
-            <div class="reference-area">
-                <input ref="imageInput" class="file-input" type="file" accept="image/jpeg,image/png,image/webp"
-                    @change="selectImage" />
-                <button class="reference-button" type="button" @click="imageInput?.click()">
-                    <img v-if="imageUrl" :src="imageUrl" @error="handleImageError" />
-                    <template v-else><span class="reference-plus">＋</span><span>参考图片</span></template>
-                </button>
-                <button v-if="imageUrl" class="remove-image" type="button" @click="removeImage">
-                    ×
-                </button>
-                <span v-if="imageName" class="reference-name">{{
-                    imageName
-                    }}</span>
-            </div>
-            <textarea v-model="prompt" class="prompt-input" maxlength="500" :placeholder="placeholder"
-                @keydown="handlePromptKeydown"></textarea>
-        </div>
-        <p class="image-hint">
-            {{
-                imageUrl
-                    ? '点击缩略图可替换 · 仅本地预览'
-                    : '请选择 1 张参考图片 · JPG / PNG / WebP · 最大 10 MB'
-            }}
-        </p>
-        <p v-if="imageError" class="image-error">{{ imageError }}</p>
-        <p v-if="creationMode === 'agent'" class="image-hint">
-            明确要求生成时，将直接生成1个5秒视频（比例{{ videoRatio }}，可能消耗额度）；仅看方案请说明。
-        </p>
-
-        <div class="composer-toolbar">
-            <div class="creation-settings">
-                <ElDropdown trigger="click" placement="bottom-start" @command="selectMode">
-                    <button class="mode-trigger" type="button">
-                        <svg viewBox="0 0 24 24">
-                            <rect x="3" y="5" width="14" height="14" rx="4" />
-                            <path d="m17 10 4-3v10l-4-3M8 9l5 3-5 3z" />
-                        </svg>
-                        {{ modeLabel }}
-                        <svg class="mode-chevron" viewBox="0 0 24 24">
-                            <path d="m7 10 5 5 5-5" />
-                        </svg>
-                    </button>
-                    <template #dropdown>
-                        <ElDropdownMenu>
-                            <li class="mode-menu-heading">创作类型</li>
-                            <ElDropdownItem command="agent">
-                                <span class="mode-option">Agent 模式 <span v-if="creationMode === 'agent'">✓</span></span>
-                            </ElDropdownItem>
-                            <ElDropdownItem command="video">
-                                <span class="mode-option">视频生成 <span v-if="creationMode === 'video'">✓</span></span>
-                            </ElDropdownItem>
-                        </ElDropdownMenu>
-                    </template>
-                </ElDropdown>
-                <select v-model="videoRatio" class="ratio-select">
-                    <option value="16:9">16:9 </option>
-                    <option value="9:16">9:16 </option>
-                    <option value="1:1">1:1 </option>
-                </select>
-                <span v-if="creationMode==='agent'" class="setting-chip">按需规划与生成</span>
-            </div>
-
-            <div class="composer-actions">
-                <span class="character-count">{{ prompt.length }}/500</span>
-                <button class="start-button" type="button" :disabled="!canSubmit" @click="submitCreation">
-                    <svg viewBox="0 0 24 24">
-                        <path d="m6 12 6-6 6 6m-6-6v12" />
-                    </svg>
-                </button>
-            </div>
-        </div>
+  <div class="prompt-composer" :class="{ 'is-compact': compact }">
+    <div class="composer-body">
+      <div class="reference-area">
+        <input
+          ref="imageInput"
+          class="file-input"
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          @change="selectImage"
+        />
+        <button
+          class="reference-button"
+          type="button"
+          title="参考图片可选 · JPG / PNG / WebP · 最大10MB"
+          @click="imageInput?.click()"
+        >
+          <img v-if="imageUrl" :src="imageUrl" @error="handleImageError" />
+          <template v-else
+            ><span class="reference-plus">＋</span
+            ><span>参考图片</span></template
+          >
+        </button>
+        <button
+          v-if="imageUrl"
+          class="remove-image"
+          type="button"
+          @click="removeImage"
+        >
+          ×
+        </button>
+        <span v-if="imageName" class="reference-name">{{ imageName }}</span>
+      </div>
+      <textarea
+        v-model="prompt"
+        class="prompt-input"
+        maxlength="500"
+        :placeholder="placeholder"
+        @keydown="handlePromptKeydown"
+      ></textarea>
     </div>
+    <p v-if="!compact || imageUrl" class="image-hint">
+      {{
+        imageUrl
+          ? "点击缩略图可替换 · 仅本地预览"
+          : "请选择 1 张参考图片 · JPG / PNG / WebP · 最大 10 MB"
+      }}
+    </p>
+    <p v-if="imageError" class="image-error">{{ imageError }}</p>
+    <p v-if="creationMode === 'agent'" class="image-hint">
+      明确要求生成时，将直接生成1个5秒视频（比例{{
+        videoRatio
+      }}，可能消耗额度）；仅看方案请说明。
+    </p>
+
+    <div class="composer-toolbar">
+      <div class="creation-settings">
+        <ElDropdown
+          trigger="click"
+          placement="bottom-start"
+          @command="selectMode"
+        >
+          <button class="mode-trigger" type="button">
+            <svg viewBox="0 0 24 24">
+              <rect x="3" y="5" width="14" height="14" rx="4" />
+              <path d="m17 10 4-3v10l-4-3M8 9l5 3-5 3z" />
+            </svg>
+            {{ modeLabel }}
+            <svg class="mode-chevron" viewBox="0 0 24 24">
+              <path d="m7 10 5 5 5-5" />
+            </svg>
+          </button>
+          <template #dropdown>
+            <ElDropdownMenu>
+              <li class="mode-menu-heading">创作类型</li>
+              <ElDropdownItem command="agent">
+                <span class="mode-option"
+                  >Agent 模式
+                  <span v-if="creationMode === 'agent'">✓</span></span
+                >
+              </ElDropdownItem>
+              <ElDropdownItem command="video">
+                <span class="mode-option"
+                  >视频生成 <span v-if="creationMode === 'video'">✓</span></span
+                >
+              </ElDropdownItem>
+            </ElDropdownMenu>
+          </template>
+        </ElDropdown>
+        <select v-model="videoRatio" class="ratio-select">
+          <option value="16:9">16:9</option>
+          <option value="9:16">9:16</option>
+          <option value="1:1">1:1</option>
+        </select>
+        <span v-if="creationMode === 'agent'" class="setting-chip"
+          >按需规划与生成</span
+        >
+      </div>
+
+      <div class="composer-actions">
+        <span class="character-count">{{ prompt.length }}/500</span>
+        <button
+          class="start-button"
+          type="button"
+          :disabled="!canSubmit"
+          @click="submitCreation"
+        >
+          <svg viewBox="0 0 24 24">
+            <path d="m6 12 6-6 6 6m-6-6v12" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </div>
 </template>
 
 <style scoped>
@@ -410,7 +450,7 @@ onBeforeUnmount(removeImage)
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.ratio-select{
+.ratio-select {
   height: 36px;
   padding: 0 10px;
   color: #4b5563;
@@ -419,5 +459,61 @@ onBeforeUnmount(removeImage)
   border: 0;
   border-radius: 8px;
   outline: none;
+}
+
+/* 只收紧创建页的视觉尺寸，不改变提交、图片校验或付费授权规则。 */
+.is-compact {
+  width: 100%;
+  min-height: 0;
+  padding: 16px;
+  border-radius: 18px;
+  box-shadow: 0 6px 24px rgb(30 45 70 / 5%);
+}
+.is-compact .composer-body {
+  gap: 12px;
+}
+.is-compact .prompt-input {
+  min-height: 62px;
+  padding: 1px 0;
+  font-size: 14px;
+}
+.is-compact .reference-area {
+  width: 58px;
+  flex-basis: 58px;
+  margin: 0 2px 8px 0;
+}
+.is-compact .reference-button {
+  width: 58px;
+  height: 58px;
+  gap: 1px;
+  font-size: 10px;
+  background: #f7fafc;
+}
+.is-compact .reference-plus {
+  font-size: 21px;
+}
+.is-compact .image-hint {
+  margin: 3px 0 10px;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.is-compact .image-error {
+  margin-left: 0;
+}
+.is-compact .mode-trigger,
+.is-compact .ratio-select {
+  min-height: 32px;
+  height: 32px;
+  background: #f1f6f9;
+}
+.is-compact .start-button {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+}
+.is-compact .setting-chip {
+  background: transparent;
+  border: 0;
+  padding-left: 3px;
 }
 </style>

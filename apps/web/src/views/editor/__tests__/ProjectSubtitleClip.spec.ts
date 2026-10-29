@@ -1,0 +1,43 @@
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
+import { ProjectSubtitleClip } from '../ProjectSubtitleClip'
+import type { Subtitle } from '@/shared/api/editorProjects'
+
+const draws: { text: string; y: number; color: string; font: string }[] = []
+const makeContext = () => ({ font: '', fillStyle: '', textAlign: '', textBaseline: '', shadowColor: '', shadowBlur: 0, shadowOffsetY: 0,
+  clearRect: vi.fn<() => void>(), measureText: (text: string) => ({ width: [...text].length * 10 }),
+  fillText(text: string, _x: number, y: number) { draws.push({ text, y, color: this.fillStyle, font: this.font }) } })
+const subtitles: Subtitle[] = [
+  { id: 'a', text: '上层', start: 0, end: 2, fontSize: 36, color: '#ff0000' },
+  { id: 'b', text: '下层', start: .5, end: 1.5, fontSize: 48, color: '#00ff00' },
+]
+beforeEach(() => {
+  draws.length = 0
+  vi.stubGlobal('OffscreenCanvas', class { context = makeContext(); constructor(public width: number, public height: number) {} getContext() { return this.context } })
+  vi.stubGlobal('VideoFrame', class { close() {} })
+})
+afterEach(() => vi.unstubAllGlobals())
+describe('成片字幕透明层', () => {
+  it('重叠按工程顺序向上堆叠，每条字号/颜色独立；结束点不再出现', async () => {
+    const layer = new ProjectSubtitleClip(subtitles, 1280, 720, 3)
+    await layer.tick(500000)
+    expect(draws.map(d => [d.text, d.color, d.font])).toEqual([
+      ['下层', '#00ff00', '600 48px system-ui, sans-serif'], ['上层', '#ff0000', '600 36px system-ui, sans-serif'],
+    ])
+    expect(draws[0]!.y).toBeGreaterThan(draws[1]!.y)
+    draws.length = 0; await layer.tick(1500000)
+    expect(draws.map(d => d.text)).toEqual(['上层'])
+    draws.length = 0; await layer.tick(2000000); expect(draws).toHaveLength(0)
+    expect(await layer.tick(3000000)).toEqual({ state: 'done' }); layer.destroy()
+  })
+  it('显式换行、空行和超长文本换行，不把文本解释成HTML', async () => {
+    const layer = new ProjectSubtitleClip([{ ...subtitles[0]!, text: '<b>\n\nABCDEFGHIJK' }], 100, 720, 3)
+    await layer.tick(0)
+    expect(draws.map(d => d.text)).toEqual(['<b>', '', 'ABCDEFGH', 'IJK'])
+    layer.destroy()
+  })
+  it('clone拥有独立画布，销毁原对象不影响其输出', async () => {
+    const layer = new ProjectSubtitleClip(subtitles, 1280, 720, 3), copy = await layer.clone()
+    layer.destroy(); await copy.tick(1000000)
+    expect(draws).toHaveLength(2); copy.destroy()
+  })
+})

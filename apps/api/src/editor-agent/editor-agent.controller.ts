@@ -6,13 +6,13 @@ export class EditorAgentController {
   constructor(private readonly editorAgent: EditorAgentService) {}
 
   // 编辑状态目前只在浏览器，不创建Conversation/GenerationTask或新数据库表。
-  @Post('trim-proposal')
+  @Post('proposal')
   @HttpCode(HttpStatus.OK)
   propose(@Body() body: unknown) {
     return this.editorAgent.propose(body);
   }
 
-  @Post('trim-result')
+  @Post('result')
   @HttpCode(HttpStatus.OK)
   summarize(@Body() body: unknown) {
     return this.editorAgent.summarize(body);

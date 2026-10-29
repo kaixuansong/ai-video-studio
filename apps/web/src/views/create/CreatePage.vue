@@ -1,74 +1,142 @@
 <template>
   <div class="create-page">
-    <AppSidebar/>
-    <CreationHistoryPanel @new-chat="startNewChat" @select-chat="selectChat"></CreationHistoryPanel>
+    <AppSidebar />
+    <CreationHistoryPanel
+      @new-chat="startNewChat"
+      @select-chat="selectConversation"
+    ></CreationHistoryPanel>
     <main class="create-content">
+      <header class="create-header">
+        <div>
+          <h1>视频创作</h1>
+          <span>从灵感到画面，和 AI 一起完成</span>
+        </div>
+        <span class="workspace-label">创作工作台</span>
+      </header>
       <section class="generation-area" ref="generationArea">
         <div class="generation-stream">
+          <div v-if="userMessages.length === 0" class="creation-empty">
+            <span class="empty-spark">✦</span>
+            <h2>
+              {{
+                isLoadingHistory ? "正在读取创作记录" : "今天，想创作什么画面？"
+              }}
+            </h2>
+            <p>描述你的想法，直接生成视频，或先和 Agent 一起打磨方案。</p>
+          </div>
           <!-- 每个输入输出区域 -->
-          <div v-for="message in userMessages" :key="message.turnId" class="conversation">
+          <div
+            v-for="message in userMessages"
+            :key="message.turnId"
+            :id="'turn-' + message.turnId"
+            class="conversation"
+            :class="{ 'is-target-turn': message.turnId === route.query.turnId }"
+          >
             <!-- 用户输入区域 -->
             <div class="user-message-row">
               <div class="user-message-content">
-                <img v-if="message.imageUrl" class="user-message-image" :src="message.imageUrl" alt="">
+                <img
+                  v-if="message.imageUrl"
+                  class="user-message-image"
+                  :src="message.imageUrl"
+                  alt=""
+                />
                 <div class="user-message-text">{{ message.content }}</div>
               </div>
             </div>
             <!-- 模型回复区域 -->
             <div class="model-res">
-              <p class="model-reply">
-                {{
-                  message.taskId
-                    ? `视频任务：${getStatusText(message.status)}`
-                    : message.mode === 'agent'
-                      ? '创作沟通与建议见下方 Agent 卡片。'
-                      : '已保存创作需求，尚未取得视频任务。'
-                }}
-              </p>
+              <div class="assistant-heading">
+                <span class="assistant-avatar">✦</span>
+                <span class="assistant-name">创作助手</span>
+                <p class="model-reply">
+                  {{
+                    message.taskId
+                      ? `视频任务：${getStatusText(message.status)}`
+                      : message.mode === "agent"
+                        ? "Agent"
+                        : "已保存创作需求，尚未取得视频任务。"
+                  }}
+                </p>
+              </div>
 
               <!-- 规划与视频结果分别展示；有视频后也保留规划记录。 -->
-              <div
-                v-if="message.mode === 'agent'"
-                class="agent-plan"
-              >
+              <div v-if="message.mode === 'agent'" class="agent-plan">
                 <div class="agent-plan-title">Agent 规划沟通</div>
 
                 <p v-if="message.isReplying" class="agent-note">
-                  {{ message.replyDraft ? '正在接收回复并处理本轮请求……' : '正在理解需求并整理方案……' }}
+                  {{
+                    message.replyDraft
+                      ? "正在接收回复并处理本轮请求……"
+                      : "正在理解需求并整理方案……"
+                  }}
                 </p>
 
                 <!-- delta只更新草稿；收到done后用正式结果替换，不重复追加全文。 -->
                 <div
                   v-if="message.assistantContent !== null || message.replyDraft"
                   class="agent-reply-content"
-                >{{ message.assistantContent ?? message.replyDraft }}</div>
+                >
+                  {{ message.assistantContent ?? message.replyDraft }}
+                </div>
 
                 <!-- 工具终态说明与原创作方案分开；说明失败不影响已生成的视频。 -->
-                <p v-if="message.isSummarizingResult" class="agent-note">Agent 正在根据真实任务结果整理说明……</p>
-                <div v-if="message.resultSummary" class="agent-reply-content">{{ message.resultSummary }}</div>
-                <p v-if="message.resultSummaryError" class="agent-error">{{ message.resultSummaryError }}</p>
-                <p v-if="message.resultSummaryState === 'processing' && !message.isSummarizingResult" class="agent-note">
+                <p v-if="message.isSummarizingResult" class="agent-note">
+                  Agent 正在根据真实任务结果整理说明……
+                </p>
+                <div v-if="message.resultSummary" class="agent-reply-content">
+                  {{ message.resultSummary }}
+                </div>
+                <p v-if="message.resultSummaryError" class="agent-error">
+                  {{ message.resultSummaryError }}
+                </p>
+                <p
+                  v-if="
+                    message.resultSummaryState === 'processing' &&
+                    !message.isSummarizingResult
+                  "
+                  class="agent-note"
+                >
                   结果说明正在后端处理中，稍后重新打开此对话查看。
                 </p>
                 <!-- 历史读取不自动调用模型；离页后完成的任务可由用户主动请求说明。 -->
                 <button
-                  v-if="message.canSummarizeResult && message.taskId && isTerminalStatus(message.status) && message.resultSummaryState === 'idle'"
+                  v-if="
+                    message.canSummarizeResult &&
+                    message.taskId &&
+                    isTerminalStatus(message.status) &&
+                    message.resultSummaryState === 'idle'
+                  "
                   type="button"
                   :disabled="isPageBusy"
                   @click="summarizeAgentResult(message)"
-                >让 Agent 总结结果</button>
+                >
+                  让 Agent 总结结果
+                </button>
 
                 <!-- 沟通文案和真正的视频描述分开，确认时可以核对执行内容。 -->
                 <div
-                  v-if="message.generationPrompt && message.generationPrompt !== message.assistantContent"
+                  v-if="
+                    message.generationPrompt &&
+                    message.generationPrompt !== message.assistantContent
+                  "
                   class="agent-reply-content"
-                >{{ message.generationPrompt }}</div>
+                >
+                  {{ message.generationPrompt }}
+                </div>
 
                 <!-- 发生错误时，片段和错误提示同时保留。 -->
                 <div v-if="message.replyError" class="agent-error">
                   {{ message.replyError }}
                 </div>
-                <p v-if="message.replyError && message.replyDraft && message.assistantContent === null" class="agent-note">
+                <p
+                  v-if="
+                    message.replyError &&
+                    message.replyDraft &&
+                    message.assistantContent === null
+                  "
+                  class="agent-note"
+                >
                   上方为尚未确认完成的回复片段，不代表生成已执行。请重新读取本轮结果。
                 </p>
 
@@ -96,10 +164,10 @@
                 >
                   {{
                     message.isReplying
-                      ? '等待回复中……'
+                      ? "等待回复中……"
                       : message.replyError
-                        ? '重试本轮回复'
-                        : '请求本轮回复'
+                        ? "重试本轮回复"
+                        : "请求本轮回复"
                   }}
                 </button>
 
@@ -107,16 +175,22 @@
                   v-if="message.assistantContent !== null"
                   class="agent-note agent-followup-hint"
                 >
-                  {{ message.taskId ? '任务已提交，下方显示实际生成状态。'
-                    : message.executionState === 'unconfirmed' ? '提交结果待确认，系统不会重复生成。'
-                    : message.generationPrompt ? '方案尚未执行，可以继续修改，或确认生成。'
-                    : '可以在下方继续沟通；需要生成时请明确说明。' }}
+                  {{
+                    message.taskId
+                      ? "任务已提交，下方显示实际生成状态。"
+                      : message.executionState === "unconfirmed"
+                        ? "提交结果待确认，系统不会重复生成。"
+                        : message.generationPrompt
+                          ? "方案尚未执行，可以继续修改，或确认生成。"
+                          : "可以在下方继续沟通；需要生成时请明确说明。"
+                  }}
                 </p>
                 <!-- 有经后端校验的生成提议才显示按钮，普通追问不显示。 -->
                 <button
                   v-if="
                     message.generationPrompt &&
-                    (message.action === 'prepare_video' || message.action === 'generate_video') &&
+                    (message.action === 'prepare_video' ||
+                      message.action === 'generate_video') &&
                     message.executionState === 'idle' &&
                     message.turnId === latestAgentTurnId &&
                     !message.taskId
@@ -127,7 +201,7 @@
                 >
                   {{
                     message.isCreatingTask
-                      ? '正在提交……'
+                      ? "正在提交……"
                       : `按此描述生成 · 5秒 · ${message.ratio}`
                   }}
                 </button>
@@ -136,22 +210,53 @@
                   {{ message.requestError }}
                 </p>
               </div>
-               <!-- 后续放视频生成任务和生成结果 -->
-               <div  v-if="message.taskId && message.status !== null" class="generation-result">
+              <!-- 后续放视频生成任务和生成结果 -->
+              <div
+                v-if="message.taskId && message.status !== null"
+                class="generation-result"
+              >
+                <p
+                  v-if="videoTasks.tasks[message.taskId]?.queryError"
+                  class="agent-error"
+                >
+                  任务查询已暂停：{{ videoTasks.tasks[message.taskId]!.queryError
+                  }}。
+                  <button
+                    type="button"
+                    @click="videoTasks.refresh(message.taskId)"
+                  >
+                    重新查询
+                  </button>
+                </p>
                 <div class="task-header">
-                  <span>视频生成任务</span>
-                  <span class="task-status">{{getStatusText(message.status)}}</span>
+                  <span>{{
+                    message.status === "succeeded" ? "生成结果" : "视频生成"
+                  }}</span>
+                  <span class="task-status" :class="'is-' + message.status">{{
+                    getStatusText(message.status)
+                  }}</span>
                 </div>
-                <div class="video-placeholder"
-                :class="getRatioClass(message.ratio)">
-                  <span v-if="message.status==='queued'">任务排队中，请稍候...</span>
-                  <span v-else-if="message.status==='running'">视频正在生成，请稍候...</span>
-                  <video 
-                    v-else-if="message.status==='succeeded'" 
-                    :src="message.videoUrl || '/mock/demo-video.mp4'"
+                <div
+                  class="video-placeholder"
+                  :class="getRatioClass(message.ratio)"
+                >
+                  <span v-if="message.status === 'queued'"
+                    >任务排队中，请稍候...</span
+                  >
+                  <span v-else-if="message.status === 'running'"
+                    >视频正在生成，请稍候...</span
+                  >
+                  <video
+                    v-else-if="
+                      message.status === 'succeeded' && message.videoUrl
+                    "
+                    :src="message.videoUrl"
                     class="generated-video"
                     controls
                   ></video>
+                  <span v-else-if="message.status === 'succeeded'"
+                    >视频已生成，暂未取得视频地址，请检查任务查询状态。</span
+                  >
                   <span
                     v-else-if="message.status === 'failed'"
                     class="failed-message"
@@ -161,10 +266,17 @@
                   <span v-else>已取消生成</span>
                 </div>
                 <div class="task-footer">
-                  <span>{{ message.ratio }} · {{message.duration===null?'读取中':`${message.duration}秒`}}</span>
+                  <span
+                    >{{ message.ratio }} ·
+                    {{
+                      message.duration === null
+                        ? "读取中"
+                        : `${message.duration}秒`
+                    }}</span
+                  >
                   <!-- 情况一：任务在执行，显示取消生成按钮 -->
-                  <button 
-                    v-if="message.status==='queued' &&message.taskId" 
+                  <button
+                    v-if="message.status === 'queued' && message.taskId"
                     type="button"
                     @click="cancelTask(message.turnId)"
                   >
@@ -172,7 +284,9 @@
                   </button>
                   <!-- 情况二：任务生成失败，显示重新生成按钮 -->
                   <button
-                    v-if="message.status === 'failed'&& message.mode === 'video'"
+                    v-if="
+                      message.status === 'failed' && message.mode === 'video'
+                    "
                     type="button"
                     @click="retryTask(message.turnId)"
                   >
@@ -184,7 +298,8 @@
                     class="task-actions"
                   >
                     <button
-                      type="button" v-if="message.mode === 'video'"
+                      type="button"
+                      v-if="message.mode === 'video'"
                       @click="retryTask(message.turnId)"
                     >
                       重新生成
@@ -199,39 +314,45 @@
                     </button>
                   </div>
                   <button
-                    v-if="message.status==='succeeded'||
-                    message.status==='failed'||
-                    message.status==='cancelled'"
+                    v-if="
+                      message.status === 'succeeded' ||
+                      message.status === 'failed' ||
+                      message.status === 'cancelled'
+                    "
                     class="delete-button"
                     type="button"
                     @click="handleDeleteTurn(message.turnId)"
-                    >
+                  >
                     删除本轮
-                    </button>
+                  </button>
                 </div>
-               </div>
+              </div>
             </div>
           </div>
         </div>
       </section>
       <div class="inputComposer-area">
-        <InputComposer :disabled="isPageBusy" @submit="handleSubmit"></InputComposer>
+        <InputComposer
+          compact
+          :disabled="isPageBusy"
+          @submit="handleSubmit"
+        ></InputComposer>
+        <p class="composer-shortcut">Enter 发送 · Shift + Enter 换行</p>
       </div>
-
     </main>
   </div>
-  
 </template>
 
 <script setup lang="ts">
-import { ref,onBeforeUnmount,nextTick,onMounted ,computed} from 'vue';
+import { ref,onBeforeUnmount,nextTick,onMounted,computed,watch} from 'vue';
 import AppSidebar from '@/components/AppSidebar.vue';
 import CreationHistoryPanel from '@/components/CreationHistoryPanel.vue';
 import InputComposer from '@/components/InputComposer.vue';
 import { useCreationDraftStore } from '@/stores/creationDraft';
-import { useRouter } from 'vue-router';
+import { useRouter, useRoute, onBeforeRouteUpdate } from 'vue-router';
 import { useCreationHistoryStore } from '@/stores/creationHistory';
-import { createVideoTask,getVideoTask,cancelVideoTask } from '@/shared/api/videoTasks';
+import { createVideoTask,cancelVideoTask } from '@/shared/api/videoTasks';
+import { useVideoTasksStore } from '@/stores/videoTasks';
 import {
   createConversation,
   addConversationTurn,
@@ -305,11 +426,14 @@ type AgentDraft={
 }
 
 const router=useRouter()
+const route=useRoute()
+const videoTasks=useVideoTasksStore()
 const creationDraftStore=useCreationDraftStore()
 const creationHistoryStore = useCreationHistoryStore()
 const userMessages=ref<userMessage[]>([])
 // 保存当前浏览器读取连接的控制器，离开页面时释放。
 let replyController: AbortController | null = null
+let pageActive = true // 历史读取可能晚于离页；只控制页面归属，不控制后台视频任务。
 const isSubmitting = ref(false)
 const isLoadingHistory = ref(true)
 
@@ -337,21 +461,14 @@ const latestAgentTurnId = computed(() => {
 // 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
 const generationArea=ref<HTMLElement | null>(null)
 const mockTimerIds: number[] = []
-// 真实后端任务查询使用
-const pollingTimerIds:number[]=[]
-
-function clearPollingTimers(){
-  pollingTimerIds.forEach((timerId)=>{
-    window.clearTimeout(timerId)
-  })
-  pollingTimerIds.length=0
-}
+// 只记录当前页面主动发起、允许终态说明的任务；离页后不自动调用模型。
+const summarizeTaskIds = new Set<string>()
 
 // 回到历史对话时只恢复已有任务的查询，不重发模型请求或创建视频。
 function resumeVisibleVideoTasks() {
   for (const message of userMessages.value) {
-    if (message.taskId && (message.status === 'queued' || message.status === 'running')) {
-      void pollVideoTask(message.taskId)
+    if (message.taskId && (message.status === 'queued' || message.status === 'running' || videoTasks.tasks[message.taskId])) {
+      void trackVideoTask(message, creationHistoryStore.activeConversationId!)
     }
   }
 }
@@ -389,6 +506,7 @@ async function cancelTask(turnId: string) {
     )
 
     // 后端和数据库确认取消成功后，再更新页面
+    videoTasks.acceptCancellation(message.taskId)
     message.status = cancelledTask.status
   } catch (error) {
     console.error('取消视频任务失败', error)
@@ -405,6 +523,7 @@ async function cancelTask(turnId: string) {
 async function retryTask(turnId:string){
   const message=userMessages.value.find((item)=>item.turnId===turnId)
   if(!message) return
+  const conversationId = creationHistoryStore.activeConversationId!
   if(message.status === 'queued' || message.status === 'running'){//任务在进行中，直接退出
     return
   }
@@ -424,7 +543,7 @@ async function retryTask(turnId:string){
     // 使用新任务的 ID 替换旧任务 ID
     message.taskId = task.taskId
     message.status = task.status
-    await pollVideoTask(task.taskId)
+    await trackVideoTask(message, conversationId)
 
   }catch(error) {
     message.status = 'failed'
@@ -457,52 +576,25 @@ function getRatioClass(ratio: VideoRatio) {
   return 'ratio-landscape'
 }
 
-// 单次查询函数
-async function pollVideoTask(taskId:string, summarizeWhenDone = false) {
-  //message 不是副本，而是 直接指向 userMessages 数组里的那个对象。
-  let message = userMessages.value.find(
-    (item) => item.taskId === taskId,
-  )
-  // 消息不存在或者已经取消，就不要发送请求
-  if(!message||message.status==='cancelled'){
-    return
-  }
-  try{
-    const task = await getVideoTask(taskId)
-    // 请求期间，用户可能已经取消任务,如果不再次检查，晚到的响应就会把“已取消”重新改成“已完成”。
-    message = userMessages.value.find(
-      (item) => item.taskId === taskId,
-    )
-    if (!message || message.status === 'cancelled') {
-      return
-    }
-    message.status = task.status
-    if(task.assetId){
-        message.videoUrl =`/api/assets/${encodeURIComponent(task.assetId)}/file`
-    }else{
-        message.videoUrl = task.videoUrl || ''
-    }
-  
-    message.duration = task.duration || null//修改 message.duration 会触发响应式更新
-     // 只有未结束状态才继续查询
-    if (
-      task.status === 'queued' ||
-      task.status === 'running'
-    ) {
-      const timerId = window.setTimeout(() => {
-        void pollVideoTask(taskId, summarizeWhenDone)
-      }, 3000)
-
-      pollingTimerIds.push(timerId)
-    } else if (summarizeWhenDone && message.mode === 'agent' && message.canSummarizeResult) {
-      // 只有本次主动生成的任务链自动总结。恢复历史只查状态，不隐式调用模型。
-      await summarizeAgentResult(message)
-    }
-  }catch(error){
-    console.log('查询视频任务失败',error)
-  }
-  
+// 生成响应/历史只注册已有任务；真正的GET和3秒查询循环全部属于应用Store。
+function trackVideoTask(message: userMessage, conversationId: string, summarizeWhenDone = false) {
+  if (summarizeWhenDone) summarizeTaskIds.add(message.taskId!)
+  return videoTasks.track({ taskId: message.taskId!, conversationId, turnId: message.turnId,
+    prompt: message.content, status: message.status!, videoUrl: message.videoUrl, duration: message.duration })
 }
+
+watch(() => userMessages.value.map(message => message.taskId ? videoTasks.tasks[message.taskId] : undefined), () => {
+  // 只投影当前对话；其他对话的后台更新不会写进这组消息。
+  for (const message of userMessages.value) {
+    const task = message.taskId ? videoTasks.tasks[message.taskId] : undefined
+    if (!task) continue
+    message.status = task.status
+    message.videoUrl = task.videoUrl
+    message.duration = task.duration
+    if (isTerminalStatus(task.status) && summarizeTaskIds.delete(task.taskId) && message.mode === 'agent' && message.canSummarizeResult)
+      void summarizeAgentResult(message)
+  }
+}, { deep: true })
 
 function isTerminalStatus(status: taskStatus | null) {
   return status === 'succeeded' || status === 'failed' || status === 'cancelled'
@@ -584,7 +676,7 @@ async function requestAgentReply(turnId: string) {
     if (controller.signal.aborted) return
 
     // 只有收到 done，await 才取得最终结果。
-    await applyAgentReply(message, reply)
+    await applyAgentReply(message, reply, conversationId)
   } catch (error) {
     // 主动离开页面不显示“生成失败”。
     if (controller.signal.aborted) return
@@ -605,7 +697,7 @@ async function requestAgentReply(turnId: string) {
 }
 
 // 即时回复、主动确认共用结果映射；这里仅展示/查询任务，不创建付费任务。
-async function applyAgentReply(message: userMessage, reply: ConversationReply) {
+async function applyAgentReply(message: userMessage, reply: ConversationReply, conversationId: string) {
   message.assistantContent = reply.assistantContent
   message.generationPrompt = reply.generationPrompt
   message.action = reply.action
@@ -620,7 +712,7 @@ async function applyAgentReply(message: userMessage, reply: ConversationReply) {
   if (reply.task) {
     message.taskId = reply.task.taskId
     message.status = reply.task.status
-    await pollVideoTask(reply.task.taskId, true)
+    await trackVideoTask(message, conversationId, true)
   }
 }
 
@@ -654,7 +746,7 @@ async function generateFromAgent(turnId: string) {
   try {
     // 方案确认走后端统一授权/去重入口，不能直接调用通用视频创建接口。
     const reply = await confirmAgentGeneration(conversationId, message.turnId)
-    await applyAgentReply(message, reply)
+    await applyAgentReply(message, reply, conversationId)
   } catch (error) {
     const reason =
       error instanceof Error ? error.message : '提交失败'
@@ -674,6 +766,7 @@ async function handleSubmit(data: submitData) {
   isSubmitting.value = true
 
   let newMessage: userMessage | null = null
+  let conversationId = creationHistoryStore.activeConversationId
 
   try {
     let turnId = ''
@@ -685,11 +778,11 @@ async function handleSubmit(data: submitData) {
       generationConsent: data.mode === 'agent' ? 'single_video_5s' as const : undefined,
     }
 
-    if (creationHistoryStore.activeConversationId) {
+    if (conversationId) {
       // 场景：当前已经打开了一条对话
       // 只需要在该对话中增加一个新轮次
       const newTurn = await addConversationTurn(
-        creationHistoryStore.activeConversationId,
+        conversationId,
         conversationInput,
       )
 
@@ -712,13 +805,13 @@ async function handleSubmit(data: submitData) {
       }
 
       turnId = firstTurn.id
+      conversationId = newConversation.id
 
       // 重新读取左侧历史列表，让新对话马上显示出来
       await creationHistoryStore.loadConversations()
 
       // 将刚创建的数据库对话设置为当前对话
-      creationHistoryStore.activeConversationId =
-        newConversation.id
+      if (pageActive) creationHistoryStore.activeConversationId = newConversation.id
     }
 
     // 先把本轮用户消息显示到页面中
@@ -771,10 +864,10 @@ async function handleSubmit(data: submitData) {
       newMessage.taskId = task.taskId
       newMessage.status = task.status
 
-      await pollVideoTask(task.taskId)
+      await trackVideoTask(newMessage, conversationId)
     }
 
-    if (data.mode === 'agent') {
+    if (data.mode === 'agent' && pageActive) {
       await requestAgentReply(turnId)
     }
 
@@ -820,8 +913,13 @@ async function handleDeleteTurn(turnId:string){
   }
   try{
     await deleteConversationTurn(conversationId,turnId)
+    videoTasks.forgetTurn(conversationId, turnId)
+    if (!pageActive || creationHistoryStore.activeConversationId !== conversationId) return
     // 删除成功后重新查询数据库
-    userMessages.value=await creationHistoryStore.loadConversation(conversationId)
+    const messages = await creationHistoryStore.loadConversation(conversationId)
+    if (!pageActive || creationHistoryStore.activeConversationId !== conversationId) return
+    userMessages.value = messages
+    resumeVisibleVideoTasks()
   }catch(error){
     console.error('删除创作内容失败', error)
     window.alert(
@@ -839,6 +937,7 @@ function startNewChat(){
   }
   // 表示接下来要创建一条新对话
   creationHistoryStore.startNewConversation()
+  void router.push({ name: 'create' })
   // 清空页面显示
   userMessages.value = []
 
@@ -848,7 +947,20 @@ function startNewChat(){
   })
 
   mockTimerIds.length = 0
-  clearPollingTimers()
+  summarizeTaskIds.clear()
+}
+
+function selectConversation(id: string) {
+  if (isPageBusy.value) {
+    window.alert('请等待当前请求完成')
+    return
+  }
+  // 点击当前对话不会改变URL，也就不会触发下方watch；这里直接清除它的标记。
+  if (id === creationHistoryStore.activeConversationId) {
+    videoTasks.markConversationRead(id)
+  } else {
+    void router.push({ name: 'create', query: { conversationId: id } })
+  }
 }
 
 async function selectChat(id: string) {
@@ -858,13 +970,17 @@ async function selectChat(id: string) {
   }
 
   isLoadingHistory.value = true
-  clearPollingTimers()
+  summarizeTaskIds.clear()
 
   try {
-    userMessages.value =
-      await creationHistoryStore.loadConversation(id)
+    const messages = await creationHistoryStore.loadConversation(id)
+    if (!pageActive) return
+    creationHistoryStore.activeConversationId = id
+    userMessages.value = messages
     resumeVisibleVideoTasks()
+    videoTasks.markConversationRead(id)
   } catch (error) {
+    if (!pageActive) return
     window.alert(
       error instanceof Error
         ? error.message
@@ -879,16 +995,21 @@ async function selectChat(id: string) {
 onMounted(async () => {
   try {
     await creationHistoryStore.loadConversations()
+    if (!pageActive) return
 
-    const conversationId =
-      creationHistoryStore.activeConversationId
+    const conversationId = typeof route.query.conversationId === 'string'
+      ? route.query.conversationId : creationHistoryStore.activeConversationId
 
     if (conversationId) {
-      userMessages.value =
-        await creationHistoryStore.loadConversation(conversationId)
+      const messages = await creationHistoryStore.loadConversation(conversationId)
+      if (!pageActive) return
+      creationHistoryStore.activeConversationId = conversationId
+      userMessages.value = messages
       resumeVisibleVideoTasks()
+      videoTasks.markConversationRead(conversationId)
     }
   } catch (error) {
+    if (!pageActive) return
     window.alert(
       error instanceof Error
         ? error.message
@@ -901,6 +1022,8 @@ onMounted(async () => {
   }
 
   // 历史读取完成后，再处理从首页带过来的输入。
+  // 从历史地址进入只恢复对话，不消费首页遗留输入或隐式发起模型请求。
+  if (typeof route.query.conversationId === 'string') return
   const draft = creationDraftStore.takeDraft()
 
   if (draft) {
@@ -909,230 +1032,430 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(()=>{
+  pageActive = false
     // 释放浏览器接收连接，后端仍继续生成和保存。
   replyController?.abort()
   mockTimerIds.forEach((timerId) => {
     window.clearTimeout(timerId)
   })
-  clearPollingTimers()
+  summarizeTaskIds.clear()
+})
+
+// 对话选择使用URL入口；忙碌时保留原对话，不提前清除其他对话的完成标记。
+onBeforeRouteUpdate(to => {
+  if (isPageBusy.value && to.query.conversationId !== route.query.conversationId) {
+    window.alert('请等待当前请求完成')
+    return false
+  }
+})
+watch(() => route.query.conversationId, id => {
+  if (typeof id === 'string' && id !== creationHistoryStore.activeConversationId) void selectChat(id)
+})
+watch([() => route.query.turnId, userMessages], async ([id]) => {
+  if (typeof id !== 'string') return
+  await nextTick()
+  document.getElementById('turn-' + id)?.scrollIntoView({ block: 'center' })
 })
 
 </script>
 
 <style scoped>
-.create-page{
+.is-target-turn {
+  outline: 1px solid #b9e4f2;
+  outline-offset: 8px;
+  border-radius: 16px;
+}
+.create-page {
   display: flex;
-  min-height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
-.create-content{
+.create-content {
   display: flex;
-  flex-direction: column;
   flex: 1;
+  flex-direction: column;
   min-width: 0;
-  background: #f7f8fa;
-  height: 100vh;
-}
-.generation-area{
-  flex:1;
   min-height: 0;
-  overflow-y: auto;/**当内容高度超过容器高度时，自动显示垂直滚动条 */
+  background: #f7f9fc;
 }
-.generation-stream{
+.create-header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  min-height: 76px;
+  padding: 18px 36px;
+  border-bottom: 1px solid #e9edf3;
+  background: #ffffffb8;
+}
+.create-header > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.create-header h1 {
+  margin: 0;
+  color: #233248;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.create-header span {
+  color: #8a96a7;
+  font-size: 12px;
+}
+.workspace-label {
+  padding: 6px 10px;
+  border: 1px solid #e5edf3;
+  border-radius: 7px;
+  white-space: nowrap;
+}
+.generation-area {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #d1dbe5 transparent;
+}
+.generation-stream {
   width: 100%;
-  max-width: 1010px;
+  max-width: 920px;
   min-height: 100%;
   margin: 0 auto;
-  padding: 32px 0 20px;
+  padding: 28px 32px 24px;
 }
-.inputComposer-area{
-  width: 100%;
-  max-width: 1010px;
-  margin: 0 auto;
-  padding-bottom: 20px;
-  flex-shrink: 0;/* 用于控制元素在空间不足时是否缩小。*/
-}
-.user-message-row{
+.creation-empty {
   display: flex;
-  justify-content: flex-end;
-  margin-bottom: 20px;
-}
-.user-message-content{
-  display: flex;
+  min-height: 100%;
   flex-direction: column;
-  max-width: 70%;
-  align-items: flex-end;
-
-}
-.user-message-image{
-  margin-right: 12px;
-  width: 50px;
-  height: 50px;
-  /* border-radius: 12px;  */
-  object-fit: cover;/*保持比例，无空白，可能裁剪，确保用户上传的图片在聊天窗口中显示整齐，不会变形或撑破布局。*/
-}
-.user-message-text{
-  padding: 12px 16px;
-  color: #1f2329;
-  font-size: 16px;
-  line-height: 1.6;
-  background: #eef0f3;
-  border-radius: 13px;
-}
-.conversation{
-  margin-bottom: 36px;
-}
-.model-res{
-  width: 75%;
-}
-.model-reply{
-  font-size: 16px;
-  line-height: 1.7;
-  margin: 0;
-}
-.agent-plan{
-  margin-top: 16px;
-  padding: 16px 18px;
-  background: rgb(255, 255, 255);
-  border: 1px solid #e5e7eb;
-  border-radius: 12px;
-}
-.agent-plan-title{
-  margin-bottom: 12px;
-  font-size: 14px;
-  font-weight: 600;
-}
-.agent-plan ol{
-  padding-left: 20px;
-  margin: 0;
-}
-.agent-plan li{
-  margin-bottom: 8px;
-  color: #5f6672;
-  font-size: 14px;
-}
-.generation-result{
-  margin-top: 16px;
-  overflow: hidden;
-  background: white;
-  border: 1px solid #e5e7eb;
-  border-radius: 12px;
-}
-.task-header{
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 14px 16px;
-  font-size: 14px;
-}
-.task-header > span:first-child{
-  font-weight: 600;
-}
-.task-status{
-  color: #078ec8;
-}
-.video-placeholder{
-  display: flex;
-  max-width: 100%;
-  /* height: 240px; */
-  /* aspect-ratio: 16/9;*用于定义元素的宽高比。 */
   align-items: center;
   justify-content: center;
-  color: #667085;
+  padding: 90px 16px;
+  text-align: center;
+}
+.empty-spark {
+  display: grid;
+  width: 56px;
+  height: 56px;
+  place-items: center;
+  color: #16a7d0;
+  font-size: 32px;
+  background: #e8f7fd;
+  border: 1px solid #d4eef8;
+  border-radius: 18px;
+}
+.creation-empty h2 {
+  margin: 24px 0 12px;
+  color: #233248;
+  font-size: 25px;
+  font-weight: 600;
+}
+.creation-empty p {
+  margin: 0;
+  color: #8a96a7;
   font-size: 14px;
-  background-color: #eaf6fc;
+  line-height: 1.8;
+}
+/* 输入区参与纵向布局，不浮盖在视频上；只有对话内容独立滚动。 */
+.inputComposer-area {
+  width: 100%;
+  max-width: 920px;
   margin: 0 auto;
+  padding: 10px 32px 12px;
+  flex-shrink: 0;
 }
-.ratio-landscape {
-  width: 100%;
-  aspect-ratio: 16 / 9;
+.composer-shortcut {
+  margin: 8px 0 0;
+  color: #9ba7b6;
+  text-align: center;
+  font-size: 10px;
 }
-
-.ratio-square {
-  width: 400px;
-  aspect-ratio: 1 / 1;
+.conversation {
+  margin-bottom: 36px;
 }
-
-.ratio-portrait {
-  width: 225px;
-  aspect-ratio: 9 / 16;
+.conversation:last-child {
+  margin-bottom: 0;
 }
-.task-footer{
+.user-message-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 16px;
-  color: #727d89;
-  font-size: 13px;
+  justify-content: flex-end;
+  margin-bottom: 24px;
 }
-.task-footer button{
-  padding: 3px 4px;
-  color: #4b5563;
-  background: white;
-  border: 1px solid #dcdfe5;
-  border-radius: 3px;
-}
-.generated-video{
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-.failed-message {
-  color: #d92d20;
-}
-.task-actions{
-  display: flex;
-  gap: 8px;
-}
-.task-footer .edit-button{
-  color: white;
-  background-color: var(--color-primary);
-  border-color: var(--color-primary);
-}
-.delete-button {
-  color: #e5484d;
-}
-.agent-note {
-  margin: 0 0 12px;
-  color: #727d89;
-  font-size: 13px;
-}
-
-.agent-field {
+.user-message-content {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin-bottom: 12px;
+  max-width: 75%;
+  align-items: flex-end;
+  gap: 8px;
+}
+.user-message-image {
+  width: 64px;
+  height: 64px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+.user-message-text {
+  padding: 12px 18px;
+  color: #28475b;
   font-size: 14px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: #e8f4fb;
+  border: 1px solid #deedf6;
+  border-radius: 16px 16px 4px 16px;
 }
-
-.agent-field textarea,
-.agent-field select {
-  padding: 8px 10px;
-  border: 1px solid #dcdfe5;
-  border-radius: 6px;
-  font: inherit;
+.model-res {
+  width: 100%;
 }
-
-.agent-field textarea {
-  resize: vertical;
+.assistant-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  margin-bottom: 12px;
+}
+.assistant-avatar {
+  display: grid;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  color: #119dc7;
+  background: #e5f5fc;
+  border: 1px solid #d6edf7;
+  border-radius: 9px;
+  font-size: 18px;
+}
+.assistant-name {
+  color: #34475f;
+  font-size: 13px;
+  font-weight: 600;
+}
+.model-reply {
+  margin: 0;
+  padding-left: 3px;
+  color: #8a97a7;
+  font-size: 11px;
+  line-height: 1.6;
+}
+.agent-plan {
+  padding: 20px 22px;
+  background: white;
+  border: 1px solid #e4eaf1;
+  border-radius: 16px;
+  box-shadow: 0 2px 6px rgb(31 51 73 / 2%);
+}
+.agent-plan-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  color: #3e526a;
+  font-size: 12px;
+  font-weight: 600;
+}
+.agent-plan-title::before {
+  width: 4px;
+  height: 12px;
+  content: "";
+  background: #55bfdc;
+  border-radius: 2px;
 }
 .agent-reply-content {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
-  line-height: 1.8;
-  color: #1f2329;
+  line-height: 1.9;
+  color: #40516a;
 }
-
-.agent-error {
-  margin-bottom: 12px;
-  color: #d92d20;
-  white-space: pre-wrap;
+.agent-note {
+  margin: 0 0 12px;
+  color: #8b98a8;
+  font-size: 12px;
+  line-height: 1.7;
 }
-
 .agent-followup-hint {
-  margin-top: 12px;
-  margin-bottom: 0;
+  margin: 16px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid #edf1f5;
+}
+.agent-error {
+  margin: 12px 0;
+  color: #c65151;
+  font-size: 13px;
+  white-space: pre-wrap;
+  line-height: 1.7;
+}
+.agent-plan button,
+.agent-error button {
+  margin-top: 10px;
+  padding: 9px 14px;
+  color: #168daf;
+  background: #eff9fd;
+  border: 1px solid #cdeaf5;
+  border-radius: 8px;
+  font-size: 12px;
+}
+/* 横屏保持适中的结果卡宽度，竖屏/方形卡片单独收窄，不强行拉成横屏。 */
+.generation-result {
+  width: min(100%, 720px);
+  margin-top: 18px;
+  padding: 0 10px;
+  overflow: hidden;
+  background: white;
+  border: 1px solid #e1e8f0;
+  border-radius: 16px;
+  box-shadow: 0 4px 16px rgb(31 51 73 / 3%);
+}
+.generation-result:has(.ratio-square) {
+  width: min(100%, 440px);
+}
+.generation-result:has(.ratio-portrait) {
+  width: min(100%, 280px);
+}
+.task-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 6px;
+  color: #3b4d63;
+  font-size: 13px;
+}
+.task-header > span:first-child {
+  font-weight: 600;
+}
+.task-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  color: #208cab;
+  background: #edf8fc;
+  border-radius: 6px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.task-status::before {
+  width: 5px;
+  height: 5px;
+  content: "";
+  background: currentColor;
+  border-radius: 50%;
+}
+.task-status.is-succeeded {
+  color: #27916b;
+  background: #edf8f2;
+}
+.task-status.is-failed {
+  color: #c65d5d;
+  background: #fff2f1;
+}
+.task-status.is-cancelled {
+  color: #8c96a3;
+  background: #f0f3f6;
+}
+.video-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  margin: 0 auto;
+  padding: 0;
+  overflow: hidden;
+  color: #7b90a7;
+  font-size: 13px;
+  text-align: center;
+  background: #edf3f8;
+  border-radius: 10px;
+}
+.video-placeholder > span {
+  padding: 24px;
+  line-height: 1.8;
+}
+.ratio-landscape {
+  aspect-ratio: 16 / 9;
+}
+.ratio-square {
+  aspect-ratio: 1 / 1;
+}
+.ratio-portrait {
+  aspect-ratio: 9 / 16;
+}
+.generated-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #111;
+}
+.failed-message {
+  color: #c65d5d;
+}
+.task-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 6px 14px;
+  color: #8a97a7;
+  font-size: 11px;
+}
+.task-footer > span {
+  margin-right: auto;
+}
+.task-actions {
+  display: flex;
+  gap: 8px;
+}
+.task-footer button {
+  padding: 7px 10px;
+  color: #61758b;
+  background: #f7f9fb;
+  border: 1px solid #e5ebf1;
+  border-radius: 7px;
+  font-size: 12px;
+  transition: background-color 150ms ease;
+}
+.task-footer button:hover {
+  background: #edf3f7;
+}
+.task-footer .edit-button {
+  color: white;
+  background: #14a5cf;
+  border-color: #14a5cf;
+}
+.task-footer .edit-button:hover {
+  background: #1094bc;
+}
+.task-footer .delete-button {
+  color: #9aa5b2;
+  background: transparent;
+  border-color: transparent;
+}
+.task-footer .delete-button:hover {
+  color: #c65d5d;
+  background: #fff4f3;
+}
+.create-content button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+@media (max-width: 1360px) {
+  .create-header {
+    min-height: 66px;
+    padding: 16px 24px;
+  }
+  .generation-stream {
+    padding: 24px 24px 20px;
+  }
+  .inputComposer-area {
+    padding: 8px 24px 10px;
+  }
+  .create-header > div > span {
+    display: none;
+  }
 }
 </style>

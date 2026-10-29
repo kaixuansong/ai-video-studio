@@ -33,6 +33,18 @@ beforeEach(() => {
 });
 
 describe('独立编辑项目', () => {
+  it.each([0, .35, 1])('原视频片段音量%j在创建/版本保存中完整保留', async volume => {
+    const body = input(); const snapshot = { ...body.snapshot, clips: [{ ...body.snapshot.clips[0]!, volume }] };
+    await service.create({ ...body, snapshot });
+    expect(db.editorProject.create).toHaveBeenCalledWith({ data: { ...body, snapshot } });
+    db.editorProject.updateMany.mockResolvedValue({ count: 1 });
+    expect(await service.update('p-volume', { ...body, snapshot, version: 1 })).toEqual({ id: 'p-volume', version: 2, ...body, snapshot });
+  });
+  it.each([-1, 1.01, NaN, Infinity, null, '0.5'])('非法视频原声音量%j在HTTP入口阻断且不写入', async volume => {
+    const body = input();
+    await expect(service.create({ ...body, snapshot: { ...body.snapshot, clips: [{ ...body.snapshot.clips[0]!, volume }] } })).rejects.toThrow('无效');
+    expect(db.editorProject.create).not.toHaveBeenCalled(); expect(db.asset.findUnique).not.toHaveBeenCalled();
+  });
   const music = () => ({ assetId: 'music-1', name: '背景音乐', duration: 8, volume: .5 });
   const audioPieces = () => [{ ...music(), id: 'a1', start: 0, sourceStart: 1, sourceEnd: 3 },
     { ...music(), id: 'a2', start: 2, sourceStart: 5, sourceEnd: 8, volume: .2 }];

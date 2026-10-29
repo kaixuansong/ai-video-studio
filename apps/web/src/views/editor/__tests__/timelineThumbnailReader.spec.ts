@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFrameReader, type FrameReader, type FrameMetadata } from '@/shared/media/frameReader'
-import { readTimelineThumbnails } from '../timelineThumbnails'
+import { readTimelineThumbnails, readAssetThumbnail } from '../timelineThumbnails'
 
 vi.mock('@/shared/media/frameReader', () => ({ createFrameReader: vi.fn<typeof createFrameReader>() }))
 const metadata: FrameMetadata = { duration: 20, startTimestamp: .04, width: 1920, height: 1080, codec: 'avc' }
@@ -23,6 +23,25 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('时间线有限缩略图读取', () => {
+  it('封面只取开头约0.1秒一张，完成即释放reader', async () => {
+    expect(await readAssetThumbnail('a', new AbortController().signal)).toBe('data:image/jpeg;base64,thumbnail')
+    expect(reader.getSample).toHaveBeenCalledExactlyOnceWith(.1)
+    expect(reader.dispose).toHaveBeenCalledOnce()
+  })
+  it('封面和轨道共用队列，不能同时打开两个取帧reader', async () => {
+    let finish!: (value: FrameMetadata) => void
+    vi.mocked(reader.readMetadata).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const second = makeReader()
+    vi.mocked(createFrameReader).mockReturnValueOnce(reader).mockReturnValueOnce(second)
+    const cover = readAssetThumbnail('a', new AbortController().signal)
+    const frames = readTimelineThumbnails('b', 0, 2, new AbortController().signal)
+    await Promise.resolve()
+    expect(createFrameReader).toHaveBeenCalledOnce()
+    finish(metadata); await cover; await frames
+    expect(second.getSample).toHaveBeenCalledTimes(6)
+    expect(reader.dispose).toHaveBeenCalledOnce()
+    expect(second.dispose).toHaveBeenCalledOnce()
+  })
   it('六个源区间中点取帧，抵消reader的非零首帧偏移，每帧用完释放', async () => {
     const samples = Array.from({ length: 6 }, sample)
     samples.forEach(s => vi.mocked(reader.getSample).mockResolvedValueOnce(s))

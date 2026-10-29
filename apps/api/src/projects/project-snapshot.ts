@@ -12,6 +12,7 @@ export type ProjectSnapshot = {
     assetId: string;
     sourceStart: number;
     sourceEnd: number;
+    volume?: number;
   }[];
   selectedClipId: string | null;
   subtitles?: {
@@ -73,6 +74,7 @@ export function parseProjectInput(value: unknown) {
       c.sourceStart < 0 ||
       typeof c.sourceEnd !== 'number' ||
       !Number.isFinite(c.sourceEnd) ||
+      (c.volume !== undefined && (typeof c.volume !== 'number' || !Number.isFinite(c.volume) || c.volume < 0 || c.volume > 1)) ||
       c.sourceEnd > 3600 ||
       c.sourceEnd <= c.sourceStart ||
       (sourceDuration != null && c.sourceEnd > sourceDuration)
@@ -84,6 +86,8 @@ export function parseProjectInput(value: unknown) {
       assetId: c.assetId,
       sourceStart: c.sourceStart,
       sourceEnd: c.sourceEnd,
+      // 缺省保持旧JSON原样；有值时完整保存，0表示静音。
+      ...(c.volume !== undefined ? { volume: c.volume as number } : {}),
     };
   });
   if (

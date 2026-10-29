@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
 import { getAssetFileUrl } from '@/shared/api/assets'
+import { releaseMedia } from '@/shared/media/releaseMedia'
 import PreviewViewport from './PreviewViewport.vue'
 
 defineProps<{ assetId: string }>()
@@ -10,7 +11,14 @@ const currentTime = ref(0)
 const failed = ref(false)
 const videoElement = ref<HTMLVideoElement | null>(null)
 // 返回时间线或切换素材时，停止这份原素材，不让它在隐藏后继续播放声音。
-onBeforeUnmount(() => videoElement.value?.pause())
+onBeforeUnmount(() => {
+  if (videoElement.value) releaseMedia(videoElement.value)
+})
+
+function fail(event: Event) {
+  releaseMedia(event.currentTarget as HTMLVideoElement)
+  failed.value = true
+}
 
 function readMetadata(event: Event) {
   const video = event.currentTarget as HTMLVideoElement
@@ -22,7 +30,7 @@ function readMetadata(event: Event) {
 <template>
   <!-- 独立播放原素材，不把播放事件传给时间线，也不修改任何片段。 -->
   <div class="source-preview">
-    <p v-if="failed" class="source-preview-error">素材预览失败，请检查视频文件</p>
+    <p v-if="failed" class="source-preview-error">素材预览失败：读取或解码异常，请返回后重新选择素材</p>
     <PreviewViewport v-else :ratio="ratio">
       <video
         ref="videoElement"
@@ -32,7 +40,7 @@ function readMetadata(event: Event) {
         preload="metadata"
         @loadedmetadata="readMetadata"
         @timeupdate="currentTime = ($event.currentTarget as HTMLVideoElement).currentTime"
-        @error="failed = true"
+        @error="fail"
       ></video>
     </PreviewViewport>
     <p class="source-preview-time">

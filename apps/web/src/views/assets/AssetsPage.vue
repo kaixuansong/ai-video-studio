@@ -1,142 +1,196 @@
 <script setup lang="ts">
-import { onMounted,ref } from 'vue';
-import AppSidebar from '@/components/AppSidebar.vue';
-import {getAssetFileUrl, getAssetList, type AssetSummary} from '@/shared/api/assets'
+import { onMounted, ref } from 'vue'
+import AppSidebar from '@/components/AppSidebar.vue'
+import { getAssetFileUrl, getAssetList, type AssetSummary } from '@/shared/api/assets'
 
-const assets=ref<AssetSummary[]>([])
-const errorMessage=ref('')//失败原因
-const isLoading=ref(true)
-// 获得资产
-async function loadAssets(){
-  try{
-    assets.value=await getAssetList()
-  }catch(error){
-    // 如果 error 是 null 或字符串，这里会直接导致程序崩溃（白屏）
-    errorMessage.value=error instanceof Error?error.message:'读取资产失败'
-  }finally{
-    isLoading.value=false
+const assets = ref<AssetSummary[]>([])
+const errorMessage = ref('')
+const isLoading = ref(true)
+const mediaInfo = ref<Record<string, { width: number; height: number; duration: number }>>({})
+const failedAssets = ref<Record<string, boolean>>({})
+
+async function loadAssets() {
+  isLoading.value = true
+  errorMessage.value = ''
+  failedAssets.value = {}
+  try {
+    // 这里只改变资产库的展示范围，不删除音频，也不改变编辑器的音乐资产。
+    assets.value = (await getAssetList()).filter((asset) => asset.type === 'video')
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '读取资产失败'
+  } finally {
+    isLoading.value = false
   }
 }
 
-// async function getFiel(id:string){
-//   await getAssetFileUrl(id)
-// }
+function handleMetadata(assetId: string, event: Event) {
+  const video = event.currentTarget as HTMLVideoElement
+  // 上传资产没有持久化宽高/时长；展示以浏览器实际读到的媒体元数据为准。
+  mediaInfo.value[assetId] = {
+    width: video.videoWidth,
+    height: video.videoHeight,
+    duration: video.duration,
+  }
+}
 
+function describeVideo(asset: AssetSummary) {
+  if (failedAssets.value[asset.id]) return '文件不存在或暂时无法读取'
+  const info = mediaInfo.value[asset.id]
+  const size = info?.width && info.height ? `${info.width} × ${info.height}` : asset.ratio
+  const duration = info?.duration ?? asset.duration
+  return (
+    [size, duration && Number.isFinite(duration) ? `${duration.toFixed(2)} 秒` : null]
+      .filter(Boolean)
+      .join(' · ') || '正在读取视频信息'
+  )
+}
 
-onMounted(()=>{
-  void loadAssets()//不加await，要不然页面加载时可能会卡住，加void可以没有eslint警告
+onMounted(() => {
+  void loadAssets()
 })
-
 </script>
 
 <template>
   <div class="assets-layout">
-    <AppSidebar/>
+    <AppSidebar />
     <main class="assets-page">
       <header class="assets-header">
         <div>
           <h1>资产库</h1>
-          <p>管理你的资产</p>
+          <p>你的生成视频与上传素材</p>
         </div>
-        <span>{{ assets.length }}个资产</span>
+        <span class="asset-count">{{ assets.length }} 个视频</span>
       </header>
-<!-- 当首页还没有获得数据时，显示加载中 -->
-      <div v-if="isLoading" class="page-state">
-        正在读取资产
-      </div>
+
+      <div v-if="isLoading" class="page-state">正在读取资产</div>
       <div v-else-if="errorMessage" class="page-state">
         <p>{{ errorMessage }}</p>
-        <button @click="loadAssets" type="button">重新加载</button>
+        <button type="button" @click="loadAssets">重新加载</button>
       </div>
-      <div v-else-if="assets.length===0" class="page-state">
-        暂无资产
-      </div>
+      <div v-else-if="assets.length === 0" class="page-state">暂无视频资产</div>
 
       <div v-else class="asset-grid">
-        <article
-          v-for="asset in assets"
-          :key="asset.id"
-          class="asset-card"
-        >
-          <div class="asset-preview" :class="{ 'is-audio': asset.type === 'audio' }">
-            <video v-if="asset.type==='video'" :src="getAssetFileUrl(asset.id)" preload="metadata" controls ></video>
-            <audio v-else-if="asset.type==='audio'" :src="getAssetFileUrl(asset.id)" preload="metadata" controls></audio>
+        <article v-for="asset in assets" :key="asset.id" class="asset-card">
+          <div class="asset-preview">
+            <div v-if="failedAssets[asset.id]" class="asset-unavailable">视频暂不可用</div>
+            <video
+              v-else
+              :src="getAssetFileUrl(asset.id)"
+              preload="metadata"
+              controls
+              playsinline
+              @loadedmetadata="handleMetadata(asset.id, $event)"
+              @error="failedAssets[asset.id] = true"
+            ></video>
           </div>
           <div class="asset-info">
-            <div class="asset-name">{{ asset.name }}</div>
-          </div>
-          <div class="asset-meta">
-            <template v-if="asset.type==='audio'">音频 · {{ asset.duration === null ? '时长以实际播放为准' : asset.duration + '秒' }}</template>
-            <template v-else>
-            {{ asset.ratio||'未知比例' }}
-            ·
-            {{ asset.duration??0 }}秒
-            </template>
+            <div class="asset-name" :title="asset.name">{{ asset.name }}</div>
+            <div class="asset-meta">{{ describeVideo(asset) }}</div>
           </div>
         </article>
       </div>
     </main>
   </div>
-  
 </template>
 
 <style scoped>
-.assets-layout{
+.assets-layout {
   display: flex;
   min-height: 100vh;
 }
-.assets-page{
+.assets-page {
   flex: 1;
+  min-width: 0;
   padding: 32px;
   background: var(--color-bg-page);
 }
-.assets-header{
+.assets-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 24px;
+  gap: 16px;
+  margin-bottom: 28px;
 }
-.asset-grid{
-  display: grid;
-  grid-template-columns: repeat(3,1fr);
-  gap: 20px;
+.assets-header h1 {
+  margin: 0 0 10px;
+  font-size: 28px;
 }
-.asset-card{
-  overflow: hidden;
-  background: white;
-  border:1px solid var(--color-border);
-  border-radius: 12px;
+.assets-header p {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: 14px;
 }
-.asset-preview{
-  height: 220px;
-  background: #111;
-
-}
-.asset-preview video{
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-.asset-preview.is-audio { display: grid; place-items: center; background: #eef8f3; }
-.asset-preview audio { width: calc(100% - 24px); }
-.asset-info{
-  padding: 14px;
-}
-.asset-name{
-  overflow: hidden;
-  font-weight: 600;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.asset-meta{
-  margin-top: 8px;
+.asset-count {
+  flex-shrink: 0;
   color: var(--color-text-secondary);
   font-size: 13px;
 }
-.page-state{
+/* 不同高度的卡片按列排布，竖屏不再被锁进横屏盒子，也不留下整行空白。 */
+.asset-grid {
+  columns: 280px;
+  column-gap: 18px;
+}
+.asset-card {
+  display: inline-block;
+  width: 100%;
+  margin-bottom: 18px;
+  overflow: hidden;
+  break-inside: avoid;
+  background: var(--color-bg-panel);
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+}
+.asset-preview {
+  overflow: hidden;
+  background: #111;
+}
+.asset-unavailable {
+  display: grid;
+  aspect-ratio: 16 / 9;
+  place-items: center;
+  color: #8996a5;
+  background: #e9eef3;
+  font-size: 13px;
+}
+/* auto 保留视频真实比例，16/9 只在元数据尚未加载时占位。 */
+.asset-preview video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: auto 16 / 9;
+}
+.asset-info {
+  padding: 14px;
+}
+.asset-name {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.asset-meta {
+  margin-top: 6px;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+.page-state {
   padding: 80px 20px;
   color: var(--color-text-secondary);
   text-align: center;
+}
+.page-state button {
+  padding: 8px 16px;
+  cursor: pointer;
+  color: var(--color-primary);
+  background: var(--color-bg-panel);
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+}
+@media (max-width: 720px) {
+  .assets-page {
+    padding: 24px 16px;
+  }
 }
 </style>
