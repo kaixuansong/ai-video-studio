@@ -8,6 +8,7 @@ import {
   requestConversationReply,
   confirmAgentGeneration,
   requestAgentResult,
+  requestReferenceImage,
   type ConversationReply,
   type ConversationTurn,
 } from '@/shared/api/conversations'
@@ -16,11 +17,23 @@ import { reactive } from 'vue'
 import { useVideoTasksStore } from '@/stores/videoTasks'
 import { useCreationHistoryStore } from '@/stores/creationHistory'
 import CreatePage from '../CreatePage.vue'
+import { uploadCreationImage } from '@/shared/api/assets'
+import { requestCreationRun, observeCreationRunText, type CreationRun } from '@/shared/api/creationRuns'
+
+vi.mock('@/shared/api/creationRuns', async importOriginal => ({
+  ...await importOriginal<typeof import('@/shared/api/creationRuns')>(), requestCreationRun: vi.fn<typeof requestCreationRun>(),
+  observeCreationRunText: vi.fn<typeof observeCreationRunText>(),
+}))
+
+vi.mock('@/shared/api/assets', async importOriginal => ({
+  ...await importOriginal<typeof import('@/shared/api/assets')>(), uploadCreationImage: vi.fn<typeof uploadCreationImage>(),
+}))
 
 vi.mock('@/shared/api/conversations', () => ({
   createConversation: vi.fn<typeof import('@/shared/api/conversations').createConversation>(), addConversationTurn: vi.fn<typeof addConversationTurn>(),
   deleteConversationTurn: vi.fn<typeof import('@/shared/api/conversations').deleteConversationTurn>(), requestConversationReply: vi.fn<typeof requestConversationReply>(), confirmAgentGeneration: vi.fn<typeof confirmAgentGeneration>(),
   requestAgentResult: vi.fn<typeof requestAgentResult>(),
+  requestReferenceImage: vi.fn<typeof requestReferenceImage>(),
   getConversationDetail: vi.fn<typeof getConversationDetail>(), getConversationList: vi.fn<typeof getConversationList>(),
 }))
 vi.mock('@/shared/api/videoTasks', () => ({
@@ -51,7 +64,7 @@ async function openPage(turns: ConversationTurn[]) {
     global: { stubs: {
       AppSidebar: true,
       CreationHistoryPanel: true,
-      InputComposer: { name: 'InputComposer', emits: ['submit'], template: '<div />' },
+      InputComposer: { name: 'InputComposer', emits: ['submit', 'removeFirstFrame', 'removeVideoReference', 'removeImageRevision', 'dismissImageReply'], methods: { restoreInput() {}, useSavedFirstFrame() {}, beginVideoReference() {}, beginImageReply() {} }, template: '<div />' },
     } },
   })
   await flushPromises()
@@ -64,6 +77,7 @@ function generationButtons(page: VueWrapper) {
 
 beforeEach(() => {
   vi.resetAllMocks()
+  vi.mocked(observeCreationRunText).mockImplementation(() => new Promise(() => {}))
   setActivePinia(createPinia())
   navigation.route = reactive({ query: {} })
   navigation.push.mockImplementation(async (to: { query?: { conversationId?: string; turnId?: string } }) => { navigation.route!.query = to.query ?? {} })
@@ -96,7 +110,469 @@ afterEach(() => {
   wrapper = undefined
   disposePinia(getActivePinia()!)
   vi.restoreAllMocks()
+  vi.useRealTimers()
 })
+
+const autonomousRun: CreationRun = {
+  turnId: 'turn-2', status: 'queued', policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 5 },
+  decisionCount: 0, stopRequested: false, message: '等待开始', steps: [], createdAt: timestamp, updatedAt: timestamp,
+}
+it('直接提交失败留下待确认反馈，只读找回已创建任务，不再次生成', async () => {
+  const page = await openPage([])
+  vi.mocked(createVideoTask).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '小狗追球', mode: 'video', ratio: '16:9', image: null })
+  await flushPromises()
+  expect(page.text()).toContain('视频提交结果待确认')
+  expect(page.text()).not.toContain('视频生成失败，请稍后重试')
+  expect(page.findAll('button').some(b => b.text() === '重新生成')).toBe(false)
+  vi.mocked(getConversationDetail).mockResolvedValueOnce({ id: 'conversation-1', title: '小狗', createdAt: timestamp, updatedAt: timestamp,
+    turns: [savedTurn({ id: 'turn-2', mode: 'video', generationTasks: [{ id: 'recovered-task', status: 'succeeded', ratio: '16:9', duration: 5,
+      resolution: '720p', videoUrl: null, errorMessage: null, createdAt: timestamp, asset: { id: 'recovered-asset' } }] })] })
+  vi.mocked(getVideoTask).mockResolvedValueOnce({ taskId: 'recovered-task', status: 'succeeded', assetId: 'recovered-asset', duration: 5, videoUrl: null, errorMessage: null })
+  await page.findAll('button').find(b => b.text() === '查询本轮任务')!.trigger('click'); await flushPromises()
+  expect(page.find('.direct-submission').exists()).toBe(false)
+  expect(page.get('video').attributes('src')).toContain('recovered-asset')
+  expect(createVideoTask).toHaveBeenCalledOnce()
+})
+
+it('直接模式空任务历史仍显示待确认，查询不到不发起生成', async () => {
+  const page = await openPage([savedTurn({ mode: 'video', assistantContent: null })])
+  expect(page.text()).toContain('视频提交结果待确认')
+  await page.findAll('button').find(b => b.text() === '查询本轮任务')!.trigger('click'); await flushPromises()
+  expect(page.text()).toContain('尚未查到本次提交的新任务')
+  expect(createVideoTask).not.toHaveBeenCalled()
+})
+
+it('直接重新生成提交失败保留旧视频，阻止连续重发，只查询新任务', async () => {
+  const page = await openPage([savedTurn({ mode: 'video', generationTasks: [{ id: 'old-task', status: 'succeeded', ratio: '16:9', duration: 5,
+    resolution: '720p', videoUrl: null, errorMessage: null, createdAt: timestamp, asset: { id: 'old-asset' } }] })])
+  const originalUrl = page.get('video').attributes('src')
+  vi.mocked(createVideoTask).mockRejectedValueOnce(new Error('请求超时'))
+  await page.findAll('button').find(b => b.text() === '重新生成')!.trigger('click'); await flushPromises()
+  expect(page.get('video').attributes('src')).toBe(originalUrl)
+  expect(page.text()).toContain('视频提交结果待确认')
+  expect(page.findAll('button').find(b => b.text() === '重新生成')!.attributes('disabled')).toBeDefined()
+  await page.findAll('button').find(b => b.text() === '查询本轮任务')!.trigger('click'); await flushPromises()
+  expect(page.text()).toContain('尚未查到本次提交的新任务')
+  expect(createVideoTask).toHaveBeenCalledOnce()
+})
+it('自主流式草稿实时追加，结束后读取正式方案，关闭连接不执行生成', async () => {
+  const run = { ...autonomousRun, turnId: 'turn-1', status: 'running' as const }
+  const page = await openPage([savedTurn({ run })])
+  const options = vi.mocked(observeCreationRunText).mock.calls[0]![2]
+  options.onEvent({ type: 'draft', turnId: 'turn-1', phase: 'planning', text: '小狗' })
+  options.onEvent({ type: 'delta', turnId: 'turn-1', phase: 'planning', text: '追球' })
+  await flushPromises()
+  expect(page.get('.run-draft').text()).toContain('小狗追球')
+  expect(page.get('.run-draft').text()).toContain('临时草稿')
+  expect(createVideoTask).not.toHaveBeenCalled(); expect(requestConversationReply).not.toHaveBeenCalled()
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'needs_input', message: '请确认正式方案' },
+    assistantContent: '请确认正式方案', generationPrompt: '小狗追球的正式要求', imagePrompt: null, referenceImage: null, task: null })
+  options.onEvent({ type: 'end', turnId: 'turn-1', phase: 'planning' }); await flushPromises()
+  expect(page.find('.run-draft').exists()).toBe(false)
+  expect(page.text()).toContain('小狗追球的正式要求'); expect(options.signal.aborted).toBe(true)
+  expect(page.get('.autonomous-run-card details').attributes('open')).toBeDefined()
+  options.onEvent({ type: 'delta', turnId: 'turn-1', phase: 'planning', text: '迟到片段' }); await flushPromises()
+  expect(page.text()).not.toContain('迟到片段')
+  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', undefined)
+})
+
+it('自主文字流断开退回原进度查询，不重连模型，离页释放订阅', async () => {
+  vi.useFakeTimers()
+  vi.mocked(observeCreationRunText).mockRejectedValueOnce(new Error('断开'))
+  const run = { ...autonomousRun, turnId: 'turn-1', status: 'running' as const }
+  const page = await openPage([savedTurn({ run })])
+  expect(page.text()).toContain('实时文字连接已断开')
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'completed' }, assistantContent: null, generationPrompt: null,
+    referenceImage: null, task: { taskId: 'task-1', status: 'succeeded', assetId: 'asset-1', duration: 5 }, resultSummaryState: 'completed', resultSummary: '已保存' })
+  await vi.advanceTimersByTimeAsync(3000); await flushPromises()
+  expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+  expect(page.text()).not.toContain('实时文字连接已断开')
+  expect(observeCreationRunText).toHaveBeenCalledTimes(1); expect(createVideoTask).not.toHaveBeenCalled()
+  expect(vi.mocked(observeCreationRunText).mock.calls[0]![2].signal.aborted).toBe(true)
+})
+
+it('自主提交保存明确授权，进度只GET，不走手动回复或生成入口', async () => {
+  const page = await openPage([savedTurn()]);
+  vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'turn-2', conversationId: 'conversation-1', prompt: '小狗追球', mode: 'agent', ratio: '16:9', createdAt: timestamp, updatedAt: timestamp, run: autonomousRun });
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...autonomousRun, status: 'needs_input', message: '请补充视频主体' }, assistantContent: '请补充视频主体', generationPrompt: null, referenceImage: null, task: null });
+  page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '小狗追球', mode: 'agent', ratio: '16:9', image: null, executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' });
+  await flushPromises();
+  expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' }));
+  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-2', 'refresh', undefined);
+  expect(requestConversationReply).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled();
+  expect(requestReferenceImage).not.toHaveBeenCalled(); expect(page.get('.autonomous-run-card').text()).toContain('等待补充');
+});
+
+it('自主历史只恢复，停止按钮只POST停止，不重发生成', async () => {
+  const run = { ...autonomousRun, turnId: 'turn-1', status: 'running' as const };
+  const page = await openPage([savedTurn({ run })]);
+  expect(requestCreationRun).not.toHaveBeenCalled(); expect(requestConversationReply).not.toHaveBeenCalled();
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'stopped', stopRequested: true }, assistantContent: null, generationPrompt: null, referenceImage: null, task: null });
+  await page.get('.autonomous-run-card button').trigger('click'); await flushPromises();
+  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'stop', undefined);
+  expect(createVideoTask).not.toHaveBeenCalled(); expect(confirmAgentGeneration).not.toHaveBeenCalled();
+  expect(page.get('.autonomous-run-card').text()).toContain('已停止');
+});
+
+it('自主历史恢复待采用图片，点击才携带这张图片继续，不调用手动生图/视频入口', async () => {
+  const run: CreationRun = { ...autonomousRun, turnId: 'turn-1', status: 'awaiting_image_approval', decisionCount: 1,
+    steps: [{ id: 'image-call', action: 'prepare_image', text: '参考图', status: 'succeeded', assetId: 'generated-image' }] };
+  const image = { turnId: 'turn-1', status: 'succeeded' as const, assetId: 'generated-image', errorMessage: null };
+  const page = await openPage([savedTurn({ run, referenceImage: image })]);
+  expect(requestCreationRun).not.toHaveBeenCalled();
+  expect(page.get('.autonomous-run-card img').attributes('src')).toBe('/api/assets/generated-image/file');
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'running' }, assistantContent: '继续生成视频', generationPrompt: '小狗追球', referenceImage: image, task: null });
+  await page.get('.autonomous-run-card button').trigger('click'); await flushPromises();
+  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', { confirmImageAssetId: 'generated-image' }, undefined);
+  expect(page.get('.autonomous-run-card').text()).not.toContain('用这张参考图继续生成');
+  expect(requestReferenceImage).not.toHaveBeenCalled(); expect(confirmAgentGeneration).not.toHaveBeenCalled();
+  expect(createVideoTask).not.toHaveBeenCalled();
+});
+
+it('文字确认只保存回复和刷新原卡片，不创建新自主运行或在前端生成', async () => {
+  const source = { ...autonomousRun, turnId: 'turn-1', status: 'awaiting_image_approval' as const };
+  const page = await openPage([savedTurn({ run: source, referenceImage: { turnId: 'turn-1', status: 'succeeded', assetId: 'image-a', errorMessage: null } })]);
+  const input = page.findComponent({ name: 'InputComposer' });
+  const begin = vi.spyOn(input.vm as unknown as { beginImageReply: (id: string) => void }, 'beginImageReply');
+  await page.get('.reply-image-button').trigger('click');
+  expect(begin).toHaveBeenCalledExactlyOnceWith('turn-1'); expect(addConversationTurn).not.toHaveBeenCalled();
+  vi.mocked(requestConversationReply).mockResolvedValueOnce({ turnId: 'turn-2', assistantContent: '已确认采用，继续原任务',
+    generationPrompt: null, action: null, executionState: 'idle', executionError: null, task: null });
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...source, status: 'running', decisionCount: 2 },
+    assistantContent: null, generationPrompt: null, referenceImage: null, task: null });
+  input.vm.$emit('submit', { prompt: '就用这张图生成视频', mode: 'agent', ratio: '16:9', image: null, imageReply: true, replyImageTurnId: 'turn-1' });
+  await flushPromises();
+  const payload = vi.mocked(addConversationTurn).mock.calls[0]![1];
+  expect(payload).toMatchObject({ imageReply: true, replyImageTurnId: 'turn-1', firstFrameAssetId: null });
+  expect(payload).not.toHaveProperty('generationConsent'); expect(payload).not.toHaveProperty('executionMode');
+  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', undefined);
+  expect(createVideoTask).not.toHaveBeenCalled(); expect(requestReferenceImage).not.toHaveBeenCalled();
+});
+
+describe('自主任务收尾', () => {
+  it.each([false, true])('已保存的画面核对依据在普通/自主对话恢复，run=%j，刷新不重放模型', async autonomous => {
+    const turn = savedTurn({
+      run: autonomous ? { ...autonomousRun, turnId: 'turn-1', status: 'completed', decisionCount: 4 } : null,
+      resultSummary: '足球要求不符合，实际观察是橙色网球。', resultSummaryState: 'completed',
+      resultReview: { state: 'completed', taskId: 'task-1', assetId: 'asset-1', content: '小狗追的是橙色网球，最后仍在跑。' },
+      generationTasks: [{ id: 'task-1', status: 'succeeded', ratio: '16:9', duration: 5, resolution: '720p', videoUrl: null,
+        errorMessage: null, createdAt: timestamp, asset: { id: 'asset-1' } }],
+    })
+    const page = await openPage([turn])
+    expect(page.get('.video-result-review').text()).toContain('已读取实际视频')
+    expect(page.get('.video-result-review details').text()).toContain('橙色网球')
+    expect(page.text()).toContain('足球要求不符合')
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
+    expect(requestAgentResult).not.toHaveBeenCalled(); expect(requestConversationReply).not.toHaveBeenCalled()
+    expect(requestCreationRun).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
+  })
+  function completedTurn(state: 'processing' | 'completed') {
+    return savedTurn({ run: { ...autonomousRun, turnId: 'turn-1', status: 'completed', decisionCount: 2 },
+      resultSummaryState: state, resultSummary: state === 'completed' ? '视频已保存，使用了确认的参考图。' : null,
+      generationTasks: [{ id: 'task-1', status: 'succeeded', ratio: '16:9', duration: 5, resolution: '720p', videoUrl: null,
+        errorMessage: null, createdAt: timestamp, asset: { id: 'asset-1' } }] });
+  }
+  it('刷新只展示已保存的收尾说明和视频，不重新调用模型', async () => {
+    const page = await openPage([completedTurn('completed')]);
+    expect(page.get('.run-summary').text()).toContain('视频已保存，使用了确认的参考图');
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file');
+    expect(requestCreationRun).not.toHaveBeenCalled(); expect(requestAgentResult).not.toHaveBeenCalled();
+    expect(requestConversationReply).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled();
+  });
+  it('视频已完成仍读取收尾进度，说明失败保留视频且不重新生成', async () => {
+    vi.useFakeTimers();
+    const page = await openPage([completedTurn('processing')]);
+    expect(page.text()).toContain('正在根据真实任务结果整理说明');
+    vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...autonomousRun, turnId: 'turn-1', status: 'completed', decisionCount: 2 },
+      assistantContent: null, generationPrompt: null, referenceImage: null,
+      task: { taskId: 'task-1', status: 'succeeded', assetId: 'asset-1', duration: 5 },
+      resultSummary: null, resultSummaryState: 'failed', resultSummaryError: '说明超时，视频已保留，不自动重试。' });
+    await vi.advanceTimersByTimeAsync(3000); await flushPromises();
+    expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', expect.any(AbortSignal));
+    expect(page.text()).toContain('说明超时，视频已保留');
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(requestCreationRun).toHaveBeenCalledTimes(1);
+    expect(requestAgentResult).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled();
+  });
+});
+
+describe('自主参考图反馈迭代', () => {
+  function sourceTurn() {
+    return savedTurn({ id: 'source-turn', prompt: '小狗追球', ratio: '9:16', generationPrompt: '小狗追球，镜头推进',
+      run: { ...autonomousRun, turnId: 'source-turn', status: 'awaiting_image_approval' },
+      referenceImage: { turnId: 'source-turn', status: 'succeeded', assetId: 'source-image', errorMessage: null } });
+  }
+  it('修改指定旧图只准备输入，提交保留新授权，成功后停止旧卡片并展示已保存的视频上下文', async () => {
+    const page = await openPage([sourceTurn(), savedTurn({ id: 'latest', firstFrameAssetId: 'latest-image' })]);
+    const input = page.findComponent({ name: 'InputComposer' });
+    const restore = vi.spyOn(input.vm as unknown as { restoreInput: (data: unknown) => void }, 'restoreInput');
+    await page.get('.modify-image-button').trigger('click');
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/source-image/file');
+    expect(input.attributes('image-revision-label')).toContain('第 1 轮');
+    expect(restore).toHaveBeenCalledWith({ prompt: '', image: null, mode: 'agent', ratio: '9:16', executionMode: 'autonomous' });
+    expect(addConversationTurn).not.toHaveBeenCalled(); expect(requestCreationRun).not.toHaveBeenCalled();
+    const savedPrompt = '原视频目标：小狗追球，镜头推进\n本次修改：球换成足球';
+    vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'revision', conversationId: 'conversation-1', prompt: savedPrompt,
+      mode: 'agent', ratio: '9:16', createdAt: timestamp, updatedAt: timestamp, run: { ...autonomousRun, turnId: 'revision' } });
+    vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...autonomousRun, turnId: 'revision', status: 'needs_input' },
+      assistantContent: '补充修改说明', generationPrompt: null, referenceImage: null, task: null });
+    input.vm.$emit('submit', { prompt: '球换成足球', mode: 'agent', ratio: '9:16', image: null,
+      executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' });
+    await flushPromises();
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ sourceImageTurnId: 'source-turn', firstFrameAssetId: 'source-image',
+      ratio: '9:16', autonomyConsent: 'one_image_one_video_5s' }));
+    expect(page.text()).toContain('已转入新一轮参考图修改'); expect(page.text()).toContain(savedPrompt);
+    expect(page.find('.modify-image-button').exists()).toBe(false);
+    expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'revision', 'refresh', undefined);
+    expect(requestReferenceImage).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled();
+  });
+  it('提交失败保留来源和旧待确认流程，不先发送停止请求', async () => {
+    vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const page = await openPage([sourceTurn()]);
+    await page.get('.modify-image-button').trigger('click');
+    vi.mocked(addConversationTurn).mockRejectedValueOnce(new Error('保存失败'));
+    const input = page.findComponent({ name: 'InputComposer' });
+    input.vm.$emit('submit', { prompt: '换足球', mode: 'agent', ratio: '9:16', image: null, executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' });
+    await flushPromises();
+    expect(page.text()).toContain('等待采用参考图'); expect(input.attributes('image-revision-label')).toContain('第 1 轮');
+    expect(page.get('.modify-image-button').attributes('disabled')).toBeUndefined();
+    expect(requestCreationRun).not.toHaveBeenCalled(); expect(requestReferenceImage).not.toHaveBeenCalled();
+  });
+  it('取消修改或移除首帧清除修改来源，不停止旧运行', async () => {
+    const page = await openPage([sourceTurn()]);
+    const input = page.findComponent({ name: 'InputComposer' });
+    await page.get('.modify-image-button').trigger('click');
+    input.vm.$emit('removeImageRevision'); await flushPromises();
+    expect(input.attributes('image-revision-label')).toBeUndefined();
+    await page.get('.modify-image-button').trigger('click');
+    input.vm.$emit('removeFirstFrame'); await flushPromises();
+    expect(input.attributes('image-revision-label')).toBeUndefined();
+    expect(input.attributes('first-frame-url')).toBe('');
+    expect(requestCreationRun).not.toHaveBeenCalled(); expect(addConversationTurn).not.toHaveBeenCalled();
+  });
+});
+
+describe('基于成功视频方案继续创作', () => {
+  const snapshot = { sourceTaskId: 'source-task', sourceTurnId: 'source', prompt: '小狗追球的原生成描述', ratio: '16:9' as const, firstFrameAssetId: 'source-frame' };
+  function sourceTurn() {
+    return savedTurn({ id: 'source', prompt: '旧的小狗视频', firstFrameAssetId: 'source-frame',
+      generationTasks: [{ id: 'source-task', status: 'succeeded', ratio: '16:9', duration: 5, resolution: '720p', videoUrl: '/source.mp4', errorMessage: null, createdAt: timestamp, asset: { id: 'source-asset' } }] })
+  }
+  it('引用旧视频选择其首帧而非最新图片，只有提交后才保存来源，不自动生成', async () => {
+    const page = await openPage([sourceTurn(), savedTurn({ id: 'latest', firstFrameAssetId: 'latest-frame' })])
+    const input = page.findComponent({ name: 'InputComposer' })
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/latest-frame/file')
+    await page.get('.continue-video-button').trigger('click')
+    expect(input.attributes('video-reference-label')).toContain('第 1 轮 · 旧的小狗视频')
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/source-frame/file')
+    expect(addConversationTurn).not.toHaveBeenCalled()
+    expect(requestConversationReply).not.toHaveBeenCalled()
+    expect(createVideoTask).not.toHaveBeenCalled()
+    vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'continued', conversationId: 'conversation-1', prompt: '镜头近一点，先给方案', mode: 'agent', ratio: '16:9', createdAt: timestamp, updatedAt: timestamp, videoReference: snapshot })
+    vi.mocked(requestConversationReply).mockResolvedValueOnce({ turnId: 'continued', assistantContent: '请确认新方案', generationPrompt: '小狗近景玩球', action: 'prepare_video', executionState: 'idle', executionError: null, task: null })
+    input.vm.$emit('submit', { prompt: '镜头近一点，先给方案', mode: 'agent', ratio: '16:9', image: null })
+    await flushPromises()
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ sourceTaskId: 'source-task', firstFrameAssetId: 'source-frame' }))
+    expect(page.get('.saved-video-reference').text()).toContain(snapshot.prompt)
+    expect(page.findAll('video')).toHaveLength(1)
+    expect(input.attributes('video-reference-label')).toBeUndefined()
+    expect(confirmAgentGeneration).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
+  })
+  it('取消仅移除方案来源，当前首帧仍可单独移除；发送不偷带来源', async () => {
+    const page = await openPage([sourceTurn()])
+    await page.get('.continue-video-button').trigger('click')
+    const input = page.findComponent({ name: 'InputComposer' })
+    input.vm.$emit('removeVideoReference'); await flushPromises()
+    expect(input.attributes('video-reference-label')).toBeUndefined()
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/source-frame/file')
+    vi.mocked(requestConversationReply).mockResolvedValueOnce({ turnId: 'turn-2', assistantContent: '仅沟通', generationPrompt: null, action: 'reply', executionState: 'idle', executionError: null, task: null })
+    input.vm.$emit('submit', { prompt: '只讨论', mode: 'agent', ratio: '16:9', image: null }); await flushPromises()
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.not.objectContaining({ sourceTaskId: expect.anything() }))
+  })
+  it('来源文生视频无首帧时，引用不能沿用最近另一轮的图', async () => {
+    const page = await openPage([sourceTurn(), savedTurn({ id: 'latest', firstFrameAssetId: 'latest-frame' })])
+    const old = sourceTurn(); old.firstFrameAssetId = null
+    vi.mocked(getConversationDetail).mockResolvedValueOnce({ id: 'other', title: '别的对话', createdAt: timestamp, updatedAt: timestamp, turns: [old, savedTurn({ id: 'latest', firstFrameAssetId: 'latest-frame' })] })
+    navigation.route!.query = { conversationId: 'other' }; await flushPromises()
+    await page.get('.continue-video-button').trigger('click')
+    expect(page.findComponent({ name: 'InputComposer' }).attributes('first-frame-url')).toBe('')
+  })
+  it('保存失败保留引用；历史已保存的引用无需源视频仍存在便可展示', async () => {
+    vi.spyOn(window, 'alert').mockImplementation(() => {})
+    const page = await openPage([sourceTurn()])
+    await page.get('.continue-video-button').trigger('click')
+    vi.mocked(addConversationTurn).mockRejectedValueOnce(new Error('保存失败'))
+    const input = page.findComponent({ name: 'InputComposer' })
+    input.vm.$emit('submit', { prompt: '镜头近一些', mode: 'agent', ratio: '16:9', image: null }); await flushPromises()
+    expect(input.attributes('video-reference-label')).toContain('第 1 轮')
+    expect(requestConversationReply).not.toHaveBeenCalled()
+    vi.mocked(getConversationDetail).mockResolvedValueOnce({ id: 'other', title: '已存引用', createdAt: timestamp, updatedAt: timestamp, turns: [savedTurn({ id: 'continued', videoReference: snapshot })] })
+    navigation.route!.query = { conversationId: 'other' }; await flushPromises()
+    expect(input.attributes('video-reference-label')).toBeUndefined()
+    expect(page.get('.saved-video-reference').text()).toContain(snapshot.prompt)
+    expect(createVideoTask).not.toHaveBeenCalled()
+  })
+})
+
+describe('首帧输入与历史恢复', () => {
+  function imageTurn(id: string, assetId: string, prompt: string) {
+    return savedTurn({ id, prompt, action: 'prepare_image', generationPrompt: `${prompt}的视频动作`, imagePrompt: prompt,
+      referenceImage: { turnId: id, status: 'succeeded', assetId, errorMessage: null } })
+  }
+
+  it('旧参考图A可以替换最新B，仅选图无请求，下一轮显式保存A而不是B', async () => {
+    const page = await openPage([imageTurn('a', 'image-a', '小狗白天图A'), imageTurn('b', 'image-b', '小猫夜晚图B')])
+    const input = page.findComponent({ name: 'InputComposer' })
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/image-b/file')
+    await page.findAll('.reference-image-card')[0]!.get('.select-reference-button').trigger('click')
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/image-a/file')
+    expect(input.attributes('first-frame-source')).toContain('第 1 轮参考图 · 小狗白天图A')
+    expect(page.findAll('.reference-image-card')[0]!.get('.select-reference-button').text()).toBe('当前输入使用此图')
+    expect(requestReferenceImage).not.toHaveBeenCalled()
+    expect(addConversationTurn).not.toHaveBeenCalled()
+    expect(requestConversationReply).not.toHaveBeenCalled()
+    expect(confirmAgentGeneration).not.toHaveBeenCalled()
+    expect(createVideoTask).not.toHaveBeenCalled()
+    vi.mocked(requestConversationReply).mockResolvedValue({ turnId: 'turn-2', assistantContent: '已记录动作要求', generationPrompt: null,
+      action: 'reply', executionState: 'idle', executionError: null, task: null })
+    input.vm.$emit('submit', { prompt: '先讨论这张图的动作，不生成', mode: 'agent', ratio: '9:16', image: null })
+    await flushPromises()
+    expect(addConversationTurn).toHaveBeenCalledExactlyOnceWith('conversation-1', expect.objectContaining({ firstFrameAssetId: 'image-a', ratio: '9:16' }))
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/image-a/file')
+    expect(uploadCreationImage).not.toHaveBeenCalled()
+    expect(createVideoTask).not.toHaveBeenCalled()
+  })
+
+  it('移除所选A后显式发送null，不退回最新图片B', async () => {
+    const page = await openPage([imageTurn('a', 'image-a', '图A'), imageTurn('b', 'image-b', '图B')])
+    await page.findAll('.reference-image-card')[0]!.get('.select-reference-button').trigger('click')
+    const input = page.findComponent({ name: 'InputComposer' })
+    input.vm.$emit('removeFirstFrame')
+    await flushPromises()
+    expect(input.attributes('first-frame-url')).toBe('')
+    expect(input.attributes('first-frame-source')).toBe('')
+    vi.mocked(requestConversationReply).mockResolvedValue({ turnId: 'turn-2', assistantContent: '仅文字方案', generationPrompt: null,
+      action: 'reply', executionState: 'idle', executionError: null, task: null })
+    input.vm.$emit('submit', { prompt: '先讨论，不带图片', mode: 'agent', ratio: '16:9', image: null })
+    await flushPromises()
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ firstFrameAssetId: null }))
+  })
+
+  it('已保存的后续轮次引用A，重新打开仍显示A和最初来源，不自动请求模型', async () => {
+    const page = await openPage([imageTurn('a', 'image-a', '旧图A'), imageTurn('b', 'image-b', '新图B'),
+      savedTurn({ id: 'continued', firstFrameAssetId: 'image-a' })])
+    const input = page.findComponent({ name: 'InputComposer' })
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/image-a/file')
+    expect(input.attributes('first-frame-source')).toContain('第 1 轮参考图 · 旧图A')
+    expect(requestConversationReply).not.toHaveBeenCalled()
+    expect(requestReferenceImage).not.toHaveBeenCalled()
+    expect(confirmAgentGeneration).not.toHaveBeenCalled()
+  })
+
+  it('选择A只影响输入，点击B卡片原确认仍执行冻结的B轮次', async () => {
+    const page = await openPage([imageTurn('a', 'image-a', '图A'), imageTurn('b', 'image-b', '图B')])
+    await page.findAll('.reference-image-card')[0]!.get('.select-reference-button').trigger('click')
+    await page.findAll('.reference-image-card')[1]!.findAll('button').find(button => button.text().includes('按此图生成视频'))!.trigger('click')
+    await flushPromises()
+    expect(confirmAgentGeneration).toHaveBeenCalledExactlyOnceWith('conversation-1', 'b')
+    expect(uploadCreationImage).not.toHaveBeenCalled()
+    expect(addConversationTurn).not.toHaveBeenCalled()
+  })
+
+  it('保存轮次失败仍保留选择A，不恢复成B、不请求模型或生成', async () => {
+    vi.spyOn(window, 'alert').mockImplementation(() => {})
+    const page = await openPage([imageTurn('a', 'image-a', '图A'), imageTurn('b', 'image-b', '图B')])
+    await page.findAll('.reference-image-card')[0]!.get('.select-reference-button').trigger('click')
+    vi.mocked(addConversationTurn).mockRejectedValueOnce(new Error('保存失败'))
+    const input = page.findComponent({ name: 'InputComposer' })
+    input.vm.$emit('submit', { prompt: '保留动作要求', mode: 'agent', ratio: '16:9', image: null })
+    await flushPromises()
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/image-a/file')
+    expect(requestConversationReply).not.toHaveBeenCalled()
+    expect(confirmAgentGeneration).not.toHaveBeenCalled()
+    expect(createVideoTask).not.toHaveBeenCalled()
+  })
+
+  it('参考图方案先展示，只有点击生图才POST，成功后仍不生成视频', async () => {
+    const page = await openPage([savedTurn({ action: 'prepare_image', generationPrompt: '猫在玩球', imagePrompt: '小猫坐在红球前' })]);
+    expect(page.text()).toContain('生成1张参考图');
+    expect(requestReferenceImage).not.toHaveBeenCalled();
+    expect(confirmAgentGeneration).not.toHaveBeenCalled();
+    vi.mocked(requestReferenceImage).mockResolvedValue({ turnId: 'turn-1', status: 'succeeded', assetId: 'ai-image', errorMessage: null });
+    await page.findAll('button').find(button => button.text().includes('生成1张参考图'))!.trigger('click');
+    await flushPromises();
+    expect(requestReferenceImage).toHaveBeenCalledWith('conversation-1', 'turn-1', 'POST', expect.any(AbortSignal));
+    expect(page.get('.reference-image-card img').attributes('src')).toBe('/api/assets/ai-image/file');
+    expect(page.findComponent({ name: 'InputComposer' }).attributes('first-frame-url')).toBe('/api/assets/ai-image/file');
+    expect(confirmAgentGeneration).not.toHaveBeenCalled();
+    expect(createVideoTask).not.toHaveBeenCalled();
+    await page.findAll('button').find(button => button.text().includes('按此图生成视频'))!.trigger('click');
+    await flushPromises();
+    expect(confirmAgentGeneration).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1');
+    expect(createVideoTask).not.toHaveBeenCalled();
+  });
+  it('已保存参考图刷新仅显示，不重发请求；修改画面要求沿用结果图作为原图', async () => {
+    const page = await openPage([savedTurn({ action: 'prepare_image', generationPrompt: '猫玩球', imagePrompt: '小猫首帧',
+      referenceImage: { turnId: 'turn-1', status: 'succeeded', assetId: 'ai-image', errorMessage: null } })]);
+    expect(page.get('.reference-image-card img').attributes('src')).toBe('/api/assets/ai-image/file');
+    expect(requestReferenceImage).not.toHaveBeenCalled();
+    expect(confirmAgentGeneration).not.toHaveBeenCalled();
+    await page.findAll('button').find(button => button.text().includes('修改画面要求'))!.trigger('click');
+    expect(page.findComponent({ name: 'InputComposer' }).attributes('first-frame-url')).toBe('/api/assets/ai-image/file');
+    expect(requestReferenceImage).not.toHaveBeenCalled();
+  });
+  it('提交结果未知时隐藏重试生图，改为只GET读取；未知回执不触发视频', async () => {
+    const page = await openPage([savedTurn({ action: 'prepare_image', generationPrompt: '猫玩球', imagePrompt: '小猫首帧' })]);
+    vi.mocked(requestReferenceImage).mockRejectedValueOnce(new Error('断线'));
+    await page.findAll('button').find(button => button.text().includes('生成1张参考图'))!.trigger('click');
+    await flushPromises();
+    expect(page.findAll('button').some(button => button.text().includes('生成1张参考图'))).toBe(false);
+    vi.mocked(requestReferenceImage).mockResolvedValueOnce({ turnId: 'turn-1', status: 'unconfirmed', assetId: null, errorMessage: '结果待确认' });
+    await page.findAll('button').find(button => button.text().includes('读取图片结果'))!.trigger('click');
+    await flushPromises();
+    expect(requestReferenceImage).toHaveBeenLastCalledWith('conversation-1', 'turn-1', 'GET', expect.any(AbortSignal));
+    expect(page.findAll('button').some(button => button.text().includes('按此图生成视频'))).toBe(false);
+    expect(confirmAgentGeneration).not.toHaveBeenCalled();
+  });
+  it('恢复图片并在多轮提交时显式沿用，刷新本身不生成', async () => {
+    const page = await openPage([savedTurn({ firstFrameAssetId: 'image-a' })]);
+    expect(page.get('.user-message-image').attributes('src')).toBe('/api/assets/image-a/file');
+    expect(page.findComponent({ name: 'InputComposer' }).attributes('first-frame-url')).toBe('/api/assets/image-a/file');
+    expect(createVideoTask).not.toHaveBeenCalled();
+    expect(requestConversationReply).not.toHaveBeenCalled();
+    expect(uploadCreationImage).not.toHaveBeenCalled();
+    vi.mocked(requestConversationReply).mockResolvedValue({ turnId: 'turn-2', assistantContent: '收到', generationPrompt: null,
+      action: 'reply', executionState: 'idle', executionError: null, task: null });
+    page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '镜头缓慢推进', mode: 'agent', ratio: '16:9', image: null });
+    await flushPromises();
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ firstFrameAssetId: 'image-a' }));
+    expect(uploadCreationImage).not.toHaveBeenCalled();
+  });
+  it('新图先上传再保存引用，直接视频仍只提交turnId和原参数', async () => {
+    const page = await openPage([savedTurn()]);
+    vi.mocked(uploadCreationImage).mockResolvedValue({ id: 'image-b' });
+    const image = new File(['image'], '首帧.png', { type: 'image/png' });
+    page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '动起来', mode: 'video', ratio: '9:16', image });
+    await flushPromises();
+    expect(uploadCreationImage).toHaveBeenCalledExactlyOnceWith(image);
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ firstFrameAssetId: 'image-b', ratio: '9:16' }));
+    expect(page.findAll('.user-message-image').pop()!.attributes('src')).toBe('/api/assets/image-b/file');
+    expect(createVideoTask).toHaveBeenCalledWith({ turnId: 'turn-2', prompt: '动起来', ratio: '9:16' });
+  });
+  it('上传失败不保存轮次、不调用模型或生成接口', async () => {
+    const page = await openPage([savedTurn()]);
+    vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.mocked(uploadCreationImage).mockRejectedValueOnce(new Error('上传失败'));
+    page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '动起来', mode: 'video', ratio: '16:9', image: new File(['a'], 'a.png') });
+    await flushPromises();
+    expect(addConversationTurn).not.toHaveBeenCalled();
+    expect(requestConversationReply).not.toHaveBeenCalled();
+    expect(createVideoTask).not.toHaveBeenCalled();
+  });
+});
 
 describe('共享任务状态与页面归属', () => {
   const generatingTurn = (status: 'queued' | 'running' = 'running') => savedTurn({
@@ -134,7 +610,7 @@ describe('共享任务状态与页面归属', () => {
       expect(requestAgentResult).not.toHaveBeenCalled()
       const restored = await openPage([generatingTurn()]) // 数据库夹具仍running，不能倒退应用中已观察到的终态。
       expect(restored.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
-      expect(restored.text()).toContain('让 Agent 总结结果')
+      expect(restored.text()).toContain('让 Agent 交付结果（按需核对画面）')
       expect(getVideoTask).toHaveBeenCalledTimes(2)
       expect(requestAgentResult).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
     } finally { useVideoTasksStore().stopAll(); vi.useRealTimers() }
@@ -300,6 +776,36 @@ describe('生成确认入口分流', () => {
     expect(confirmAgentGeneration).not.toHaveBeenCalled()
   })
 
+  it('参考图文字草稿逐段显示，但只有done后才显示参考图操作', async () => {
+    let send!: (text: string) => void
+    let finish!: (reply: ConversationReply) => void
+    vi.mocked(requestConversationReply).mockImplementation((_conversationId, _turnId, options) => {
+      send = options.onDelta
+      return new Promise(resolve => { finish = resolve })
+    })
+    const page = await openPage([])
+    page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', {
+      prompt: '先看小狗追球参考图', mode: 'agent', ratio: '16:9', image: null,
+    })
+    await flushPromises()
+    send('一只小狗站在草地上')
+    await flushPromises()
+    expect(page.get('.agent-reply-content.is-streaming').text()).toBe('一只小狗站在草地上')
+    expect(page.find('.reference-image-card').exists()).toBe(false)
+    send('，前方有一颗橙色球')
+    await flushPromises()
+    expect(page.get('.agent-reply-content.is-streaming').text()).toContain('草地上，前方有一颗橙色球')
+    expect(requestReferenceImage).not.toHaveBeenCalled()
+    finish({ turnId: 'turn-2', assistantContent: '请确认参考图方案',
+      generationPrompt: '小狗向橙色球跑去', imagePrompt: '一只小狗站在草地上，前方有一颗橙色球',
+      action: 'prepare_image', executionState: 'idle', executionError: null, task: null })
+    await flushPromises()
+    expect(page.find('.is-streaming').exists()).toBe(false)
+    expect(page.find('.reference-image-card').exists()).toBe(true)
+    expect(requestReferenceImage).not.toHaveBeenCalled()
+    expect(confirmAgentGeneration).not.toHaveBeenCalled()
+  })
+
   it('离开页面后中止接收，晚到片段和done不能触发新任务', async () => {
     let finishReply!: (reply: ConversationReply) => void
     let signal!: AbortSignal
@@ -416,7 +922,7 @@ describe('生成确认入口分流', () => {
       task: { taskId: 'task-1', status: 'succeeded' },
       resultSummary: '任务真实完成了', resultSummaryState: 'completed', canSummarizeResult: true,
     })
-    const button = page.findAll('button').find(item => item.text() === '让 Agent 总结结果')!
+    const button = page.findAll('button').find(item => item.text() === '让 Agent 交付结果（按需核对画面）')!
     await button.trigger('click')
     await flushPromises()
     expect(requestAgentResult).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1')

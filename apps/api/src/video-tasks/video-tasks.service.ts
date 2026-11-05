@@ -42,6 +42,7 @@ export class VideoTasksService{
     private readonly assetsService: AssetsService,){}
     
     async create(input:CreateVideoTaskInput, options?: { agentExecution: boolean }){
+        let firstFrameAssetId: string | null = null
         if(!input.prompt?.trim()){
             throw new BadRequestException('视频描述不能为空')
         }
@@ -60,11 +61,22 @@ export class VideoTasksService{
                     mode: true,
                     ratio: true,
                     generationPrompt: true,
+                    firstFrameAssetId: true,
+                    referenceImage: { select: { status: true, assetId: true } },
                 },
         })
 
         if (!turn) {
                 throw new BadRequestException('创作轮次不存在')
+            }
+            // 图片只能来自已保存的本轮输入，不能由工具或调用者临时替换。
+            firstFrameAssetId = turn.firstFrameAssetId
+            if (turn.referenceImage) {
+                if (turn.referenceImage.status !== 'succeeded' || !turn.referenceImage.assetId) {
+                    throw new BadRequestException('参考图尚未就绪，不能生成视频')
+                }
+                // 本轮AI首帧是不可变产物，不能误用输入框后来选的图片。
+                firstFrameAssetId = turn.referenceImage.assetId
             }
 
             // 隐藏前端按钮不等于后端校验。Agent只接受已保存的有效描述，
@@ -85,7 +97,9 @@ export class VideoTasksService{
             return this.createMockTask(input)
         }
         if(provider==='ark'){
-            return this.createArkTask(input)
+            const imageDataUrl = firstFrameAssetId
+                ? await this.assetsService.readImageDataUrl(firstFrameAssetId) : null
+            return this.createArkTask(input, imageDataUrl)
         }
         throw new InternalServerErrorException(
         'VIDEO_PROVIDER 只能是 mock 或 ark',
@@ -174,7 +188,7 @@ export class VideoTasksService{
             status: task.status,
         }
     }
-    private async createArkTask(input:CreateVideoTaskInput){
+    private async createArkTask(input:CreateVideoTaskInput, imageDataUrl: string | null){
         const apiKey = this.configService.get<string>('ARK_API_KEY')
         const baseUrl = this.configService.get<string>('ARK_BASE_URL')
         const model = this.configService.get<string>('ARK_VIDEO_MODEL')
@@ -199,7 +213,12 @@ export class VideoTasksService{
                             {
                                 type:'text',
                                 text:input.prompt.trim()
-                            }
+                            },
+                            ...(imageDataUrl ? [{
+                                type: 'image_url',
+                                image_url: { url: imageDataUrl },
+                                role: 'first_frame',
+                            }] : []),
                         ],
                         resolution:'720p',
                         ratio: input.ratio,

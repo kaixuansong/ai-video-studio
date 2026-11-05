@@ -3,10 +3,60 @@ import { ConversationsService } from "./conversations.service.js";
 import type { CreateConversationInput } from './conversations.service.js'
 import { Headers, Res, HttpException } from '@nestjs/common';
 import type { Response } from 'express';
+import { ReferenceImagesService } from './reference-images.service.js';
+import { CreationRunsService } from './creation-runs.service.js';
 
 @Controller('conversations')
 export class ConversationsController{
-    constructor(private readonly conversationsService:ConversationsService){}
+    constructor(private readonly conversationsService:ConversationsService, private readonly referenceImages: ReferenceImagesService,
+      private readonly creationRuns: CreationRunsService){}
+
+    @Get(':conversationId/turns/:turnId/run')
+    getRun(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string) {
+      return this.creationRuns.snapshot(conversationId, turnId);
+    }
+
+    @Get(':conversationId/turns/:turnId/run/events')
+    async streamRunText(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string, @Res() response: Response) {
+      // 入口检查归属。连接只读取文字，不启动/恢复任何模型或生成任务。
+      await this.creationRuns.snapshot(conversationId, turnId);
+      if (response.destroyed) return;
+      response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      response.setHeader('Cache-Control', 'no-cache, no-transform');
+      response.setHeader('X-Accel-Buffering', 'no');
+      response.flushHeaders();
+      const stop = this.creationRuns.observeText(turnId, event => {
+        if (!response.destroyed && !response.writableEnded) response.write(`event: text\ndata: ${JSON.stringify(event)}\n\n`);
+      });
+      // 注释心跳不会进入业务事件；关闭页面只清订阅和心跳，不取消后台工作。
+      const heartbeat = setInterval(() => {
+        if (!response.destroyed && !response.writableEnded) response.write(': keepalive\n\n');
+      }, 15_000);
+      response.once('close', () => { clearInterval(heartbeat); stop(); });
+    }
+
+    @Post(':conversationId/turns/:turnId/run/stop')
+    @HttpCode(HttpStatus.OK)
+    stopRun(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string) {
+      return this.creationRuns.stop(conversationId, turnId);
+    }
+
+    @Post(':conversationId/turns/:turnId/run/confirm-image')
+    @HttpCode(HttpStatus.OK)
+    confirmRunImage(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string, @Body('assetId') assetId: unknown) {
+      return this.creationRuns.confirmImage(conversationId, turnId, assetId);
+    }
+
+    @Post(':conversationId/turns/:turnId/image')
+    @HttpCode(HttpStatus.OK)
+    createReferenceImage(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string) {
+      return this.referenceImages.create(conversationId, turnId);
+    }
+
+    @Get(':conversationId/turns/:turnId/image')
+    getReferenceImage(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string) {
+      return this.referenceImages.get(conversationId, turnId);
+    }
 
     @Get()
     findAll(){

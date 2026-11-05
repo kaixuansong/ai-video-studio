@@ -1,10 +1,49 @@
 # 编辑器浏览器验收
 
+## 当前唯一WebAV预览回归（PR-115）
+
+PR-117：`check-project-preview.mjs --handoff`只验预览交接。固定亮MP4的0.5秒交替片段、第三文件400ms延迟、裁剪重建/选择片段；采样显示画面的中心像素与准备提示，结束检查旧静态图隐藏且清成1×1。像素判断仅适用于该已知测试素材，不进入生产；刻意排除真实黑尾，不能把暗画面当解码失败。加`--diagnose`只输出观察、不执行无黑帧断言，便于复现；所有API仍拦截，无用户数据或模型写入。
+
+PR-116提供轻量界面检查：运行`check-project-preview.mjs --layout`，可用`PREVIEW_LAB_URL`指定已启动的Vite。检查1280×800、1440×900、1920×1080的等比画面/控制区边界/无横向溢出，并验证播放、Space、时间线分隔条、竖屏素材和区间返回；截图在同一忽略缓存目录。此入口只拦截只读工程/素材，不调用模型或写用户数据，无需跑整条导出回归。
+
+`editor-preview.spec.ts`复用`check-project-preview.mjs --editor`。也可先开本地Vite，设置`PREVIEW_LAB_URL`后直接用Node执行该脚本；所有API在浏览器内拦截，上传/PUT只回显内存，使用本地MP4/WAV，不需要API/MySQL或收费模型。覆盖播放/Space/Pointer定位、字幕像素草稿与取消、扩展裁剪、区间自然结束、固定Agent应用撤销、音频分割删除历史、内存保存刷新、实际短工程三轨MP4、20段/300秒音乐和片尾重播、503重试、空页导入/音量/删空撤销及退出释放。截图在忽略目录`node_modules/.cache/webav-preview-check/`。
+
+直接执行无`--editor`参数检查DEV工程实验页。旧8份原生专项在`native-preview-reference/*.archive`保留作业务清单，尚非逐项迁移，不应当作当前已通过覆盖；下方相关旧条目是历史。PR-118已将`editor-performance.spec.ts`适配正式WebAV，旧原生数字保留作历史，不直接计算两代引擎提速比例。
+
+## 独立生产性能基线
+
+`editor-performance.spec.ts`不参与默认E2E清单，单独使用`playwright.performance.config.ts`和5175端口的生产预览。在apps/web执行`pnpm perf:build`，再执行`pnpm perf:preview`并保持该终端打开；另一个终端同目录执行`pnpm test:perf`。完成后在预览终端Ctrl+C退出。生产预览明确独立管理，避免本机Windows运行器托管Vite时测试完成后等待子进程退出。如本机pnpm版本切换受限，可直接用已安装运行时，前两条同一终端、最后一条在另一终端：
+
+```powershell
+& 'D:\tools\node\node.exe' node_modules/vite/bin/vite.js build --outDir node_modules/.cache/editor-performance-dist
+& 'D:\tools\node\node.exe' node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 5175 --strictPort --outDir node_modules/.cache/editor-performance-dist
+& 'D:\tools\node\node.exe' node_modules/@playwright/test/cli.js test --config playwright.performance.config.ts
+```
+
+不要求API/MySQL，固定2个真实本地MP4、20视频片段、20字幕、10音频片段。WAV在测试内存生成，所有API由测试拦截，PUT仅更新临时内存工程，其他请求全部中止，不上传/写用户数据或调用模型。使用默认Edge解码设置、1440×900，不主动设置CPU/网络降速，浏览器无头运行。
+
+PR-118协议：等WebAV播放可用/旧图遮罩隐藏/120个缩略图节点，先自然播放观察至少4个跨源切点，再3轮左裁剪/撤销/时间线定位/字幕移动/音频移动。普通拖动30px、时间线20%→80%，均30步/每步16ms。松手至新画面绘制＋按钮可用＋撤除旧图，用RAF观察，不再只等松手后两次RAF。固定素材按横竖尺寸识别来源，按主画布全背景填充周期只记最后的视频绘制，排除字幕和重复帧；不是任意素材通用测量器。之后保存到内存→SPA返回创作页→等1秒/强制GC→采集资源，再通过链接重进。第一交互轮记`interaction-trace.json`，自然播放不启用Trace。`webav-runtime-baseline.json`保存切点/手势原始记录、环境与资源观察，忽略目录重跑覆盖；原`runtime-baseline.json`是旧时代文件名。结果和测量校准见docs/editor-runtime-performance-baseline.md当前节。
+
+边界：RAF间隔不是输入延迟/INP；DOM MutationObserver计数不是Vue组件渲染次数；Long Tasks按发生时间归属并排除上一手势延迟回执；CDP JS堆及WeakRef观测VideoDecoder不覆盖GPU/驱动/音频解码总内存。3轮样本不能证明没有泄漏，也没有跨机器对比意义。第一轮Tracing及自动化注入会带来开销，接口和网络是本地替身，不能将数据写成生产用户P95。没有性能阈值断言，正确性仅断言无越界API/页面错误、离页媒体节点清除和无仍存活的非closed VideoDecoder。详细结果与失败记录见docs/editor-runtime-performance-baseline.md。
+
+
 `editor-save.spec.ts`不是接口Mock测试：页面、Vite代理、Nest API、MySQL和资产文件读取都参与执行。
 `editor-agent.spec.ts`是确定性Agent交互测试：模拟工程及提议/说明响应，真实解码本地MP4，验证两轮澄清/补充携带history、确认前不编辑、字幕执行、撤销和说明失败，以及原成片三轨裁剪；不调用真实模型或写数据库，不能用它证明模型语义选择正确。多轮用例同时输出agent-clarification.png及agent-subtitle.png。
 已有单元/组件测试仍使用原Vitest入口，浏览器测试补充真实媒体与交互证据，不替代各层测试。
 
 ## 运行
+
+PR-078：`video-reference.spec.ts`新增1条，固定API/内存保存与真实PNG/MP4。检查来源旧A非最新B、继承图/比例/保留反馈/取消、点击零POST、先方案不生成、确认后新旧视频并存、刷新零POST，以及用户明确删除来源后已保存引用快照仍可恢复。与creation-first-frame/creation-stream/reference-image/reference-selection联合9条通过；截图video-reference-selected.png。BFF同对话成功任务过滤、可信快照和禁止旧目标授权由API测试覆盖；不调用模型、不新增用户数据库内容，不把内存保存当作新真实数据库或画面语义验收。
+
+PR-077：`reference-selection.spec.ts`新增1条固定接口/内存保存＋真实PNG解码专项，覆盖最新B时选择旧A、文字/比例/焦点保留、选图零POST、移除不回B、本地File替换后再选A不上传、保存失败保留/手动重试、保存后刷新、切对话清未发送选择。原卡片冻结确认及后端实际首帧参数由单元/组件补充。与creation-first-frame/creation-stream/reference-image联合8条通过，截图reference-selected-a.png；不调用模型、不写用户数据库，不冒充新真实持久化/生成效果验收。
+
+PR-076：`creation-stream.spec.ts`新增3条，不需要API/MySQL。测试启动本地HTTP服务，在浏览器断言首段已渲染后才发下一段和done，而不是route.fulfill一次返回整包；覆盖参考图/视频方案、断流保留草稿、正式结果前无生成入口及结束后光标消失。API原生工具参数的部分解析由对应API测试覆盖，浏览器不冒充真实Provider分块/性能验收。与reference-image3条联合6条通过；截图stream-prepare_image/prepare_video/interrupted.png。无真实模型/用户数据库写入。
+
+PR-075补充：reference-image.spec.ts现为3条。新增固定404详细错误，验证错误码/原因/请求标识按行展示、没有重新生图或视频按钮、刷新仅GET；不调用真实Provider、不改用户数据库，截图reference-image-error.png。原两阶段图片/视频专项保留。
+
+`reference-image.spec.ts`（PR-074）2条真实PNG/MP4＋固定接口，不需要API/MySQL也不调用付费模型：准备方案不生图、点击才POST一张、图片成功不自动视频、刷新零POST、处理中GET恢复、再明确确认视频且仅一次。与creation-first-frame/create-layout/conversation-completion联合9条通过；输出reference-image-fresh.png/reference-image-processing.png。真实Seedream权限、画面效果和费用仍待用户单独验收。
+
+`creation-first-frame.spec.ts`（PR-073）为真实PNG＋固定接口专项：multipart携带图片、两轮沿用、刷新零POST、换图、移除、上传失败恢复原文与File；不要求API/MySQL，不调用模型或保存用户资产。Provider的image_url/first_frame以及旧图片授权由API单测验证，不能据此声称真实图生视频效果已验收。与create-layout和conversation-completion联合回归，截图为first-frame-restored.png。create-layout的无效图片用例现在要求明确移除错误图片后才允许纯文本提交。
 
 `editor-asset-picker.spec.ts`（PR-072）3条，固定全局资产GET/项目GET与内存POST/PUT、真实横竖屏MP4/WAV。检查现有A（保留1～3秒/原声50%/字幕/音乐）追加B、项目外视频过滤/静态封面、实际12.06秒覆盖列表名义5秒、一次撤销/重做、原ID/范围/三轨保存重载；空工程首次加入也可撤销保存；文件404不提交不清历史。无需API/MySQL，不创建用户资产/工程或模型任务，输出asset-picker.png/library-restored.png。关闭/重新打开/切工程/离页晚回、容量与Space隔离由组件测试补充；不冒充真实数据库新持久化验收。最终联合回归见开发记录PR-072。
 
@@ -92,3 +131,24 @@ pnpm exec playwright show-trace "test-results/失败用例目录/trace.zip"
 ```
 
 工程内容应跨页面恢复；撤销历史仍仅属于当前会话，重新打开后撤销按钮禁用，这是当前产品边界。
+
+## WebAV独立预览手动诊断（不进默认E2E/CI）
+
+PR-114：编辑器现在自动使用唯一WebAV，不再点击试用或切回原生。当前默认`editor-preview.spec.ts`复用`check-project-preview.mjs --editor`真实MP4/WAV内存流程，覆盖三轨/历史/保存快照/区间与固定Agent建议/超限可编辑/离页释放，不写用户数据库或调用模型。8份旧原生事件/节点专项已保存在native-preview-reference/*.archive待逐项迁移，不能声称全部专项已恢复。旧editor-performance.spec.ts仍仅是迁移前基线代码，切换引擎后不可直接沿用结果或运行口径；新基线另行建立。下方PR-109～113说明为历史阶段，check-webav-preview.mjs不再提供已删除的native-video分支。
+
+先启动前端Vite，再在apps/web执行（不需要API）：
+
+```powershell
+$env:PREVIEW_LAB_URL = 'http://127.0.0.1:5173'
+node e2e/check-webav-preview.mjs
+```
+
+不设变量时默认5176。脚本使用真实本地MP4、默认无头Edge，对比正式原生video及独立实验的三种读取；所有API由内存GET替身/拦截处理，不上传、不保存用户工程或调用模型。输出JSON和截图至node_modules/.cache/webav-preview-check，目录不提交。诊断包含切点真实绘制间隔、定位画面对照、解码器创建/释放、音频PCM调度；并非全格式精度/听感或长工程内存测试，原生video交接埋点与Canvas绘制间隔口径不同。默认实验页/labs/webav-preview仅DEV可用，正式编辑器尚未迁移。详见docs/webav-preview-lab.md。
+
+PR-110真实工程结构小验证：`node e2e/check-project-preview.mjs`，沿用PREVIEW_LAB_URL。只放行内存GET工程与真实MP4/300秒WAV，不读写用户数据库。验证A→B→A、音乐后部短裁剪、8秒成片的黑尾字幕/音乐、素材单次读取、超限读媒体前拒绝及释放；不是新的性能基准或真实用户工程持久化E2E，也不进入默认CI。截图project-tail.png保存在同一忽略目录。
+
+PR-111编辑器接入验证：同脚本加`--editor`，从编辑器修改未保存字幕后打开WebAV试用窗口。检查Canvas实际A→B→A、原video暂停、6.5秒时间线/返回交接、修改保留/编辑恢复、预览没有PUTPOST及资源释放；截图editor-preview.png。工程GET和可能的自动保存PUT仅为本浏览器内存响应，其他API禁止；无用户数据库或模型调用。该模式不是全量E2E或新的性能测量，不进默认CI。
+
+PR-112更新：`--editor`沿同一流程验证主预览内联，不再要求弹窗；增加panel内画框边界/16:9、Space暂停续播无新读取、真实刻度点击1秒及Pointer拖至6.5秒/81.25%。原先窗口range定位已改为主时间线交互，截图仍为editor-preview.png。只验证有界快照预览，不代表任意边播边改或长工程内存/性能测量。
+
+PR-113更新：`--editor`在暂停时直接编辑字幕，检查重建后及撤销/重做均保留6.5秒；成片第1秒分割保存A源1.4秒，视频手柄裁短后撤销，单素材预览返回同一暂停会话。暂停时允许原自动保存，PUT只回显内存并检查最新三轨快照，不再断言全程零PUT。原video暂停、Canvas/跟踪解码器释放仍检查；无用户DB/模型调用或新性能跑分，不进默认CI。

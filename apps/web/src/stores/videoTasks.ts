@@ -4,6 +4,7 @@ import { getVideoTask, type VideoTaskStatus } from '@/shared/api/videoTasks'
 import { getAssetFileUrl } from '@/shared/api/assets'
 
 type TaskSource = {
+  assetId?: string | null
   taskId: string
   conversationId: string
   turnId: string
@@ -49,6 +50,7 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
         task.status = result.status
         task.videoUrl = result.assetId ? getAssetFileUrl(result.assetId) : result.videoUrl ?? ''
         task.duration = result.duration
+        task.assetId = result.assetId
         task.errorMessage = result.errorMessage ?? ''
         if (isActiveVideoTask(task.status)) {
           // 本次GET结束后才等3秒，不用setInterval，慢请求不会互相叠加。

@@ -144,6 +144,8 @@ test('新对话空态与紧凑输入，图片校验和首页布局保持', async
     .setInputFiles({ name: '无效.txt', mimeType: 'text/plain', buffer: Buffer.from('invalid') })
   await expect(page.locator('.image-error')).toContainText('请选择 JPG、PNG 或 WebP 图片')
   await page.locator('.prompt-input').fill('先给我一个方案，不生成视频')
+  await expect(page.locator('.start-button')).toBeDisabled()
+  await page.locator('.remove-image').click() // 明确放弃这张无效图片，才允许纯文本提交。
   await expect(page.locator('.start-button')).toBeEnabled()
   await page.screenshot({ path: testInfo.outputPath('create-empty.png') })
   await page.goto('/')

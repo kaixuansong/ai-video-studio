@@ -1,15 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
-import { useRouter, useRoute, RouterLink, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { useRouter, useRoute, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import { getAssetFileUrl, uploadEditorVideo, uploadEditorAudio, type AssetSummary } from '@/shared/api/assets'
 import { getEditorProject, getEditorProjectList, saveEditorProject, getSnapshotAssets, getSnapshotAudioClips, audioClipSchema, audioClipEnd, hasAudioOverlap, subtitleSchema, type Subtitle, type EditorProject, type ProjectSnapshot, type ProjectAsset, type AudioClip } from '@/shared/api/editorProjects'
-import { readAssetDuration } from './assetMetadata'
-import { waitForMetadata, seekVideo, playVideo } from './mediaPlayback'
-import { isValidTrimRange, type SubtitleInput, type ProjectTrimResult, type ProjectSubtitleResult } from '@/shared/api/editorAgent'
+import { readAssetDuration, readAssetMetadata } from './assetMetadata'
+import { isValidTrimRange, type SubtitleInput, type ProjectTrimResult, type ProjectSubtitleResult, type ProjectCreationSnapshot } from '@/shared/api/editorAgent'
 import { useEditorAgent } from './useEditorAgent'
+import type { EditorGenerationSource } from '@/shared/api/editorGenerations'
 import { trimProjectTracks, trimProjectWithSubtitle } from './trimProject'
-import { releaseMedia } from '@/shared/media/releaseMedia'
 import {
   buildProjectClips,
   locateProjectTime,
@@ -17,17 +16,20 @@ import {
 } from './projectTimeline'
 import { useClipReorder } from './useClipReorder'
 import EditorIcon from './EditorIcon.vue'
-import AssetThumbnail from './AssetThumbnail.vue'
+import EditorMediaPanel from './EditorMediaPanel.vue'
 import AssetPicker from './AssetPicker.vue'
+import EditorGenerations from './EditorGenerations.vue'
+import EditorFirstFrame from './EditorFirstFrame.vue'
 import TimelineThumbnails from './TimelineThumbnails.vue'
 import PreviewViewport from './PreviewViewport.vue'
 import SourceVideoPreview from './SourceVideoPreview.vue'
-import SubtitleOverlay from './SubtitleOverlay.vue'
 import { useEditorLayout } from './useEditorLayout'
 import { useSubtitleDrag } from './useSubtitleDrag'
-import BackgroundAudio from './BackgroundAudio.vue'
 import { useAudioDrag } from './useAudioDrag'
-import ProjectExport from './ProjectExport.vue'
+import LazyProjectExport from './LazyProjectExport.vue'
+import LazyProjectPreview from './LazyProjectPreview.vue'
+import { createPreviewResources } from './previewResources'
+import EditorInspector from './EditorInspector.vue'
 import type { ExportSnapshot } from './exportProject'
 
 const router = useRouter()
@@ -43,15 +45,43 @@ const assetPreview = shallowRef<{ asset: ProjectAsset; playhead: number } | null
 const selectedSubtitleId = ref<string | null>(null)
 const subtitleError = ref('')
 const selectedAudioId = ref<string | null>(null)
-const isVideoPlaying = ref(false)
-// 无视频覆盖的位置仍是合法成片位置，不再夹回最后一帧。
-const emptyFrameTime = ref<number | null>(null)
-// 切源/异步seek期间视频时间尚不可信，先保留目标成片位置；暂停等待也不能丢失它。
-const pendingProjectTime = ref<number | null>(null)
 const timelineZoom = ref(0)
 const timelineScroll = ref<HTMLElement | null>(null)
+// 只记录视口几何，不属于工程内容，也不进入撤销和保存。
+const timelineViewport = shallowRef({ left: 0, width: 0 })
+watch([timelineScroll, timelineZoom], ([container], _, onCleanup) => {
+  if (!container) { timelineViewport.value = { left: 0, width: 0 }; return }
+  const measure = () => {
+    timelineViewport.value = { left: container.scrollLeft, width: container.clientWidth }
+  }
+  // post保证缩放后的DOM宽度和浏览器收敛后的scrollLeft已生效。
+  measure()
+  const observer = new ResizeObserver(measure)
+  observer.observe(container)
+  container.addEventListener('scroll', measure, { passive: true })
+  onCleanup(() => {
+    observer.disconnect()
+    container.removeEventListener('scroll', measure)
+  })
+}, { flush: 'post' })
 const audioError = ref('')
 const exportSnapshot = shallowRef<ExportSnapshot | null>(null)
+// 编辑器只有WebAV成片预览。临时区间/AI建议也是同一引擎，不保存到工程。
+const canvasPreview = shallowRef<{
+  snapshot: ProjectSnapshot; start: number; number: number
+  kind: 'project' | 'selection' | 'agent' | 'trim'; offset: number; autoplay: boolean
+} | null>(null)
+const canvasPreviewTime = ref(0)
+const canvasPreviewPlayer = ref<{ toggle: () => void; pause: () => void; seek: (time: number) => void } | null>(null)
+const canvasPreviewStatus = ref({ ready: false, playing: false, seeking: false, preparing: false })
+const previewStageElement = ref<HTMLElement | null>(null)
+const previewHoldCanvas = ref<HTMLCanvasElement | null>(null)
+const holdingPreviewFrame = ref(false)
+const previewResources = createPreviewResources()
+let previewNumber = 0
+let selectedMetadataController: AbortController | null = null
+// 只缓存已读元数据，不持有video元素或解码器；同一素材重复选择不重新探测。
+const sourceMetadata = new Map<string, { duration: number; width: number; height: number }>()
 // 右键菜单只是本次界面状态，不进入工程快照、保存签名或撤销历史。
 const timelineMenu = ref<{ x: number; y: number; kind: 'video' | 'subtitle' | 'audio' | null } | null>(null)
 const timelineMenuElement = ref<HTMLElement | null>(null)
@@ -69,14 +99,22 @@ const isUploading = ref(false)
 const isAddingAsset = ref(false)
 const assetPickerOpen = ref(false)
 const assetPickerError = ref('')
+const generationRefreshKey = ref(0)
+const agentInstructionElement = ref<HTMLTextAreaElement | null>(null)
 // 只有明确的首次导入才允许元数据创建完整片段；空数组本身不是初始化指令。
 const initialAssetId = ref('')
 const projectError = ref('')
 const savedSignature = ref('')
-const projectList = ref<Awaited<ReturnType<typeof getEditorProjectList>>>([])
+const projectList = ref<{ id: string; name: string }[]>([])
+const projectListError = ref('')
+// 剪辑记录是项目导航，不属于当前视频的空态；保存成功后当前项目也立即出现在这里。
+const availableProjects = computed(() => {
+  const current = savedProject.value
+  return current
+    ? [{ id: current.id, name: current.name }, ...projectList.value.filter(p => p.id !== current.id)]
+    : projectList.value
+})
 const newDraftNumber = ref(0)
-let restoreSnapshot: ProjectSnapshot | null = null
-let pendingSourceTime = 0
 let metadataController: AbortController | null = null
 // 加载/失败是运行态，不放进撤销快照或项目JSON。
 const assetLoadState = ref<Record<string, 'loading' | 'ready' | 'error'>>({})
@@ -88,15 +126,15 @@ let loadNumber = 0
 const isLoading = ref(true)
 const loadError = ref('')
 
-// 视频元素与播放地址
-const videoElement = ref<HTMLVideoElement | null>(null)
-const videoSrc = ref('')
-
 // 视频文件自身的状态
 const isMediaReady = ref(false)
 const videoError = ref('')
 const totalDuration = ref(0)
-const currentTime = ref(0)
+// 视频编辑使用选中片段的源时间，播放头始终以成片秒数为准。
+const currentTime = computed(() => {
+  const clip = projectClips.value.find(c => c.id === editorState.value.selectedClipId)
+  return clip ? clip.sourceStart + canvasPreviewTime.value - clip.projectStart : 0
+})
 
 // 编辑数据：记录原素材中要保留的起止秒数，不修改视频文件或原始总时长。
 // 例如原片5秒，保留1～4秒：trimStart=1，trimEnd=4，clipDuration=3。
@@ -144,9 +182,44 @@ function projectInput() {
 function openVideoExport() {
   if (isLoading.value || isSaving.value || isTimelineInteracting.value || projectDuration.value <= 0) return
   stopRangePreview()
-  videoElement.value?.pause()
   assetPreview.value = null
   exportSnapshot.value = copyEditorState(editorState.value)
+}
+// 正式内容变化后重建唯一预览；保留成片位置，准备后不自动播放。
+function showProjectPreview(time = canvasPreviewTime.value) {
+  if (projectDuration.value > 0) retainPreviewFrame()
+  else clearPreviewFrame()
+  const start = Math.max(0, Math.min(time, projectDuration.value))
+  canvasPreviewTime.value = start
+  canvasPreviewStatus.value = { ready: false, playing: false, seeking: false, preparing: projectDuration.value > 0 }
+  canvasPreview.value = projectDuration.value > 0 ? {
+    snapshot: projectInput().snapshot, start, number: ++previewNumber,
+    kind: 'project', offset: 0, autoplay: false,
+  } : null
+}
+function retainPreviewFrame() {
+  if (holdingPreviewFrame.value || !canvasPreviewStatus.value.ready) return
+  const source = previewStageElement.value?.querySelector<HTMLCanvasElement>('.project-canvas-host canvas')
+  if (!source) return // 首次打开或预览模块未就绪，没有可交接的旧画面。
+  const target = previewHoldCanvas.value!
+  target.width = source.width; target.height = source.height
+  target.getContext('2d')!.drawImage(source, 0, 0)
+  holdingPreviewFrame.value = true
+}
+function clearPreviewFrame() {
+  if (!holdingPreviewFrame.value) return
+  holdingPreviewFrame.value = false
+  if (previewHoldCanvas.value) { previewHoldCanvas.value.width = 1; previewHoldCanvas.value.height = 1 }
+}
+function handlePreviewStatus(status: typeof canvasPreviewStatus.value) {
+  canvasPreviewStatus.value = status
+  // ready在实际绘制后才报告；失败也撤掉旧帧，让错误可以看见。
+  if (status.ready || !status.preparing) clearPreviewFrame()
+}
+function handlePreviewTime(time: number) {
+  const preview = canvasPreview.value
+  // 裁剪临时查看的是完整源文件，播放头仍收敛在正式成片轴内。
+  canvasPreviewTime.value = Math.max(0, Math.min(projectDuration.value, time + (preview?.offset ?? 0)))
 }
 function signature() {
   const input = projectInput()
@@ -211,7 +284,7 @@ async function uploadVideo(event: Event) {
       // 首素材保持原来的初始化方式，不制造一条可撤销的“初始化”。
       initialAssetId.value = asset.id
       editorState.value.assets = [{ id: asset.id, name: file.name.slice(0, 80) || '上传视频', duration: null }]
-      activateClipSource({ id: '', assetId: asset.id, sourceStart: 0, sourceEnd: 0 }, 0)
+      void loadSelectedAsset(asset.id)
     } else {
       assetLoadState.value[asset.id] = 'loading'
       metadataController = new AbortController()
@@ -243,7 +316,6 @@ function openAssetPicker() {
     (initialAssetId.value && !videoError.value) || editorState.value.assets.length >= 10 ||
     editorState.value.clips.length >= 200) return
   stopRangePreview()
-  videoElement.value?.pause()
   assetPreview.value = null
   assetPickerError.value = ''
   assetPickerOpen.value = true
@@ -291,6 +363,35 @@ async function addLibraryVideo(asset: AssetSummary) {
   }
 }
 
+async function appendGeneratedVideo(item: { id: string; assetId: string }) {
+  const projectId = savedProject.value?.id
+  if (!projectId || isLoading.value || isSaving.value || isTimelineInteracting.value) return
+  if (editorState.value.assets.some(asset => asset.id === item.assetId)) return
+  if (editorState.value.assets.length >= 10 || editorState.value.clips.length >= 200) {
+    projectError.value = '当前项目最多10份视频素材、200个片段；新视频仍保留在创作记录中'
+    return
+  }
+  const number = loadNumber
+  const controller = new AbortController()
+  metadataController = controller
+  isAddingAsset.value = true
+  projectError.value = ''
+  stopRangePreview()
+  assetPreview.value = null
+  try {
+    const duration = await readAssetDuration(item.assetId, controller.signal)
+    if (controller.signal.aborted || number !== loadNumber || savedProject.value?.id !== projectId) return
+    assetLoadState.value[item.assetId] = 'ready'
+    // 此刻才复制最新工程，不恢复生成前的快照；字幕、音乐和已有片段全部保留。
+    appendVideoAsset({ id: item.assetId, name: 'AI生成片段', duration })
+  } catch (reason) {
+    if (!controller.signal.aborted && number === loadNumber)
+      projectError.value = reason instanceof Error ? reason.message : '追加失败，原工程未改变'
+  } finally {
+    if (metadataController === controller) { isAddingAsset.value = false; metadataController = null }
+  }
+}
+
 function assetName(id: string) {
   return editorState.value.assets.find(a => a.id === id)?.name ?? '视频素材'
 }
@@ -303,7 +404,6 @@ async function uploadAudio(event: Event) {
     editorState.value.audioClips.length || !editorState.value.clips.length) return
   const number = loadNumber
   stopRangePreview()
-  videoElement.value?.pause()
   isUploading.value = true
   projectError.value = ''
   try {
@@ -331,7 +431,6 @@ function selectAudio(id: string) {
   if (isLoading.value || isTimelineInteracting.value) return
   assetPreview.value = null
   stopRangePreview()
-  videoElement.value?.pause()
   editorAgent.reset()
   selectedSubtitleId.value = null
   selectedAudioId.value = id
@@ -339,14 +438,10 @@ function selectAudio(id: string) {
 }
 
 function commitAudioClips(clips: AudioClip[]) {
-  // 音频编辑不改变视频映射。保留纯音频区域的播放头，不能被通用状态恢复重置到视频末尾。
-  const position = emptyFrameTime.value
+  // 音频和视频共用工程提交，预览重建保留成片位置。
   const next = copyEditorState(editorState.value)
   next.audioClips = clips
   commitEditorChange(next)
-  if (position !== null && projectDuration.value > videoDuration.value) {
-    emptyFrameTime.value = Math.max(videoDuration.value, Math.min(position, projectDuration.value))
-  }
 }
 
 function changeAudioVolume(event: Event) {
@@ -359,7 +454,6 @@ function changeAudioVolume(event: Event) {
     return
   }
   if (volume === track.volume) return
-  videoElement.value?.pause()
   commitAudioClips(editorState.value.audioClips.map(a => a.id === track.id ? { ...a, volume } : a))
 }
 
@@ -376,24 +470,19 @@ function updateAudioRange(event: Event, field: 'start' | 'sourceStart' | 'source
     return
   }
   if (next[field] === track[field]) return
-  videoElement.value?.pause()
   commitAudioClips(clips)
 }
 
 function deleteAudio() {
   if (!selectedAudio.value || isLoading.value || isTimelineInteracting.value) return
   // 不做波纹删除：后面的音频位置和视频轨都不变，删除处自然留下空白。
-  videoElement.value?.pause()
   commitAudioClips(editorState.value.audioClips.filter(a => a.id !== selectedAudioId.value))
 }
 
 function splitSelectedAudio() {
   const clip = selectedAudio.value
-  const video = videoElement.value
   if (!clip || isTimelineInteracting.value || isLoading.value || assetPreview.value) return
   stopRangePreview()
-  video?.pause()
-  if (video && emptyFrameTime.value === null) currentTime.value = video.currentTime
   const time = currentProjectTime.value
   if (time === null) return
   if (editorState.value.audioClips.length >= 100) { audioError.value = '音频轨最多100个片段'; return }
@@ -414,7 +503,6 @@ function splitSelectedAudio() {
 function previewAsset(asset: ProjectAsset) {
   if (isLoading.value || isTimelineInteracting.value) return
   stopRangePreview()
-  videoElement.value?.pause()
   editorAgent.reset()
   selectedSubtitleId.value = null
   selectedAudioId.value = null
@@ -456,30 +544,46 @@ async function addAssetClip(id: string) {
   }
 }
 
-// 选择片段只切换“当前播放器资源”，不能重建整个项目的片段数组。
-function activateClipSource(clip: VideoClip, time = clip.sourceStart, preserveAgent = false) {
-  if (assetId.value === clip.assetId && isMediaReady.value && !videoError.value) {
-    if (videoElement.value) videoElement.value.currentTime = time
-    currentTime.value = time
-    return
-  }
-  // 旧video带:key会被替换，先终止旧文件读取，不能只等待DOM回收解码资源。
-  const previous = videoElement.value
-  if (previous && assetId.value !== clip.assetId) releaseMedia(previous)
-  else previous?.pause()
+// 选择只更新素材事实，不再切换一个隐藏的原生成片播放器。
+async function loadSelectedAsset(id: string, preserveAgent = false) {
+  if (assetId.value === id && isMediaReady.value) return
+  selectedMetadataController?.abort()
+  const controller = new AbortController()
+  selectedMetadataController = controller
+  const number = loadNumber
   if (!preserveAgent) editorAgent.reset()
-  clearTrimDrag()
-  clipReorder.cancel()
-  // 旧资源已不再由播放器读取，素材列表不能永远显示“读取中”。
-  if (assetLoadState.value[assetId.value] === 'loading') delete assetLoadState.value[assetId.value]
-  pendingSourceTime = time
+  assetId.value = id
   isMediaReady.value = false
-  currentTime.value = 0
-  totalDuration.value = 0
   videoError.value = ''
-  assetId.value = clip.assetId
-  assetLoadState.value[clip.assetId] = 'loading'
-  videoSrc.value = getAssetFileUrl(clip.assetId)
+  assetLoadState.value[id] = 'loading'
+  try {
+    const metadata = sourceMetadata.get(id) ?? await readAssetMetadata(id, controller.signal)
+    if (controller.signal.aborted || number !== loadNumber) return
+    if (editorState.value.clips.some(c => c.assetId === id &&
+      !isValidTrimRange({ start: c.sourceStart, end: c.sourceEnd }, metadata.duration, 0))) {
+      throw new Error('保存的片段超出当前素材范围，未覆盖原项目')
+    }
+    sourceMetadata.set(id, metadata)
+    totalDuration.value = metadata.duration
+    previewAspectRatio.value = metadata.height > 0 ? metadata.width / metadata.height : 16 / 9
+    const asset = editorState.value.assets.find(a => a.id === id)!
+    asset.duration = metadata.duration
+    assetLoadState.value[id] = 'ready'
+    isMediaReady.value = true
+    if (initialAssetId.value === id && !editorState.value.clips.length) {
+      // 仅首次导入初始化整段；已有项目和删空项目都不走这里。
+      const initial = { id: crypto.randomUUID(), assetId: id, sourceStart: 0, sourceEnd: metadata.duration }
+      editorState.value.clips = [initial]
+      editorState.value.selectedClipId = initial.id
+      initialAssetId.value = ''
+      editRevision.value++
+    }
+  } catch (error) {
+    if (!controller.signal.aborted && number === loadNumber) {
+      videoError.value = error instanceof Error ? error.message : '读取素材失败'
+      assetLoadState.value[id] = 'error'
+    }
+  }
 }
 
 function canLeave() {
@@ -568,7 +672,7 @@ type TrimDrag = {
   // 原视频可能5秒，但成片只剩3秒。同样移动100像素，应该按照当前成片轴换算，而不是始终按照原视频5秒换算。
   axisDuration: number
   originalRange: TrimRange
-  originalTime: number
+  originalProjectTime: number
 }
 
 const timelineElement = ref<HTMLElement | null>(null)
@@ -576,6 +680,8 @@ const timelineElement = ref<HTMLElement | null>(null)
 const trimDraft = ref<TrimRange | null>(null)
 // shallowRef只跟踪整个拖动记录的替换，不需要把DOM元素等内部字段变成响应式。
 const trimDrag = shallowRef<TrimDrag | null>(null)
+// 只属于当前手势；结束时移除计时器和seeked监听，不进入工程/历史。
+let trimPreview: { request: (time: number) => void; stop: () => void } | null = null
 // 播放头定位是界面状态，不写进工程或撤销栈。切源等待时仍显示本次拖动的位置。
 const scrubTime = ref<number | null>(null)
 let cancelTimelineScrub: (() => void) | null = null
@@ -583,7 +689,6 @@ let suppressTimelineClick = false
 const clipReorder = reactive(useClipReorder({
   canStart: () =>
     isMediaReady.value &&
-    !!videoElement.value &&
     !trimDrag.value && !isUploading.value,
 
   getClips: () => projectClips.value,
@@ -596,12 +701,6 @@ const clipReorder = reactive(useClipReorder({
     selectClip(id)
     stopRangePreview()
 
-    const video = videoElement.value
-    video?.pause()
-
-    if (video) {
-      currentTime.value = video.currentTime
-    }
   },
 
   onActivate: () => {
@@ -632,8 +731,6 @@ const subtitleDrag = reactive(useSubtitleDrag({
     if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) focused.blur()
     assetPreview.value = null
     stopRangePreview()
-    const video = videoElement.value
-    if (video) { video.pause(); currentTime.value = video.currentTime }
     editorAgent.reset()
     selectedSubtitleId.value = id
     selectedAudioId.value = null
@@ -676,18 +773,21 @@ const displayedAudioClips = computed(() => editorState.value.audioClips.map(a =>
   a.id === audioDrag.draft?.id ? audioDrag.draft : a))
 const displayedAudio = computed(() => displayedAudioClips.value.find(a => a.id === selectedAudioId.value) ?? null)
 
-// 内容操作忙碌时，不接受另一次内容编辑或布局拖动。
-const isContentBusy = computed(() =>
-  !!exportSnapshot.value || assetPickerOpen.value || !!trimDrag.value || clipReorder.isPending || subtitleDrag.isPending || audioDrag.isPending || scrubTime.value !== null || isUploading.value || isAddingAsset.value,
-)
+// 准备和播放锁定内容，失败不锁编辑：用户仍可修正/删除素材并保存工程。
+const isEditingBusy = computed(() => !!exportSnapshot.value || assetPickerOpen.value || !!trimDrag.value ||
+  clipReorder.isPending || subtitleDrag.isPending || audioDrag.isPending || isUploading.value || isAddingAsset.value)
+const isContentBusy = computed(() => isEditingBusy.value || scrubTime.value !== null ||
+  (canvasPreviewStatus.value.preparing && canvasPreview.value?.kind !== 'trim') || canvasPreviewStatus.value.playing)
 const layout = reactive(useEditorLayout(() => !isContentBusy.value))
 const isTimelineInteracting = computed(() => isContentBusy.value || layout.isResizing)
-// 手动和自动保存使用相同入口条件；只保存正式内容，不保存拖拽中的临时草稿。
 const canSaveProject = computed(() => !isUploading.value && !isLoading.value && !isTimelineInteracting.value &&
   (!assetId.value || isMediaReady.value))
-// 按钮、Space和右键菜单共用条件，避免某个入口绕过导出/拖拽/加载状态。
-const canTogglePlayback = computed(() => !assetPreview.value && projectDuration.value > 0 && !loadError.value && !videoError.value &&
-  !isLoading.value && !isTimelineInteracting.value && (isPreviewing.value || !editorState.value.clips.length || isMediaReady.value))
+const canTogglePlayback = computed(() => !assetPreview.value && canvasPreviewStatus.value.ready &&
+  !canvasPreviewStatus.value.seeking && !isEditingBusy.value && scrubTime.value === null && !layout.isResizing)
+const canSeekTimeline = computed(() => !!canvasPreview.value && canvasPreviewStatus.value.ready && !isEditingBusy.value && !layout.isResizing)
+watch([editRevision, isLoading], () => {
+  if (!isLoading.value) showProjectPreview()
+}, { flush: 'post' })
 watch(
   [signature, () => savedProject.value?.id, isSaving, canSaveProject, autosavePaused],
   (_values, _previous, onCleanup) => {
@@ -770,30 +870,18 @@ const canMoveClipLater = computed(() => {
 })
 
 
-// 播放状态与裁剪数据分开：停止预览不会清空用户选好的范围。
-const isPreviewing = ref(false)
-// 播放约束与正式裁剪分离，AI建议可以试听，但不能先改正式数据再假装“只是预览”。
-const activePreviewRange = shallowRef<TrimRange | null>(null)
-const previewSource = ref<
-  'selection' | 'agent' | 'project' | null
->(null)
-
-// 本次播放的片段快照与当前索引。
-// 这是播放状态，不是编辑内容，不进入撤销历史。
-const projectPreview = shallowRef<{
-  clips: VideoClip[]
-  index: number
-} | null>(null)
-// 切文件和seek尚未完成时，不能让timeupdate/ended再次推进片段。
-const projectPreviewPhase = ref<'loading' | 'seeking' | 'playing' | 'tail' | null>(null)
-let previewController: AbortController | null = null
+// 播放态只消费WebAV报告，不另建原生队列、RAF时钟或音频同步状态。
+const isPreviewing = computed(() => canvasPreviewStatus.value.playing)
+const previewSource = computed(() => canvasPreview.value?.kind ?? null)
 const previewError = ref('')
-let previewFrameId: number | null = null
-// play()是异步的；用编号避免上一次播放的失败覆盖新一次预览。
-let previewRequestId = 0
-// 媒体时间读回值可能比拖拽计算值少几位小数；允许1毫秒误差，避免反复seek卡住。
-// 这是浏览器媒体时间的容差，不是修改裁剪数据，也不同于范围校验的浮点容差。
-const mediaTimeTolerance = 0.001
+// 项目创作与当前选中视频独立；空项目或引用旧生成方案时，不填假的媒体参数。
+const projectCreationContext = computed<ProjectCreationSnapshot | null>(() =>
+  savedProject.value && !isLoading.value && !assetPreview.value
+    ? { kind: 'project', projectId: savedProject.value.id, revision: editRevision.value }
+    : null,
+)
+const canAskAgent = computed(() => !!projectCreationContext.value ||
+  (!assetPreview.value && isMediaReady.value && !!selectedClip.value))
 
 const editorAgent = reactive(useEditorAgent({
   getSelectedClipId: () => selectedClip.value?.id ?? null,
@@ -804,20 +892,35 @@ const editorAgent = reactive(useEditorAgent({
       : taskId.value && taskAssetId.value === assetId.value ? { taskId: taskId.value } : {}),
     assetId: assetId.value, duration: totalDuration.value,
     revision: editRevision.value, range: { start: trimStart.value, end: trimEnd.value },
-    timeline: { duration: projectDuration.value, subtitleCount: editorState.value.subtitles.length },
+    timeline: { duration: projectDuration.value, subtitleCount: editorState.value.subtitles.length,
+      clipStart: projectClips.value.find(clip => clip.id === selectedClip.value!.id)!.projectStart },
     selection: selectedAudio.value ? 'audio' : selectedSubtitle.value ? 'subtitle' : 'video',
   } : null,
+  getProjectContext: () => projectCreationContext.value,
   isDragging: () => isTimelineInteracting.value,
   applyRange: range => {
-    videoElement.value?.pause()
     return setTrimRange(range.start, range.end)
   },
   insertSubtitle,
+  insertSubtitles,
   applyProjectRange,
   applyProjectWithSubtitle,
   previewRange: range => playRange(range, 'agent'),
   stopPreview: stopRangePreview,
+  onGenerationPrepared: () => { generationRefreshKey.value++ },
 }))
+
+// 只有显式预览时才叠加AI草稿；不把它写入字幕轨、保存JSON或撤销栈。
+const previewSubtitles = computed(() => [...displayedSubtitles.value, ...editorAgent.previewSubtitles])
+
+function reviseGeneratedVideo(source: EditorGenerationSource) {
+  if (isLoading.value || isTimelineInteracting.value || !savedProject.value) return
+  stopRangePreview()
+  assetPreview.value = null
+  activePanel.value = 'agent'
+  editorAgent.beginGenerationRevision(source)
+  void nextTick(() => agentInstructionElement.value?.focus())
+}
 
 const clipDuration = computed(() => displayedRange.value.end - displayedRange.value.start)
 
@@ -826,6 +929,7 @@ const clipDuration = computed(() => displayedRange.value.end - displayedRange.va
 const projectClips = computed(() => {
   return buildProjectClips(editorState.value.clips)
 })
+const hasMultipleSources = computed(() => new Set(editorState.value.clips.map(c => c.assetId)).size > 1)
 
 // 视频轨仍顺序拼接；它的长度不再等于整个成片长度。
 const videoDuration = computed(() => {
@@ -846,7 +950,6 @@ const timelineSubtitles = computed(() => displayedSubtitles.value
     left: `${t.start / timelineAxisDuration.value * 100}%`,
     width: `${(Math.min(t.end, timelineAxisDuration.value) - t.start) / timelineAxisDuration.value * 100}%`,
   } })))
-const hasMultipleSources = computed(() => new Set(editorState.value.clips.map(c => c.assetId)).size > 1)
 
 // 拖动时使用按下瞬间的比例。
 // 正常状态使用最新成片总时长。
@@ -905,73 +1008,43 @@ const timelineClips = computed(() => {
 
 // 刻度改为成片时间，不再是原素材时间。
 const timelineMarks = computed(() => {
-  const divisions = 4 * 2 ** timelineZoom.value
-  return Array.from({ length: divisions + 1 }, (_, index) => ({
-    position: index / divisions * 100,
-    time: timelineAxisDuration.value * index / divisions,
-  }))
+  const scale = 2 ** timelineZoom.value
+  const divisions = 4 * scale
+  const { left, width } = timelineViewport.value
+  // 时间线宽度仍为视口的scale倍，每个视口仍显示4个刻度间隔。
+  // 缩小时先收敛旧滚动值，未测到宽度时从起点渲染，不生成整轴1025个节点。
+  const start = width > 0 ? Math.min(left / (width * scale), 1 - 1 / scale) : 0
+  const first = Math.max(0, Math.floor(start * divisions) - 1)
+  const last = Math.min(divisions, Math.ceil((start + 1 / scale) * divisions) + 1)
+  return Array.from({ length: last - first + 1 }, (_, offset) => {
+    const index = first + offset
+    // index是整轴序号，不是可见列表序号；滚动不能改变刻度的时间或位置。
+    return { position: index / divisions * 100, time: timelineAxisDuration.value * index / divisions }
+  })
 })
 function formatTimelineTime(time: number) {
   if (timelineAxisDuration.value < 60) return `${time.toFixed(1)}s`
   const seconds = Math.floor(time)
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 }
+
+// 手柄定位仍以源时间输入，统一换算给WebAV，不操作任何隐藏video。
+function seekSelectedSourceTime(time: number) {
+  const projectTime = getProjectTime(projectClips.value, editorState.value.selectedClipId!, time)!
+  if (trimDrag.value && canvasPreview.value?.kind === 'trim') {
+    canvasPreviewTime.value = projectTime
+    if (canvasPreviewStatus.value.ready) canvasPreviewPlayer.value!.seek(time)
+    else canvasPreview.value = { ...canvasPreview.value, start: time }
+    return
+  }
+  seekProjectTime(projectTime)
+}
 function zoomTimeline(event?: Event) {
   if (isTimelineInteracting.value) return
   timelineZoom.value = event ? (event.currentTarget as HTMLInputElement).valueAsNumber : 0
-  // 缩放只是视图，不写工程、撤销或未保存签名。
   if (!event && timelineScroll.value) timelineScroll.value.scrollLeft = 0
 }
-
-// 当前播放器位置，对应成片的哪一秒。把播放器进度转换为成片进度
-const currentProjectTime = computed<number | null>(() => {
-  if (emptyFrameTime.value !== null) return emptyFrameTime.value
-  if (pendingProjectTime.value !== null) return pendingProjectTime.value
-  const clip = projectClips.value.find(
-    item => item.id === editorState.value.selectedClipId,
-  )
-
-  if (!isMediaReady.value || !clip || clip.assetId !== assetId.value || !Number.isFinite(currentTime.value)) {
-    return null
-  }
-// 获取本次使用的有效范围
-  const range = trimDraft.value ?? {
-    start: clip.sourceStart,
-    end: clip.sourceEnd,
-  }
-
-  // 原生播放器仍能查看完整素材。
-  // 如果正在查看当前片段之外的素材，
-  // 就不存在有效的“当前片段内成片位置”。查看片段之外的原视频时，不制造假的成片位置
-  if (
-    currentTime.value < range.start - mediaTimeTolerance ||
-    currentTime.value > range.end + mediaTimeTolerance
-  ) {
-    return null
-  }
-
-  if (trimDrag.value) {
-    // 拖动中沿用原位草稿的坐标，让播放头跟随裁剪边缘。
-    return (
-      clip.projectStart +
-      currentTime.value -
-      clip.sourceStart
-    )
-  }
-
-  return getProjectTime(
-    projectClips.value,
-    clip.id,
-    currentTime.value,
-  )
-})
-// 原素材预览、裁剪草稿或切源等待时不显示可能属于旧画面的字幕。
-const subtitlePreviewTime = computed(() => assetPreview.value || trimDrag.value ||
-  (previewSource.value === 'project' && projectPreviewPhase.value !== 'playing' && projectPreviewPhase.value !== 'tail')
-  ? null : currentProjectTime.value)
-const backgroundAudioPlaying = computed(() => (projectPreviewPhase.value === 'tail' || (isVideoPlaying.value && isMediaReady.value)) &&
-  !assetPreview.value && !isTimelineInteracting.value &&
-  (previewSource.value !== 'project' || projectPreviewPhase.value === 'playing' || projectPreviewPhase.value === 'tail'))
+const currentProjectTime = computed(() => canvasPreviewTime.value)
 
 // 查看片段外的源视频时，不显示一个假的成片播放头。
 const showProjectPlayhead = computed(() => {
@@ -1008,11 +1081,19 @@ watch(
     closeTimelineMenu()
     assetPickerOpen.value = false // 路由复用时卸载选择器，取消旧列表和元数据读取。
     exportSnapshot.value = null // 路由复用页面时也卸载导出窗口，取消旧工程的任务。
+    canvasPreview.value = null
+    clearPreviewFrame()
+    canvasPreviewTime.value = 0
     metadataController?.abort()
     metadataController = null
+    selectedMetadataController?.abort()
+    sourceMetadata.clear()
+    previewResources.clear()
 
     // 清理上一个任务的建议、预览和拖拽状态。
     editorAgent.reset()
+    editorAgent.firstFrameAssetId = null
+    editorAgent.isFirstFrameBlocked = false
     stopRangePreview()
     clearTrimDrag()
     // 切任务不一定卸载页面，旧排序手势也必须结束。
@@ -1020,22 +1101,17 @@ watch(
     subtitleDrag.cancel()
     audioDrag.cancel()
     cancelTimelineScrub?.()
-    if (videoElement.value) releaseMedia(videoElement.value)
 
     assetPreview.value = null
     isLoading.value = true
     isMediaReady.value = false
     loadError.value = ''
     videoError.value = ''
-    videoSrc.value = ''
     assetId.value = ''
     taskAssetId.value = ''
     editorState.value = { assets: [], clips: [], selectedClipId: null, subtitles: [], audioClips: [] }
     selectedSubtitleId.value = null
     selectedAudioId.value = null
-    isVideoPlaying.value = false
-    emptyFrameTime.value = null
-    pendingProjectTime.value = null
     timelineZoom.value = 0
     audioError.value = ''
     subtitleError.value = ''
@@ -1049,11 +1125,16 @@ watch(
     isUploading.value = false
     isAddingAsset.value = false
     initialAssetId.value = ''
-    restoreSnapshot = null
-    pendingSourceTime = 0
     assetLoadState.value = {}
-    projectList.value = []
+    projectListError.value = ''
     savedSignature.value = signature()
+
+    // 所有编辑器入口都读取记录，且不等待列表再加载视频；列表失败不能阻断当前工程。
+    void getEditorProjectList().then(list => {
+      if (number === loadNumber) projectList.value = list
+    }).catch(() => {
+      if (number === loadNumber) projectListError.value = '项目列表暂不可用，仍可上传视频或继续编辑当前项目'
+    })
 
     try {
       if (routeProjectId) {
@@ -1061,30 +1142,17 @@ watch(
         if (number !== loadNumber) return
         savedProject.value = project
         projectName.value = project.name
-        restoreSnapshot = project.snapshot
         // 在媒体就绪前也保留已保存的快照，不被完整片段初始化覆盖。
         editorState.value = copyEditorState({ ...project.snapshot, assets: getSnapshotAssets(project.snapshot), subtitles: project.snapshot.subtitles ?? [], audioClips: getSnapshotAudioClips(project.snapshot) })
         savedSignature.value = signature()
         const selected = editorState.value.clips.find(c => c.id === editorState.value.selectedClipId) ?? editorState.value.clips[0]
         if (selected) {
           editorState.value.selectedClipId = selected.id
-          activateClipSource(selected)
-        } else {
-          // 有素材、无片段也是完整工程。不能因root assetId存在就加载并重新初始化。
-          restoreSnapshot = null
-          if (projectDuration.value > 0) emptyFrameTime.value = 0
+          void loadSelectedAsset(selected.assetId)
         }
         return
       }
-      if (!taskId.value) {
-        try {
-          const list = await getEditorProjectList()
-          if (number === loadNumber) projectList.value = list
-        } catch {
-          if (number === loadNumber) projectError.value = '项目列表暂不可用，仍可上传视频；请确认后端及数据库迁移已就绪'
-        }
-        return
-      }
+      if (!taskId.value) return
       // 查询本地任务，取得状态与已保存的资产ID。
       const task = await getVideoTask(taskId.value)
 
@@ -1107,9 +1175,7 @@ watch(
       editorState.value.assets = [{ id: task.assetId, name: '生成视频', duration: null }]
       assetLoadState.value[task.assetId] = 'loading'
 
-      // 使用已保存的本地视频，不使用方舟临时地址。
-      // 地址赋值后，video元素才开始加载媒体。
-      videoSrc.value = getAssetFileUrl(task.assetId)
+      void loadSelectedAsset(task.assetId)
     } catch (error) {
       if (number !== loadNumber) return
 
@@ -1131,105 +1197,20 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  clearPreviewFrame()
   loadNumber++
   metadataController?.abort()
-  // 离开编辑器后不再检查播放位置，也不让旧play()结果修改页面状态。
-  stopRangePreview()
-  if (videoElement.value) releaseMedia(videoElement.value)
+  selectedMetadataController?.abort()
+  previewResources.clear()
+  // 离页只释放，不走“返回正式预览”，否则临时区间会在卸载时又创建一次快照。
+  canvasPreviewPlayer.value?.pause()
+  canvasPreview.value = null
   clearTrimDrag()
   clipReorder.cancel()
   cancelTimelineScrub?.()
   window.removeEventListener('beforeunload', beforeUnload)
   window.removeEventListener('keydown', handleEditorKeydown)
 })
-
-// 读取视频文件的真实时长
-function handleLoadedMetadata(event?: Event) {
-  if (event && (event.currentTarget !== videoElement.value ||
-    videoElement.value?.getAttribute('src') !== videoSrc.value)) return
-  // 删除最后一段后、DOM尚未卸载时，旧节点也可能送来事件。
-  if (!assetId.value || !videoSrc.value) return
-  const continuingProjectPreview = previewSource.value === 'project'
-  // 成片裁剪可能自动切换到另一个素材，不能让自己的元数据回调清掉应用回执。
-  if (!(editorAgent.pending?.status === 'applied' &&
-    (editorAgent.pending.proposal.kind === 'trim_project' || editorAgent.pending.proposal.kind === 'trim_project_with_subtitle'))) editorAgent.reset()
-  // 自动连播切源也会触发这个事件，不能把自己的播放队列停止。
-  if (!continuingProjectPreview) stopRangePreview()
-  isMediaReady.value = false
-  clearTrimDrag()
-  clipReorder.cancel()
-  const video = videoElement.value
-
-  if (!video) {
-    return
-  }
-
-  if (!Number.isFinite(video.duration) || video.duration <= 0 || video.duration > 3600) {
-    assetLoadState.value[assetId.value] = 'error'
-    videoError.value = '无法读取视频时长，请检查视频文件（最长1小时）'
-    if (continuingProjectPreview) {
-      stopRangePreview()
-      previewError.value = '成片预览中断：无法读取素材时长'
-    }
-    return
-  }
-
-  totalDuration.value = video.duration
-  // 以真实像素尺寸适配预览，不把横屏/竖屏视频都强行塞进固定宽度盒子。
-  previewAspectRatio.value = video.videoWidth > 0 && video.videoHeight > 0
-    ? video.videoWidth / video.videoHeight : 16 / 9
-  currentTime.value = video.currentTime
-
-  // 每份素材只用自己的实际时长校验，不能拿A的时长验证B。
-  if (editorState.value.clips.some(c => c.assetId === assetId.value &&
-    !isValidTrimRange({ start: c.sourceStart, end: c.sourceEnd }, video.duration, 0))) {
-    assetLoadState.value[assetId.value] = 'error'
-    videoError.value = '保存的片段超出当前素材范围，未覆盖原项目，请检查素材'
-    if (continuingProjectPreview) {
-      stopRangePreview()
-      previewError.value = '成片预览中断：片段超出当前素材范围'
-    }
-    return
-  }
-  const createInitialClip = initialAssetId.value === assetId.value && !editorState.value.clips.length
-  const initializing = !!restoreSnapshot || createInitialClip
-  const asset = editorState.value.assets.find(a => a.id === assetId.value)
-  if (asset) asset.duration = video.duration
-  assetLoadState.value[assetId.value] = 'ready'
-  if (createInitialClip) {
-    // 只有首次导入素材，才建立完整片段；已保存项目走上面的恢复分支。
-    const initialClip: VideoClip = {
-      id: crypto.randomUUID(),
-      assetId: assetId.value,
-      sourceStart: 0,
-      sourceEnd: video.duration,
-    }
-    editorState.value = {
-      assets: editorState.value.assets,
-      clips: [initialClip],
-      selectedClipId: initialClip.id,
-      subtitles: editorState.value.subtitles,
-      audioClips: editorState.value.audioClips,
-    }
-  }
-  restoreSnapshot = null
-  initialAssetId.value = ''
-
-  // 新素材初始化也要让之前的编辑版本失效。
-  if (initializing) editRevision.value++
-
-  // 初始化不是用户编辑，不应该进入撤销历史。
-  if (initializing) { undoStack.value = []; redoStack.value = [] }
-
-  trimError.value = ''
-  isMediaReady.value = true
-  // 切源后才能定位；loadedmetadata之前写currentTime可能失败或作用于旧文件。
-  if (pendingSourceTime) {
-    video.currentTime = pendingSourceTime
-    currentTime.value = pendingSourceTime
-  }
-  pendingSourceTime = 0
-}
 
 // 创建一份独立的编辑快照。
 // 需要保留一份不被后续修改影响的数据时
@@ -1254,11 +1235,8 @@ function applyEditorState(state: EditorState, preserveAgent = false) {
   audioDrag.cancel()
   assetPreview.value = null
   stopRangePreview()
-  emptyFrameTime.value = null
-  pendingProjectTime.value = null
   audioError.value = ''
   // 用户已经提交编辑或恢复历史，后续元数据只能验证，不能再执行初始化。
-  restoreSnapshot = null
   initialAssetId.value = ''
 
   // 再复制一次，避免正式数据与历史记录共用可修改的对象。
@@ -1273,27 +1251,22 @@ function applyEditorState(state: EditorState, preserveAgent = false) {
   editRevision.value++
   const selected = selectedClip.value
   if (selected) {
-    if (selected.assetId !== assetId.value || !videoSrc.value || videoError.value) activateClipSource(selected, selected.sourceStart, preserveAgent)
+    if (selected.assetId !== assetId.value || !isMediaReady.value || videoError.value) void loadSelectedAsset(selected.assetId, preserveAgent)
   } else {
     clearClipPreview(preserveAgent)
-    if (projectDuration.value > 0) emptyFrameTime.value = 0
   }
 }
 
 // 清的是播放器会话，不是素材集合、撤销栈或数据库里的资产文件。
 function clearClipPreview(preserveAgent = false) {
-  pendingProjectTime.value = null
+  selectedMetadataController?.abort()
   if (!preserveAgent) editorAgent.reset()
-  if (videoElement.value) releaseMedia(videoElement.value)
   clearTrimDrag()
   clipReorder.cancel()
   if (assetLoadState.value[assetId.value] === 'loading') delete assetLoadState.value[assetId.value]
-  pendingSourceTime = 0
   assetId.value = ''
-  videoSrc.value = ''
   isMediaReady.value = false
   totalDuration.value = 0
-  currentTime.value = 0
   videoError.value = ''
   trimError.value = ''
   previewError.value = ''
@@ -1308,13 +1281,10 @@ function deleteSelectedClip() {
   const following = next.clips[index] ?? next.clips[next.clips.length - 1]
   next.selectedClipId = following?.id ?? null
   editorAgent.reset()
-  // 原生controls播放不一定属于区间预览，也必须暂停被删除片段的播放。
-  videoElement.value?.pause()
   trimError.value = ''
   previewError.value = ''
   // 整次删除只提交一次，资产集合保持原样，不调用任何删除API。
   commitEditorChange(next)
-  if (following && following.assetId === assetId.value && isMediaReady.value) activateClipSource(following)
 }
 
 // 用户完成了一次新的有效编辑时,场景1：人工裁剪提交,场景2：拖拽松手,场景3：用户确认应用 AI 建议,场景4：以后分割片段
@@ -1358,9 +1328,7 @@ function commitProjectTracks(tracks: Pick<EditorState, 'clips' | 'subtitles' | '
   next.clips = tracks.clips; next.subtitles = tracks.subtitles; next.audioClips = tracks.audioClips
   next.selectedClipId = tracks.clips.some(clip => clip.id === next.selectedClipId)
     ? next.selectedClipId : tracks.clips[0]?.id ?? null
-  videoElement.value?.pause()
   commitEditorChange(next, true)
-  if (selectedClip.value && isMediaReady.value) activateClipSource(selectedClip.value, selectedClip.value.sourceStart, true)
 }
 
 function applyProjectWithSubtitle(range: TrimRange, input: SubtitleInput): ProjectSubtitleResult | null {
@@ -1383,18 +1351,22 @@ function addSubtitle() {
 }
 
 function insertSubtitle(input: SubtitleInput): Subtitle | null {
+  return insertSubtitles([input])?.[0] ?? null
+}
+
+function insertSubtitles(inputs: SubtitleInput[]): Subtitle[] | null {
   if (isLoading.value || isTimelineInteracting.value || assetPreview.value ||
-    (!isMediaReady.value && emptyFrameTime.value === null) || projectDuration.value <= 0 || editorState.value.subtitles.length >= 100) return null
+    projectDuration.value <= 0 || editorState.value.subtitles.length + inputs.length > 100) return null
   // 模型不能指定ID或样式；字幕范围已在HTTP入口校验，内部不重复解析。
-  const subtitle: Subtitle = { id: crypto.randomUUID(), ...input, fontSize: 36, color: '#ffffff' }
+  const subtitles: Subtitle[] = inputs.map(input => ({ id: crypto.randomUUID(), ...input, fontSize: 36, color: '#ffffff' }))
   const next = copyEditorState(editorState.value)
-  next.subtitles.push(subtitle)
-  videoElement.value?.pause()
+  next.subtitles.push(...subtitles)
   // 不在此reset Agent，否则AI应用自己时会清掉待确认记录和结果回传会话。
+  // 整组只提交一次；撤销/重做保存的是整组快照和原ID，不重新调用模型。
   commitEditorChange(next)
-  selectedSubtitleId.value = subtitle.id
+  selectedSubtitleId.value = subtitles[0]!.id
   selectedAudioId.value = null
-  return subtitle
+  return subtitles
 }
 
 function selectSubtitle(subtitle: Subtitle) {
@@ -1403,8 +1375,6 @@ function selectSubtitle(subtitle: Subtitle) {
   editorAgent.reset()
   // 选中对象与定位播放头分开：点击字幕只暂停，不跳到字幕起点。
   stopRangePreview()
-  const video = videoElement.value
-  if (video) { video.pause(); currentTime.value = video.currentTime }
   selectedSubtitleId.value = subtitle.id
   selectedAudioId.value = null
   subtitleError.value = ''
@@ -1430,7 +1400,6 @@ function updateSubtitle(event: Event, field: 'text' | 'start' | 'end' | 'fontSiz
   if (parsed.data[field] === subtitle[field]) { input.value = String(subtitle[field]); return }
   const next = copyEditorState(editorState.value)
   next.subtitles = next.subtitles.map(t => t.id === subtitle.id ? parsed.data : t)
-  videoElement.value?.pause()
   commitEditorChange(next)
 }
 
@@ -1439,15 +1408,13 @@ function deleteSubtitle() {
   if (!subtitle || isLoading.value || isTimelineInteracting.value) return
   const next = copyEditorState(editorState.value)
   next.subtitles = next.subtitles.filter(t => t.id !== subtitle.id)
-  videoElement.value?.pause()
   commitEditorChange(next)
 }
 
 function splitSelectedSubtitle() {
   const subtitle = selectedSubtitle.value
-  const video = videoElement.value
   if (!subtitle || isLoading.value || isTimelineInteracting.value || assetPreview.value ||
-    (emptyFrameTime.value === null && (!video || !isMediaReady.value))) return
+    projectDuration.value <= 0) return
   subtitleError.value = ''
   if (editorState.value.subtitles.length >= 100) {
     subtitleError.value = '当前项目最多100条字幕，请先删除不需要的字幕再分割'
@@ -1455,10 +1422,8 @@ function splitSelectedSubtitle() {
   }
 
   stopRangePreview()
-  video?.pause()
-  // 读取最新媒体位置，而不是只依赖较低频的timeupdate。
+  // 字幕直接读取唯一的成片时间。
   // 字幕使用成片时间：原素材第3秒并不一定等于作品第3秒。
-  if (video && emptyFrameTime.value === null) currentTime.value = video.currentTime
   const time = currentProjectTime.value
   const tolerance = Number.EPSILON * Math.max(1, subtitle.end) * 4
   if (time === null || time - subtitle.start + tolerance < 0.1 || subtitle.end - time + tolerance < 0.1) {
@@ -1540,21 +1505,17 @@ function setTrimRange(start: number, end: number) {
 }
 // 分割函数
 function splitSelectedClip() {
-  const video = videoElement.value
   const clip = selectedClip.value
 
   // 函数内部也要检查，不能只依赖按钮disabled。
-  if (!video || !isMediaReady.value || isTimelineInteracting.value || !clip) {
+  if (!isMediaReady.value || isTimelineInteracting.value || !clip) {
     return
   }
 
   trimError.value = ''
 
-  // 先暂停，再读取视频实际播放位置。
-  // currentTime这个ref可能还停留在上一次timeupdate的值。
-  video.pause()
-  const splitTime = video.currentTime
-  currentTime.value = splitTime
+  // 统一读取成片播放头换算出的源时间，不再依赖原生timeupdate。
+  const splitTime = currentTime.value
 
   const leftRange = {
     start: clip.sourceStart,
@@ -1608,10 +1569,8 @@ function splitSelectedClip() {
 
 // targetIndex是移动后的最终位置。
 function moveClipTo(clipId: string, targetIndex: number) {
-  const video = videoElement.value
 
   if (
-    !video ||
     !isMediaReady.value ||
     isTimelineInteracting.value
   ) {
@@ -1640,9 +1599,6 @@ function moveClipTo(clipId: string, targetIndex: number) {
   nextState.clips.splice(index, 1)
   nextState.clips.splice(targetIndex, 0, clip)
 
-  video.pause()
-  currentTime.value = video.currentTime
-
   trimError.value = ''
   previewError.value = ''
 
@@ -1663,7 +1619,6 @@ function selectClip(clipId: string) {
   if (isLoading.value || isTimelineInteracting.value) return
 
   const clip = editorState.value.clips.find(item => item.id === clipId)
-  const video = videoElement.value
 
   if (!clip) return
 
@@ -1673,12 +1628,9 @@ function selectClip(clipId: string) {
   selectedAudioId.value = null
 
   // 重复点击当前片段，不打断正在进行的预览或AI请求。
-  if (clip.id === editorState.value.selectedClipId && isMediaReady.value && emptyFrameTime.value === null && pendingProjectTime.value === null) return
-  emptyFrameTime.value = null
-  pendingProjectTime.value = null
+  if (clip.id === editorState.value.selectedClipId && isMediaReady.value) return
 
   stopRangePreview()
-  video?.pause()
 
   // 清除上一片段的建议，并停止接收它尚未返回的响应。
   // 不能让针对A片段的建议出现在B片段上。
@@ -1690,15 +1642,14 @@ function selectClip(clipId: string) {
   previewError.value = ''
 
   // 选择片段后，把画面定位到它在原素材中的起点。
-  activateClipSource(clip)
+  void loadSelectedAsset(clip.assetId)
+  seekProjectTime(projectClips.value.find(c => c.id === clip.id)!.projectStart)
 }
 
 // 撤销逻辑
 function undoTrim() {
   const change = undoStack.value[undoStack.value.length - 1]
   if (isLoading.value || isTimelineInteracting.value || !change) return
-
-  videoElement.value?.pause()
 
   // 恢复整个编辑状态，而不只是两个时间值。
   applyEditorState(change.before)
@@ -1712,8 +1663,6 @@ function redoTrim() {
   const change = redoStack.value[redoStack.value.length - 1]
   if (isLoading.value || isTimelineInteracting.value || !change) return
 
-  videoElement.value?.pause()
-
   applyEditorState(change.after)
 
   redoStack.value.pop()
@@ -1721,26 +1670,20 @@ function redoTrim() {
 }
 
 function setTrimStart() {
-  const video = videoElement.value
-  if (!video || !isMediaReady.value || isTimelineInteracting.value) {
+  if (!isMediaReady.value || isTimelineInteracting.value) {
     return
   }
 
-  // 先暂停，再读视频的实际位置，避免使用上次timeupdate留下的旧时间。
-  video.pause()
-  currentTime.value = video.currentTime
-  setTrimRange(video.currentTime, trimEnd.value)
+  const time = currentTime.value
+  setTrimRange(time, trimEnd.value)
 }
 
 function setTrimEnd() {
-  const video = videoElement.value
-  if (!video || !isMediaReady.value || isTimelineInteracting.value) {
+  if (!isMediaReady.value || isTimelineInteracting.value) {
     return
   }
-
-  video.pause()
-  currentTime.value = video.currentTime
-  setTrimRange(trimStart.value, video.currentTime)
+  const time = currentTime.value
+  setTrimRange(trimStart.value, time)
 }
 
 function resetTrim() {
@@ -1749,11 +1692,10 @@ function resetTrim() {
 }
 
 function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
-  const video = videoElement.value
   const handle = event.currentTarget//获取当前的button，会区分左还是右
   const width = timelineElement.value?.getBoundingClientRect().width ?? 0
   // 只接受主指针的左键；第二根手指不能接管正在进行的拖动。
-  if (!video || !isMediaReady.value || isTimelineInteracting.value ||
+  if (!isMediaReady.value || isTimelineInteracting.value ||
     event.button !== 0 || !event.isPrimary || width <= 0 ||
     !(handle instanceof HTMLElement)) return
 
@@ -1767,8 +1709,6 @@ function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
 
   assetPreview.value = null
   stopRangePreview()
-  video.pause()
-  currentTime.value = video.currentTime
   trimError.value = ''
   previewError.value = ''
   suppressTimelineClick = true
@@ -1781,9 +1721,35 @@ function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
     // 固定本次手势使用的时间比例。
     axisDuration: projectDuration.value,
     originalRange: { start: trimStart.value, end: trimEnd.value },
-    originalTime: video.currentTime,
+    originalProjectTime: canvasPreviewTime.value,
   }
   trimDraft.value = { ...trimDrag.value.originalRange }
+  // 手柄可能扩展到原保留范围之外。用同一WebAV引擎查看完整源文件，
+  // 而不是把源时间强行夹在旧成片范围；临时快照不进历史/保存，也不播放原声。
+  const clip = selectedClip.value!
+  const projectStart = projectClips.value.find(c => c.id === clip.id)!.projectStart
+  const sourceTime = edge === 'start' ? clip.sourceStart : clip.sourceEnd
+  retainPreviewFrame()
+  canvasPreviewStatus.value = { ready: false, playing: false, seeking: false, preparing: true }
+  canvasPreview.value = {
+    snapshot: { ...projectInput().snapshot, clips: [{ ...clip, sourceStart: 0, sourceEnd: totalDuration.value, volume: 0 }], subtitles: [], audioClips: [] },
+    start: sourceTime, number: ++previewNumber, kind: 'trim', offset: projectStart - clip.sourceStart, autoplay: false,
+  }
+  // 草稿每次move更新，画面最多约80ms定位一次；实际异步串行由预览组件负责。
+  let latestTime: number | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  function flushPreview() {
+    timer = null
+    if (latestTime === null) return
+    const time = latestTime
+    latestTime = null
+    seekSelectedSourceTime(time)
+    timer = setTimeout(flushPreview, 80)
+  }
+  trimPreview = {
+    request(time) { latestTime = time; if (timer === null) flushPreview() },
+    stop() { if (timer !== null) clearTimeout(timer) },
+  }
   window.addEventListener('keydown', handleDragKeydown)
   window.addEventListener('blur', cancelDragFromWindow)
   // 缩放窗口会改变“像素与秒”的比例，取消本次拖动比沿用旧坐标更明确。
@@ -1792,8 +1758,7 @@ function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
 
 function updateTrimDrag(event: PointerEvent) {
   const drag = trimDrag.value
-  const video = videoElement.value
-  if (!drag || !video || event.pointerId !== drag.pointerId) return
+  if (!drag || event.pointerId !== drag.pointerId) return
 
   // 始终基于按下时的范围计算，避免多次move累加产生漂移。
   // 例如500px表示5秒：移动100px就对应1秒，不受按在手柄哪一点影响。
@@ -1811,30 +1776,29 @@ function updateTrimDrag(event: PointerEvent) {
   }
   // 拖过边界时停在合法边缘，不持续弹错，也不让两端交叉。
   trimDraft.value = range
-  video.currentTime = drag.edge === 'start' ? range.start : range.end
-  currentTime.value = video.currentTime
+  trimPreview!.request(drag.edge === 'start' ? range.start : range.end)
 }
 
 function finishTrimDrag(event: PointerEvent) {
   if (!trimDrag.value || event.pointerId !== trimDrag.value.pointerId) return
+  const edge = trimDrag.value.edge
   // 使用松手位置再算一次，避免漏掉最后一次位移。
   updateTrimDrag(event)
   const range = trimDraft.value
   clearTrimDrag()
   // 一次手势只提交一次；后续撤销记录应放在这里的提交链路，而不是move中。
-  if (range) setTrimRange(range.start, range.end)
+  if (range && setTrimRange(range.start, range.end)) {
+    // 松手不受预览节流限制；清理旧调度后精确定位，不能让旧目标稍后覆盖它。
+    seekSelectedSourceTime(edge === 'start' ? range.start : range.end)
+  } else showProjectPreview()
 }
 
 function cancelTrimDrag(event?: PointerEvent) {
   const drag = trimDrag.value
   if (!drag || (event && event.pointerId !== drag.pointerId)) return
   clearTrimDrag()
-  // 正式范围从未被改动，丢弃草稿即可恢复；播放位置也回到拖动前。
-  const video = videoElement.value
-  if (video && isMediaReady.value) {
-    video.currentTime = drag.originalTime
-    currentTime.value = video.currentTime
-  }
+  // 草稿从未入历史；恢复按下时的成片位置，包括选中片段外的位置。
+  seekProjectTime(drag.originalProjectTime)
 }
 
 function handleDragKeydown(event: KeyboardEvent) {
@@ -1850,6 +1814,8 @@ function cancelDragFromWindow() {
 
 function clearTrimDrag() {
   const drag = trimDrag.value
+  trimPreview?.stop()
+  trimPreview = null
   // 先清状态再释放捕获：释放引发的lostpointercapture不能撤销刚提交的范围。
   trimDrag.value = null
   trimDraft.value = null
@@ -1861,80 +1827,47 @@ function clearTrimDrag() {
   }
 }
 
+// 临时试听或裁剪预览结束后恢复正式快照；不改变历史记录。
 function stopRangePreview() {
-  // 暂停时读取实际播放位置，而不是只记住较低频timeupdate的上一次值。
-  if (previewSource.value === 'project' && projectPreviewPhase.value === 'playing' && videoElement.value) {
-    currentTime.value = videoElement.value.currentTime
-  }
-  isVideoPlaying.value = false
-  const wasPreviewing = isPreviewing.value
-  isPreviewing.value = false
-  activePreviewRange.value = null
-  previewSource.value = null
-  projectPreview.value = null
-  projectPreviewPhase.value = null
-  previewRequestId++
-  // 先使编号失效，再取消等待；被取消的旧异步函数不能回写当前预览。
-  previewController?.abort()
-  previewController = null
-
-  if (previewFrameId !== null) {
-    cancelAnimationFrame(previewFrameId)
-    previewFrameId = null
-  }
-
-  // 原生pause事件也会调用这里，先清状态，避免重复暂停。
-  if (wasPreviewing) {
-    videoElement.value?.pause()
-  }
+  canvasPreviewPlayer.value?.pause()
+  if (canvasPreview.value && canvasPreview.value.kind !== 'project') showProjectPreview()
 }
-// 时间线“预览成片”默认从头；预览区按钮传入当前成片时间，复用同一队列继续播放。
-function previewProject(fromTime?: number) {
-  if ((editorState.value.clips.length && !isMediaReady.value) || isTimelineInteracting.value || isPreviewing.value || projectDuration.value <= 0) return
-
-  const clips = editorState.value.clips.map(clip => ({ ...clip }))
-
-  // 用各自的素材时长预检；播放到该文件时还会按真实元数据再次检查。
-  if (clips.some(clip => {
-    const asset = editorState.value.assets.find(a => a.id === clip.assetId)
-    return !asset || (asset.duration !== null && !isValidTrimRange(
-      { start: clip.sourceStart, end: clip.sourceEnd }, asset.duration, 0,
-    ))
-  })) {
-    previewError.value = '当前成片包含无法预览的片段'
-    return
-  }
-
-  const requested = fromTime ?? (emptyFrameTime.value !== null ? emptyFrameTime.value : 0)
-  const time = requested >= projectDuration.value ? 0 : Math.max(0, requested)
-  const target = locateProjectTime(projectClips.value, time)
-  assetPreview.value = null
-  stopRangePreview()
-  pendingProjectTime.value = null
-  previewError.value = ''
-  projectPreview.value = { clips, index: 0 }
-  previewSource.value = 'project'
-  isPreviewing.value = true
-
-  if (!clips.length || time >= videoDuration.value) {
-    startProjectTail(time)
-    return
-  }
-  emptyFrameTime.value = null
-
-  // 这里只建立本次队列。真正就绪后，playProjectClip再启动播放检查。
-  void playProjectClip(clips.findIndex(clip => clip.id === target!.clipId), target!.sourceTime)
+function previewProject() {
+  if (canTogglePlayback.value) toggleProjectPlayback()
 }
-
 function toggleProjectPlayback() {
-  if (isPreviewing.value) { stopRangePreview(); return }
-  // 空画面和等待位置已有独立成片坐标；正常视频则先读最新原生时间再映射。
-  if (emptyFrameTime.value === null && pendingProjectTime.value === null && videoElement.value && isMediaReady.value) {
-    currentTime.value = videoElement.value.currentTime
-  }
-  previewProject(currentProjectTime.value ?? 0)
+  canvasPreviewPlayer.value!.toggle()
 }
-
+async function previewTrimRange() {
+  await playRange({ start: trimStart.value, end: trimEnd.value }, 'selection')
+}
+async function playRange(range: TrimRange, kind: 'selection' | 'agent') {
+  const clip = selectedClip.value
+  if (!clip || !isMediaReady.value || isTimelineInteracting.value || !isValidTrimRange(range, totalDuration.value)) return
+  stopRangePreview()
+  assetPreview.value = null
+  const projectStart = projectClips.value.find(c => c.id === clip.id)!.projectStart
+  const offset = projectStart + range.start - clip.sourceStart
+  const duration = range.end - range.start
+  // 临时预览只引用所选源范围，不提交工程/历史。字幕和音乐取同一成片窗口的交集。
+  const subtitles = previewSubtitles.value
+    .filter(s => s.end > offset && s.start < offset + duration)
+    .map(s => ({ ...s, start: Math.max(0, s.start - offset), end: Math.min(duration, s.end - offset) }))
+  const audioClips = editorState.value.audioClips
+    .filter(a => audioClipEnd(a) > offset && a.start < offset + duration)
+    .map(a => {
+      const start = Math.max(offset, a.start), end = Math.min(offset + duration, audioClipEnd(a))
+      return { ...a, start: start - offset, sourceStart: a.sourceStart + start - a.start,
+        sourceEnd: a.sourceStart + end - a.start }
+    })
+  canvasPreviewTime.value = offset
+  retainPreviewFrame()
+  canvasPreviewStatus.value = { ready: false, playing: false, seeking: false, preparing: true }
+  canvasPreview.value = {
+    snapshot: { ...projectInput().snapshot, clips: [{ ...clip, sourceStart: range.start, sourceEnd: range.end }], subtitles, audioClips },
+    start: 0, number: ++previewNumber, kind, offset, autoplay: true,
+  }
+}
 function handleEditorKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') { closeTimelineMenu(); return }
   if (event.code !== 'Space' || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.isComposing) return
@@ -1959,7 +1892,6 @@ function openTimelineMenu(event: MouseEvent, kind: 'video' | 'subtitle' | 'audio
   if (kind === 'video') {
     // 连播会自动切换selectedClip；打开对象菜单先暂停，防止命令落到下一片段。
     stopRangePreview()
-    videoElement.value?.pause()
     selectClip(id!)
   }
   else if (kind === 'subtitle') selectSubtitle(editorState.value.subtitles.find(t => t.id === id)!)
@@ -2011,248 +1943,11 @@ function runTimelineMenuAction(action: 'split' | 'delete' | 'undo' | 'redo' | 's
   else toggleProjectPlayback()
 }
 
-// 视频覆盖之外仍有音频/字幕：不再用video.currentTime夹回5秒。
-// 此阶段用单调时钟推进成片位置；音乐组件仍按成片时间映射到素材并纠偏。
-function startProjectTail(time: number) {
-  if (previewFrameId !== null) cancelAnimationFrame(previewFrameId)
-  projectPreviewPhase.value = 'tail'
-  activePreviewRange.value = null
-  emptyFrameTime.value = time
-  videoElement.value?.pause()
-  isVideoPlaying.value = false
-  const started = performance.now()
-  function tick() {
-    emptyFrameTime.value = Math.min(projectDuration.value, time + (performance.now() - started) / 1000)
-    if (emptyFrameTime.value >= projectDuration.value) { stopRangePreview(); return }
-    previewFrameId = requestAnimationFrame(tick)
-  }
-  previewFrameId = requestAnimationFrame(tick)
-}
-
-// 切换到指定片段；首次可从片段中途继续，后续片段默认从素材入点播放。
-async function playProjectClip(index: number, fromSourceTime?: number) {
-  const sequence = projectPreview.value
-  const clip = sequence?.clips[index]
-
-  if (!sequence || !clip || previewSource.value !== 'project') return
-  const sourceTime = fromSourceTime ?? clip.sourceStart
-  pendingProjectTime.value = getProjectTime(buildProjectClips(sequence.clips), clip.id, sourceTime)
-
-  previewController?.abort()
-  // 同一片段的metadata/seek/play共用信号；停止时整条等待链一起失效。
-  const controller = new AbortController()
-  previewController = controller
-  // 即使旧Promise已经完成，编号也能阻止它在await之后接管新一次预览。
-  const requestId = ++previewRequestId
-  const isCurrent = () => requestId === previewRequestId && previewSource.value === 'project' && !controller.signal.aborted
-  const needsSource = clip.assetId !== assetId.value || !isMediaReady.value || !!videoError.value
-  projectPreviewPhase.value = needsSource ? 'loading' : 'seeking'
-  if (previewFrameId !== null) cancelAnimationFrame(previewFrameId)
-  previewFrameId = null
-  // 先标记过渡阶段，再暂停；自己的pause事件不能被误判成用户停止。
-  videoElement.value?.pause()
-
-  // 先更新范围，再定位，避免媒体事件继续使用上一段的范围。
-  projectPreview.value = { ...sequence, index }
-  activePreviewRange.value = {
-    start: clip.sourceStart,
-    end: clip.sourceEnd,
-  }
-
-  if (editorState.value.selectedClipId !== clip.id) {
-    editorAgent.reset()
-    editorState.value.selectedClipId = clip.id
-  }
-
-  try {
-    if (needsSource) {
-      // 不用selectClip：它表示用户手动选择，会停止当前预览。
-      // 记录目标位置，仍等元数据校验通过后才seek；等待中暂停也应显示正确目标画面。
-      activateClipSource(clip, sourceTime)
-      await nextTick() // keyed video要等Vue完成DOM替换。
-      if (!isCurrent()) return
-      const loadingVideo = videoElement.value
-      if (!loadingVideo) throw new Error('播放器尚未创建')
-      await waitForMetadata(loadingVideo, controller.signal)
-      if (!isCurrent() || loadingVideo !== videoElement.value) return
-      // 缓存命中时readyState可能先于事件回调就绪；仍走同一份实际范围校验。
-      if (!isMediaReady.value) handleLoadedMetadata()
-    }
-    const video = videoElement.value
-    if (!video || !isMediaReady.value || !isValidTrimRange(
-      { start: clip.sourceStart, end: clip.sourceEnd }, totalDuration.value, 0,
-    )) throw new Error('片段超出素材实际时长')
-
-    projectPreviewPhase.value = 'seeking'
-    await seekVideo(video, sourceTime, controller.signal)
-    if (!isCurrent() || video !== videoElement.value) return
-    currentTime.value = video.currentTime
-    pendingProjectTime.value = null // 真实媒体已经定位，之后重新使用源→成片映射。
-    projectPreviewPhase.value = 'playing'
-    // 同源片段共用video节点；也要在play前应用这一段音量，不能沿用上一段。
-    video.volume = clip.volume ?? 1
-    const playing = playVideo(video, controller.signal)
-    checkPreviewFrame()
-    await playing
-    // play的晚到回执不修改新会话，停止时pause已阻断旧播放。
-  } catch (error) {
-    if (!isCurrent()) return
-    const failedWhileLoading = !isMediaReady.value
-    stopRangePreview()
-    const reason = error instanceof Error ? error.message : '媒体操作失败'
-    previewError.value = `成片预览未能继续：${reason}，${failedWhileLoading ? '请重新选择片段后重试' : '请重新点击预览'}`
-    if (failedWhileLoading) {
-      // 移除失败节点，后续重新选择该片段时可真正重建并重试加载。
-      assetLoadState.value[assetId.value] = 'error'
-      videoError.value = reason
-    }
-  }
-}
-
-async function previewTrimRange() {
-  if (isPreviewing.value) return
-  await playRange({ start: trimStart.value, end: trimEnd.value }, 'selection')
-}
-
-async function playRange(range: TrimRange, source: 'selection' | 'agent') {
-  const video = videoElement.value
-  if (!video || !isMediaReady.value || isTimelineInteracting.value || !isValidTrimRange(range, totalDuration.value)) return
-
-  assetPreview.value = null
-  stopRangePreview()
-  previewError.value = ''
-  pendingProjectTime.value = null
-  const requestId = ++previewRequestId
-  activePreviewRange.value = { ...range }
-  previewSource.value = source
-  isPreviewing.value = true
-  video.currentTime = range.start
-  currentTime.value = video.currentTime
-  checkPreviewFrame()
-
-  try {
-    // 浏览器可能拒绝播放，不能只更新按钮就认为视频一定播放成功。
-    await video.play()
-  } catch {
-    if (requestId !== previewRequestId) return
-    stopRangePreview()
-    previewError.value = '区间预览未能开始，请再次点击预览'
-  }
-}
-
-function checkPreviewFrame() {
-  previewFrameId = null
-  handleTimeUpdate()
-  const range = activePreviewRange.value
-  if (isPreviewing.value && range && (previewSource.value !== 'project' || projectPreviewPhase.value === 'playing')) {
-    // timeupdate频率较低；前台每个绘制帧检查一次，减小越过终点的延迟。
-    // 时间始终读取video.currentTime，不自己累加，缓冲时也不会虚假前进。
-    previewFrameId = requestAnimationFrame(checkPreviewFrame)
-  }
-}
-
-function handleVideoPause(event?: Event) {
-  if (event && event.currentTarget !== videoElement.value) return
-  const video = videoElement.value
-
-  if (previewSource.value === 'project' && projectPreviewPhase.value !== 'playing') return
-
-  if (
-    previewSource.value === 'project' &&
-    video &&
-    (video.ended || !video.paused)
-  ) {
-    // 原文件结束产生的pause交给ended处理。
-    // 已经恢复播放时，也忽略晚到的旧pause事件。
-    return
-  }
-
-  isVideoPlaying.value = false
-  stopRangePreview()
-}
-
-function handleVideoEnded(event?: Event) {
-  if (event && event.currentTarget !== videoElement.value) return
-  isVideoPlaying.value = false
-  if (previewSource.value === 'project') {
-    // 原文件末尾不一定是最后一个编辑片段。
-    // 但晚到的旧ended事件不能再次切段。
-    if (videoElement.value?.ended) {
-      handleTimeUpdate()
-    }
-    return
-  }
-
-  stopRangePreview()
-}
-
-// 当视频播放进度变化时触发，同步当前播放位置
-function handleTimeUpdate(event?: Event) {
-  if (event && event.currentTarget !== videoElement.value) return
-  const video = videoElement.value
-  if (!video || !isMediaReady.value) return
-
-  const range = activePreviewRange.value
-
-  // 加载、定位期间的currentTime不是正在播放的进度，不能再次切段。
-  if (previewSource.value === 'project' && projectPreviewPhase.value !== 'playing') return
-
-  if (isPreviewing.value && range) {
-    // 定位尚未完成时，不对过渡中的媒体状态重复切段。
-    if (previewSource.value === 'project' && video.seeking) {
-      currentTime.value = video.currentTime
-      return
-    }
-
-    if (video.currentTime >= range.end) {
-      const sequence = projectPreview.value
-      const nextIndex = (sequence?.index ?? -1) + 1
-
-      if (
-        previewSource.value === 'project' &&
-        sequence &&
-        nextIndex < sequence.clips.length
-      ) {
-        // 例如A为源0～2，B为源3～5：
-        // A结束就跳到源3，不播放裁掉的2～3秒。
-        void playProjectClip(nextIndex)
-        return
-      }
-
-      if (previewSource.value === 'project' && projectDuration.value > videoDuration.value) {
-        currentTime.value = range.end
-        video.currentTime = range.end
-        startProjectTail(videoDuration.value)
-        return
-      }
-      // 单区间预览，或成片确实已经结束。
-      stopRangePreview()
-      video.currentTime = range.end
-    } else if (video.currentTime < range.start - mediaTimeTolerance) {
-      video.currentTime = range.start
-    }
-  }
-
-  currentTime.value = video.currentTime
-}
-
-function handleVideoPlaying(event: Event) {
-  if (event.currentTarget !== videoElement.value) return
-  if (videoElement.value!.paused || videoElement.value!.seeking) return
-  currentTime.value = videoElement.value!.currentTime
-  isVideoPlaying.value = true
-}
-function handleVideoWaiting(event: Event) {
-  if (event.currentTarget !== videoElement.value) return
-  isVideoPlaying.value = false // seek/缓冲期间音乐也暂停，恢复playing后按成片时间重新对齐。
-  handleTimeUpdate(event)
-}
-
 // 刻度、空白和播放头都能拖动定位；片段/字幕本体仍使用各自的编辑手势。
 function startTimelineScrub(event: PointerEvent) {
   suppressTimelineClick = false
   if (event.target instanceof Element && event.target.closest('.video-clip, .subtitle-clip, .audio-clip')) return
-  if (isLoading.value || isTimelineInteracting.value || event.button !== 0 || !event.isPrimary) return
+  if (isLoading.value || !canSeekTimeline.value || event.button !== 0 || !event.isPrimary) return
   const timeline = event.currentTarget as HTMLElement
   const { left, width } = timeline.getBoundingClientRect()
   const duration = projectDuration.value
@@ -2312,7 +2007,7 @@ function startTimelineScrub(event: PointerEvent) {
 // 保留普通click定位，也供视频片段点击使用；拖动产生的click在这里消费。
 function handleTimelineClick(event: MouseEvent) {
   // 拖拽松手可能额外触发click，不能误执行定位。
-  if (isTimelineInteracting.value || suppressTimelineClick) {
+  if (!canSeekTimeline.value || suppressTimelineClick) {
     suppressTimelineClick = false
     return
   }
@@ -2346,65 +2041,44 @@ function handleTimelineClick(event: MouseEvent) {
   seekProjectTime(ratio * projectDuration.value)
 }
 
-// 点击和拖动播放头都复用“成片秒数→素材位置”的映射。
+// 成片秒数直接传给唯一WebAV预览；临时建议预览定位时先回正式工程。
 function seekProjectTime(time: number) {
-  pendingProjectTime.value = null
-  const bounded = Math.max(0, Math.min(projectDuration.value, time))
-  if (bounded >= videoDuration.value && projectDuration.value > videoDuration.value) {
-    assetPreview.value = null
-    stopRangePreview()
-    videoElement.value?.pause()
-    emptyFrameTime.value = bounded
-    return
-  }
-  const target = locateProjectTime(
-    projectClips.value,
-    time,
-  )
-
-  if (!target) {
-    return
-  }
-
-  emptyFrameTime.value = null
-
   assetPreview.value = null
-  // 新定位需要退出旧区间预览。
-  // 否则旧片段的预览限制可能把播放位置拉回去。
-  stopRangePreview()
-  videoElement.value?.pause()
+  if (canvasPreview.value?.kind !== 'project') { showProjectPreview(time); return }
+  const target = Math.max(0, Math.min(projectDuration.value, time))
+  canvasPreviewTime.value = target
+  if (canvasPreviewStatus.value.ready) canvasPreviewPlayer.value!.seek(target)
+  else canvasPreview.value = { ...canvasPreview.value, start: target }
+}
 
-  if (editorState.value.selectedClipId !== target.clipId) {
-    editorAgent.reset()
-    editorState.value.selectedClipId = target.clipId
+// 素材面板只显示操作许可；实际操作仍经原入口校验、提交与记录历史。
+const mediaPanelControls = computed(() => {
+  const available = !isLoading.value && !isTimelineInteracting.value
+  const initialAssetPending = !!initialAssetId.value && !videoError.value
+  const canImportVideo = available && !isSaving.value && !initialAssetPending && editorState.value.assets.length < 10
+  return {
+    uploadVideo: canImportVideo && !isUploading.value,
+    chooseAsset: canImportVideo && editorState.value.clips.length < 200,
+    previewAsset: available,
+    addAsset: available && !initialAssetPending && editorState.value.clips.length < 200,
+    uploadAudio: available && !isSaving.value && isMediaReady.value && !editorState.value.audioClips.length,
+    selectAudio: !isTimelineInteracting.value,
   }
+})
 
-  trimError.value = ''
-  previewError.value = ''
-
-  // 播放器接收素材时间，不是成片时间。
-  const clip = editorState.value.clips.find(c => c.id === target.clipId)
-  if (clip) activateClipSource(clip, target.sourceTime)
-}
-
-
-// 处理视频文件请求或解码失败
-function handleVideoError(event?: Event) {
-  if (!assetId.value || !videoSrc.value) return
-  if (event && (event.currentTarget !== videoElement.value ||
-    videoElement.value?.getAttribute('src') !== videoSrc.value)) return
-  const wasProjectPreview = previewSource.value === 'project'
-  cancelTimelineScrub?.()
-  editorAgent.reset()
-  clearTrimDrag()
-  clipReorder.cancel()
-  stopRangePreview()
-  isMediaReady.value = false
-  assetLoadState.value[assetId.value] = 'error'
-  if (videoElement.value) releaseMedia(videoElement.value)
-  videoError.value = '视频加载失败，文件可能不存在或格式不受支持'
-  if (wasProjectPreview) previewError.value = '成片预览中断：视频文件读取或解码失败，未修改工程内容'
-}
+// 只整理视频属性面板需要的展示值，不复制或修改正式工程。
+const inspectorVideo = computed(() => selectedClip.value ? {
+  name: assetName(selectedClip.value.assetId),
+  index: selectedClipIndex.value + 1,
+  duration: isMediaReady.value ? totalDuration.value : editorState.value.assets.find(a => a.id === selectedClip.value!.assetId)?.duration ?? 0,
+  range: displayedRange.value,
+  keptDuration: clipDuration.value,
+  volume: selectedVideoVolume.value,
+  ready: isMediaReady.value,
+  transitioning: false,
+  hasError: Boolean(videoError.value),
+  aspectRatio: previewAspectRatio.value,
+} : null)
 
 function backToCreate() {
   void router.push('/create')
@@ -2502,137 +2176,23 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             ><EditorIcon name="text" /><span><strong>{{ subtitle.text }}</strong>
               <small>{{ subtitle.start.toFixed(2) }} ～ {{ subtitle.end.toFixed(2) }} 秒</small></span></button>
           </section>
-          <section v-show="activePanel === 'media'" class="media-library">
-            <div class="library-heading">
-              <strong>我的素材</strong><span>{{ editorState.assets.length }} / 10</span>
-            </div>
-            <label
-              class="upload-video"
-              :class="{
-                'is-disabled':
-                  isLoading ||
-                  isUploading ||
-                  isSaving ||
-                  isTimelineInteracting ||
-                  (!!initialAssetId && !videoError) ||
-                  editorState.assets.length >= 10,
-              }"
-            >
-              <EditorIcon name="plus" />{{ isUploading ? '正在上传并读取素材…' : '导入视频' }}
-              <input
-                type="file"
-                accept="video/mp4,video/webm,.mp4,.webm"
-                :disabled="
-                  isLoading ||
-                  isUploading ||
-                  isSaving ||
-                  isTimelineInteracting ||
-                  (!!initialAssetId && !videoError) ||
-                  editorState.assets.length >= 10
-                "
-                @change="uploadVideo"
-              />
-            </label>
-            <button type="button" class="choose-library-video" title="复用已有视频，当前项目最多10份素材、200个片段"
-              :disabled="isLoading || isSaving || isTimelineInteracting || (!!initialAssetId && !videoError) || editorState.assets.length >= 10 || editorState.clips.length >= 200"
-              @click="openAssetPicker"><EditorIcon name="film" />从资产库选择</button>
-            <p class="library-hint">MP4 / WebM · 单个文件不超过 100 MB</p>
-            <ul class="project-assets">
-              <li
-                v-for="asset in editorState.assets"
-                :key="asset.id"
-                class="project-asset"
-                :class="{ 'is-current': asset.id === (assetPreview?.asset.id ?? assetId) }"
-              >
-                <div class="asset-cover">
-                  <button
-                    type="button"
-                    class="asset-preview-button"
-                    :title="`预览素材：${asset.name}`"
-                    :disabled="isLoading || isTimelineInteracting"
-                    @click="previewAsset(asset)"
-                  >
-                    <AssetThumbnail :asset-id="asset.id" />
-                    <span class="asset-type">视频</span>
-                    <span class="asset-duration">{{ asset.duration?.toFixed(2) ?? '—' }}s</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="asset-add"
-                    title="再次加入时间线"
-                    :disabled="
-                      isLoading ||
-                      isTimelineInteracting ||
-                      (!!initialAssetId && !videoError) ||
-                      editorState.clips.length >= 200
-                    "
-                    @click="addAssetClip(asset.id)"
-                  >
-                    <EditorIcon name="plus" /><span class="tool-caption">再次加入时间线</span>
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  class="asset-name"
-                  :title="asset.name"
-                  :disabled="isLoading || isTimelineInteracting"
-                  @click="previewAsset(asset)"
-                >
-                  {{ asset.name }}
-                </button>
-                <span class="asset-state" :class="assetLoadState[asset.id]"
-                  ><i></i
-                  >{{
-                    assetLoadState[asset.id] === 'loading'
-                      ? '读取中'
-                      : assetLoadState[asset.id] === 'error'
-                        ? '读取失败'
-                        : assetLoadState[asset.id] === 'ready'
-                          ? '已就绪'
-                          : '待验证'
-                  }}</span
-                >
-              </li>
-            </ul>
-            <div v-if="!editorState.assets.length" class="library-empty">
-              <span><EditorIcon name="film" /></span><strong>从一份素材开始</strong>
-              <p>上传视频或从资产库选择，在时间线中继续剪辑</p>
-            </div>
-            <p class="library-tip">
-              <EditorIcon name="plus" /><span
-                >导入会追加新片段，不覆盖已有剪辑。点击素材上的 + 可再次入轨。</span
-              >
-            </p>
-            <section class="music-library">
-              <div class="library-heading"><strong>背景音乐</strong><span>一首音乐 · 可分割</span></div>
-              <label class="upload-video upload-audio" :class="{ 'is-disabled': isLoading || isSaving || isTimelineInteracting || !isMediaReady || !!editorState.audioClips.length }">
-                <EditorIcon name="music" />{{ editorState.audioClips.length ? '已有背景音乐' : '导入音乐' }}
-                <input type="file" accept="audio/mpeg,audio/wav,.mp3,.wav"
-                  :disabled="isLoading || isSaving || isTimelineInteracting || !isMediaReady || !!editorState.audioClips.length"
-                  @change="uploadAudio" />
-              </label>
-              <p class="library-hint">MP3 / WAV · 最多20 MB、1小时；先导入视频</p>
-              <button v-for="(audio, index) in editorState.audioClips" :key="audio.id" type="button" class="audio-list-item"
-                :class="{ 'is-selected': audio.id === selectedAudioId }" :disabled="isTimelineInteracting" @click="selectAudio(audio.id)">
-                <EditorIcon name="music" /><span>{{ audio.name }} · 片段{{ index + 1 }}</span>
-              </button>
-            </section>
-            <section v-if="!assetId && projectList.length" class="saved-projects">
-              <h4>继续编辑</h4>
-              <RouterLink
-                v-for="project in projectList"
-                :key="project.id"
-                :to="`/projects/${encodeURIComponent(project.id)}/editor`"
-                ><EditorIcon name="film" /><span>{{ project.name }}</span
-                ><EditorIcon name="chevron"
-              /></RouterLink>
-            </section>
-          </section>
+          <EditorMediaPanel
+            v-show="activePanel === 'media'"
+            :assets="editorState.assets" :audio-clips="editorState.audioClips"
+            :projects="availableProjects" :asset-load-state="assetLoadState"
+            :current-asset-id="assetPreview?.asset.id ?? assetId"
+            :selected-audio-id="selectedAudioId" :current-project-id="savedProject?.id ?? null"
+            :project-list-error="projectListError" :uploading="isUploading"
+            :controls="mediaPanelControls" :silent-loading="canvasPreviewStatus.preparing"
+            @upload-video="uploadVideo" @upload-audio="uploadAudio"
+            @choose-asset="openAssetPicker" @preview-asset="previewAsset"
+            @add-asset="addAssetClip" @select-audio="selectAudio"
+          />
           <section v-show="activePanel === 'agent'" class="agent-panel">
             <div class="agent-intro-icon"><EditorIcon name="sparkles" /></div>
             <h3>Agent 编辑助手</h3>
             <p class="trim-note">
-              可裁剪当前视频片段、保留整条成片的指定范围，或添加一条字幕；也支持“先裁成片，再在新成片加一条字幕”的固定组合，一次确认和撤销。成片裁剪同步截取字幕和音乐并前移。不重新生成、不修改原文件。保存项目可恢复编辑结果，AI建议和撤销历史仅在本次页面保留。
+              可裁剪片段或成片、添加字幕，也可为已保存项目生成一个新的5秒片段。空项目无需先上传视频。创作需要单独确认，成功后再追加到视频轨末尾；原文件不变，追加可撤销，保存可恢复。
             </p>
             <section v-if="editorAgent.clarifications.length" class="agent-clarifications">
               <div v-for="(turn, index) in editorAgent.clarifications" :key="index">
@@ -2642,35 +2202,52 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
               <p class="trim-note">{{ editorAgent.clarificationLimitReached ? '已达到4轮澄清，请重新开始并合并描述需求。' : '可在下方直接补充，已保留上面的问答。' }}切换编辑目标或修改工程会结束本次澄清；刷新不保留。</p>
               <button type="button" @click="editorAgent.reset(); editorAgent.instruction = ''">重新开始</button>
             </section>
+            <section v-if="editorAgent.generationSource" class="agent-generation-reference">
+              <strong>基于指定生成方案重新创作</strong>
+              <p>来源：记录 {{ editorAgent.generationSource.id.slice(-6) }} · {{ editorAgent.generationSource.ratio }}</p>
+              <details><summary>查看原生成方案</summary><p>{{ editorAgent.generationSource.prompt }}</p></details>
+              <p>请在下方填写修改要求。引用的是文字方案，不是视频画面；新结果不会覆盖原视频或时间线。</p>
+              <button type="button" @click="editorAgent.reset()">取消引用</button>
+            </section>
             <form class="agent-trim-form" @submit.prevent="editorAgent.propose">
+              <EditorFirstFrame :key="`${savedProject?.id ?? 'draft'}:${editorAgent.generationSource?.id ?? ''}`" :model-value="editorAgent.firstFrameAssetId"
+                :disabled="!savedProject || isLoading || isTimelineInteracting"
+                @update:model-value="editorAgent.setFirstFrame" @blocked="editorAgent.isFirstFrameBlocked = $event" />
               <label for="trim-instruction">描述编辑要求</label>
               <textarea
                 id="trim-instruction"
+                ref="agentInstructionElement"
                 v-model="editorAgent.instruction"
                 rows="4"
                 maxlength="1000"
-                placeholder="例如：在成片第1到3秒添加字幕：今天也要开心"
-                :disabled="!isMediaReady || isTimelineInteracting || !!assetPreview"
+                :placeholder="editorAgent.generationSource ? '例如：动作改成慢跑，风格改成动画，先给方案' : '例如：生成一个5秒的小狗追球结尾，原有内容不要动'"
+                :disabled="!canAskAgent || isTimelineInteracting"
               ></textarea>
               <button
                 type="submit"
                 :disabled="
-                  !isMediaReady ||
-                  !!assetPreview ||
+                  !canAskAgent ||
                   isTimelineInteracting ||
                   editorAgent.isPlanning ||
+                  editorAgent.isFirstFrameBlocked ||
                   editorAgent.clarificationLimitReached ||
                   !editorAgent.instruction.trim()
                 "
               >
                 {{ editorAgent.isPlanning ? '正在整理建议……' : editorAgent.clarifications.length ? '继续补充' : '请求编辑建议' }}
               </button>
-              <p class="trim-note">请求会调用文本模型；只有点击“应用建议”才修改工程。每轮一个单动作或一个固定两步组合，不执行任意动作列表。</p>
+              <p class="trim-note">请求会调用文本模型；按内容裁剪或画面配文时 Agent 可按需读取所选视频（MP4，最大20MB），可能消耗理解额度。每次最多读取一次，失败不自动重试。画面配文不是逐字语音字幕。编辑建议点击应用才修改工程，新片段点击确认才生成。{{ editorAgent.generationSource ? '当前只修改指定生成方案，取消引用后可请求编辑原工程。' : !isMediaReady && projectCreationContext ? '当前没有可操作的视频，只能创作新视频或补充需求。' : savedProject ? '' : '生成新片段前，请先保存项目，空项目也可以保存。' }}</p>
             </form>
             <p v-if="editorAgent.error" class="trim-error">{{ editorAgent.error }}</p>
+            <details v-if="editorAgent.observation" class="agent-video-observation">
+              <summary>Agent 已读取所选视频 · 查看判断依据</summary>
+              <p>分析范围：原素材 {{ editorAgent.observation.range.start.toFixed(2) }} ～ {{ editorAgent.observation.range.end.toFixed(2) }} 秒</p>
+              <p class="agent-trim-message">{{ editorAgent.observation.content }}</p>
+              <p class="trim-note">时间为 AI 估计，请先预览核对。读取视频本身不修改工程；只有应用建议才提交编辑，之后仍可撤销或微调。</p>
+            </details>
             <p v-if="editorAgent.message && !editorAgent.clarifications.length" class="agent-trim-message">{{ editorAgent.message }}</p>
             <section v-if="editorAgent.pending" class="agent-trim-proposal">
-              <h4>{{ editorAgent.pending.proposal.kind === 'trim_video' ? '裁剪建议' : editorAgent.pending.proposal.kind === 'trim_project' ? '成片裁剪建议' : editorAgent.pending.proposal.kind === 'trim_project_with_subtitle' ? '组合编辑建议' : '添加字幕建议' }}</h4>
+              <h4>{{ editorAgent.pending.proposal.kind === 'trim_video' ? '裁剪建议' : editorAgent.pending.proposal.kind === 'trim_project' ? '成片裁剪建议' : editorAgent.pending.proposal.kind === 'trim_project_with_subtitle' ? '组合编辑建议' : editorAgent.pending.proposal.kind === 'add_video_captions' ? '画面配文草稿' : '添加字幕建议' }}</h4>
               <template v-if="editorAgent.pending.proposal.kind === 'trim_video'">
               <p>
                 原范围：{{ editorAgent.pending.snapshot.range.start.toFixed(2) }} ～
@@ -2693,6 +2270,19 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
                 <p>保留成片范围：{{ editorAgent.pending.proposal.range.start.toFixed(2) }} ～ {{ editorAgent.pending.proposal.range.end.toFixed(2) }} 秒</p>
                 <p class="trim-note">视频、字幕和音乐一起截取并前移，保留区间起点变为0；一次撤销恢复三轨。不保留末尾纯空白。</p>
               </template>
+              <template v-else-if="editorAgent.pending.proposal.kind === 'add_video_captions'">
+                <p class="trim-note">下方均为成片时间。可修改文字和时间，预览不入轨；应用后整组只需一次撤销。已有字幕保留，重叠时会一起显示。</p>
+                <fieldset v-for="(draft, index) in editorAgent.captionDrafts" :key="index" class="agent-caption-draft"
+                  :disabled="editorAgent.pending.status !== 'pending' || editorAgent.isStale || isTimelineInteracting">
+                  <legend>字幕 {{ index + 1 }}</legend>
+                  <label>文案<textarea v-model="draft.text" rows="2" maxlength="200"></textarea></label>
+                  <div class="agent-caption-times">
+                    <label>开始（秒）<input v-model.number="draft.start" type="number" min="0" step="0.1"></label>
+                    <label>结束（秒）<input v-model.number="draft.end" type="number" min="0" step="0.1"></label>
+                  </div>
+                </fieldset>
+                <p v-if="editorAgent.captionDraftError" class="trim-error">{{ editorAgent.captionDraftError }}</p>
+              </template>
               <template v-else>
                 <p>字幕文案：{{ editorAgent.pending.proposal.subtitle.text }}</p>
                 <p>成片时间：{{ editorAgent.pending.proposal.subtitle.start.toFixed(2) }} ～ {{ editorAgent.pending.proposal.subtitle.end.toFixed(2) }} 秒</p>
@@ -2705,19 +2295,20 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
                 <p v-else class="trim-note">尚未应用，不改变正式内容或增加撤销记录。</p>
                 <div class="agent-trim-actions">
                   <button
-                    v-if="editorAgent.pending.proposal.kind === 'trim_video'"
+                    v-if="editorAgent.pending.proposal.kind === 'trim_video' || editorAgent.pending.proposal.kind === 'add_video_captions'"
                     type="button"
                     :disabled="!editorAgent.canUseProposal"
                     @click="editorAgent.preview"
                   >
-                    预览建议区间
+                    {{ editorAgent.pending.proposal.kind === 'add_video_captions' ? '预览字幕' : '预览建议区间' }}
                   </button>
+                  <button v-if="editorAgent.isPreviewingCaptions" type="button" @click="editorAgent.stopCaptionPreview">结束字幕预览</button>
                   <button
                     type="button"
                     :disabled="!editorAgent.canUseProposal"
                     @click="editorAgent.apply"
                   >
-                    应用建议
+                    {{ editorAgent.pending.proposal.kind === 'add_video_captions' ? '应用全部字幕' : '应用建议' }}
                   </button>
                   <button type="button" @click="editorAgent.discard">放弃建议</button>
                 </div>
@@ -2735,6 +2326,11 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
               <p v-if="editorAgent.summary" class="agent-trim-message">{{ editorAgent.summary }}</p>
               <p v-if="editorAgent.summaryError" class="trim-error">{{ editorAgent.summaryError }}</p>
             </section>
+            <EditorGenerations v-if="savedProject && !isLoading" :key="savedProject.id"
+              :project-id="savedProject.id" :refresh-key="generationRefreshKey"
+              :existing-ids="editorState.assets.map(asset => asset.id)"
+              :disabled="isLoading || isSaving || isTimelineInteracting || editorState.assets.length >= 10 || editorState.clips.length >= 200"
+              @append="appendGeneratedVideo" @preview="previewAsset" @revise="reviseGeneratedVideo" />
           </section>
           <!-- 保存/上传错误不属于某个页签，切到 AI 助手后也仍然可见。 -->
           <p v-if="projectError" class="trim-error project-error">{{ projectError }}</p>
@@ -2763,100 +2359,32 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
           }}</span
           ><span class="preview-mode">{{ assetPreview ? '原始画面' : '成片画面' }}</span>
         </div>
-        <div class="preview-stage">
-          <SourceVideoPreview
-            v-if="assetPreview"
-            :key="assetPreview.asset.id"
-            :asset-id="assetPreview.asset.id"
-          />
-          <!-- 隐藏而不销毁，保留成片原来的播放位置与已加载资源。 -->
-          <div v-show="!assetPreview" class="timeline-preview-content">
-            <p v-if="isLoading">正在读取视频信息...</p>
-
-            <p v-else-if="loadError">
-              {{ loadError }}
-            </p>
-
-            <p v-else-if="videoError">
-              {{ videoError }}
-            </p>
-
-            <template v-else-if="!videoSrc && projectDuration > 0">
-              <PreviewViewport :ratio="previewAspectRatio">
-                <span class="empty-frame-caption">此处无视频画面</span>
-                <SubtitleOverlay :subtitles="displayedSubtitles" :time="subtitlePreviewTime" />
-              </PreviewViewport>
-              <p class="preview-time">成片定位：{{ (currentProjectTime ?? 0).toFixed(1) }} / {{ projectDuration.toFixed(1) }} 秒</p>
-            </template>
-
-            <p v-else-if="!videoSrc && editorState.assets.length">
-              时间线暂无片段，素材仍保留，可从左侧再次加入。
-            </p>
-            <p v-else-if="!videoSrc">这是一个空项目，可以上传视频、从资产库选择，或打开已保存项目。</p>
-
-            <template v-else-if="videoSrc">
-              <PreviewViewport :ratio="previewAspectRatio">
-                <video
-                  :key="assetId"
-                  ref="videoElement"
-                  :src="videoSrc"
-                  :volume="selectedVideoVolume"
-                  class="preview-video"
-                  :style="{ visibility: emptyFrameTime !== null ? 'hidden' : undefined }"
-                  preload="metadata"
-                  @loadedmetadata="handleLoadedMetadata"
-                  @timeupdate="handleTimeUpdate"
-                  @seeking="handleVideoWaiting"
-                  @waiting="handleVideoWaiting"
-                  @playing="handleVideoPlaying"
-                  @pause="handleVideoPause"
-                  @ended="handleVideoEnded"
-                  @error="handleVideoError"
-                ></video>
-                <span v-if="emptyFrameTime !== null" class="empty-frame-caption">此处无视频画面</span>
-                <SubtitleOverlay :subtitles="displayedSubtitles" :time="subtitlePreviewTime" />
-              </PreviewViewport>
-
-              <p v-if="!isMediaReady" class="preview-time">正在读取视频时长...</p>
-
-              <p v-else class="preview-time">
-                素材：
-                {{ currentTime.toFixed(1) }}
-                /
-                {{ totalDuration.toFixed(1) }} 秒； 成片定位：
-                {{ showProjectPlayhead ? currentProjectTime?.toFixed(1) : '—' }}
-                /
-                {{ projectDuration.toFixed(1) }} 秒
-              </p>
-            </template>
-
-            <p v-else>暂未找到可播放的视频</p>
-            <!-- 主预览只操作成片，不能暴露绕过片段队列的原生素材控件。 -->
-            <div v-if="projectDuration > 0 && !loadError && !videoError" class="project-transport">
-              <span class="transport-time">{{ (currentProjectTime ?? 0).toFixed(1) }} / {{ projectDuration.toFixed(1) }} 秒</span>
-              <button type="button" class="preview-play-toggle" :title="isPreviewing ? '暂停预览' : '播放成片'"
-                :disabled="!canTogglePlayback"
-                @click="toggleProjectPlayback">
-                <EditorIcon :name="isPreviewing ? 'pause' : 'play'" />
-              </button>
-              <span class="transport-hint">从播放头继续</span>
-            </div>
+        <div ref="previewStageElement" class="preview-stage">
+          <LazyProjectPreview v-if="canvasPreview" v-show="!assetPreview" :key="canvasPreview.number" ref="canvasPreviewPlayer"
+            :snapshot="canvasPreview.snapshot" :start="canvasPreview.start" :autoplay="canvasPreview.autoplay" :resources="previewResources"
+            :subtitles="canvasPreview.kind === 'project' ? displayedSubtitles : canvasPreview.snapshot.subtitles"
+            :silent-preparing="holdingPreviewFrame"
+            @time="handlePreviewTime" @status="handlePreviewStatus" @retry="showProjectPreview()"
+            @finish-range="stopRangePreview" :temporary="canvasPreview.kind === 'selection' || canvasPreview.kind === 'agent'" @stop-range="stopRangePreview" />
+          <!-- 只有一张旧画面，不是第二个播放器；新帧真正绘制后立即清空像素。 -->
+          <div v-show="holdingPreviewFrame && !assetPreview" class="preview-hold">
+            <PreviewViewport :ratio="16 / 9"><canvas ref="previewHoldCanvas"></canvas></PreviewViewport>
           </div>
+          <SourceVideoPreview v-if="assetPreview" :key="assetPreview.asset.id" :asset-id="assetPreview.asset.id" />
+          <p v-if="isLoading">正在读取工程信息...</p>
+          <p v-else-if="loadError">{{ loadError }}</p>
+          <p v-else-if="!canvasPreview && !assetPreview">时间线为空，可导入素材或打开已有工程。</p>
+          <p v-if="videoError" class="trim-error">{{ videoError }}</p>
         </div>
-        <div class="preview-footer">
+        <div v-if="assetPreview || !canvasPreview" class="preview-footer">
           <span
             ><i></i
             >{{
-              assetPreview
-                ? '原素材预览'
-                : isPreviewing
-                  ? previewSource === 'project'
-                    ? '成片预览中'
-                    : '区间预览中'
-                  : '时间线预览'
+              assetPreview ? '原素材预览' : canvasPreview ? (canvasPreviewStatus.playing ? '成片预览中' : '时间线预览')
+                : '时间线预览'
             }}</span
           ><span>{{
-            assetPreview ? '时间线位置已保留，点击轨道可继续编辑' : '在下方时间线选择片段或定位画面'
+            assetPreview ? '时间线位置已保留，点击轨道可继续编辑' : canvasPreview ? '暂停后可直接编辑；提交或撤销后更新预览，保留播放位置' : '在下方时间线选择片段或定位画面'
           }}</span>
           <button
             v-if="assetPreview"
@@ -2877,169 +2405,17 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
         @dblclick="layout.reset('right')"
       ></button>
       <!-- 根据当前选中对象切换属性，不维护另一套可修改的工程数据。 -->
-      <aside class="inspector-panel">
-        <div class="inspector-heading">
-          <strong>{{ assetPreview ? '素材信息' : selectedAudio ? '音频属性' : selectedSubtitle ? '字幕属性' : selectedClip ? '视频属性' : '项目属性' }}</strong
-          ><span>{{
-            assetPreview ? '原始文件' : selectedAudio ? '当前音频片段' : selectedSubtitle ? '当前选中字幕' : selectedClip ? '当前选中片段' : '未选中片段'
-          }}</span>
-        </div>
-        <div v-if="assetPreview" class="inspector-content">
-          <div class="inspector-object">
-            <span class="inspector-object-icon"><EditorIcon name="film" /></span>
-            <div>
-              <strong>{{ assetPreview.asset.name }}</strong
-              ><span>视频素材</span>
-            </div>
-          </div>
-          <div class="inspector-stat">
-            <span>原始时长</span><b>{{ assetPreview.asset.duration === null ? '—' : assetPreview.asset.duration.toFixed(2) + ' 秒' }}</b>
-          </div>
-          <p class="inspector-note">
-            正在查看原始素材，不修改时间线片段。点击素材上的 + 可加入时间线。
-          </p>
-        </div>
-        <div v-else-if="selectedAudio" class="inspector-content audio-inspector">
-          <div class="inspector-object">
-            <span class="inspector-object-icon"><EditorIcon name="music" /></span>
-            <div><strong>{{ selectedAudio.name }}</strong><span>独立音频轨 · 成片时间</span></div>
-          </div>
-          <section class="inspector-section">
-            <h4>音频设置</h4>
-            <label>音量<div><input class="audio-volume" type="number" min="0" max="100" step="1"
-              :value="Math.round(selectedAudio.volume * 100)" :disabled="isTimelineInteracting"
-              @change="changeAudioVolume" /><span>%</span></div></label>
-          </section>
-          <section v-if="displayedAudio" class="inspector-section">
-            <h4>位置与保留范围 <span>失焦后提交，可撤销</span></h4>
-            <label>成片位置<div><input class="audio-start" type="number" min="0" max="720000" step="0.1"
-              :value="displayedAudio.start.toFixed(2)" :disabled="isTimelineInteracting" @change="updateAudioRange($event, 'start')" /><span>秒</span></div></label>
-            <label>素材入点<div><input class="audio-source-start" type="number" min="0" :max="selectedAudio.duration" step="0.1"
-              :value="displayedAudio.sourceStart.toFixed(2)" :disabled="isTimelineInteracting" @change="updateAudioRange($event, 'sourceStart')" /><span>秒</span></div></label>
-            <label>素材出点<div><input class="audio-source-end" type="number" min="0" :max="selectedAudio.duration" step="0.1"
-              :value="displayedAudio.sourceEnd.toFixed(2)" :disabled="isTimelineInteracting" @change="updateAudioRange($event, 'sourceEnd')" /><span>秒</span></div></label>
-          </section>
-          <div class="inspector-stat"><span>音乐时长</span><b>{{ selectedAudio.duration.toFixed(2) }} 秒</b></div>
-          <div v-if="displayedAudio" class="inspector-stat"><span>保留时长</span><b>{{ (displayedAudio.sourceEnd - displayedAudio.sourceStart).toFixed(2) }} 秒</b></div>
-          <p v-if="audioError" class="trim-error">{{ audioError }}</p>
-          <p class="inspector-note">工具栏按播放头分割。拖动主体移动、两侧裁剪，不能跨过相邻音频。删除仅移除本段、保留空白；原始文件不变。</p>
-          <button type="button" class="delete-audio" :disabled="isTimelineInteracting" @click="deleteAudio">删除音频片段</button>
-        </div>
-        <div v-else-if="displayedSubtitle" class="inspector-content subtitle-inspector">
-          <div class="inspector-object">
-            <span class="inspector-object-icon"><EditorIcon name="text" /></span>
-            <div><strong>文字字幕</strong><span>独立字幕轨 · 成片时间</span></div>
-          </div>
-          <section class="inspector-section">
-            <h4>字幕内容 <span>失焦后提交，可撤销</span></h4>
-            <textarea class="subtitle-content" :value="displayedSubtitle.text" maxlength="200"
-              :disabled="isTimelineInteracting" @change="updateSubtitle($event, 'text')"></textarea>
-            <label>开始<div><input class="subtitle-start" type="number" min="0" max="720000" step="0.1"
-              :value="displayedSubtitle.start.toFixed(2)" :disabled="isTimelineInteracting"
-              @change="updateSubtitle($event, 'start')" /><span>秒</span></div></label>
-            <label>结束<div><input class="subtitle-end" type="number" min="0" max="720000" step="0.1"
-              :value="displayedSubtitle.end.toFixed(2)" :disabled="isTimelineInteracting"
-              @change="updateSubtitle($event, 'end')" /><span>秒</span></div></label>
-          </section>
-          <section class="inspector-section">
-            <h4>文字样式 <span>720高画面基准字号</span></h4>
-            <label>字号<div><input class="subtitle-size" type="number" min="12" max="72" step="1"
-              :value="displayedSubtitle.fontSize" :disabled="isTimelineInteracting"
-              @change="updateSubtitle($event, 'fontSize')" /></div></label>
-            <label>颜色<div><input class="subtitle-color" type="color" :value="displayedSubtitle.color"
-              :disabled="isTimelineInteracting" @change="updateSubtitle($event, 'color')" /></div></label>
-          </section>
-          <p v-if="subtitleError" class="trim-error">{{ subtitleError }}</p>
-          <p class="inspector-note">字幕固定在成片时间，不随视频重排自动移动；当前仅预览，不烧录进原文件。</p>
-        </div>
-        <div v-else-if="selectedClip" class="inspector-content">
-          <div class="inspector-object">
-            <span class="inspector-object-icon"><EditorIcon name="film" /></span>
-            <div>
-              <strong>{{ assetName(selectedClip.assetId) }}</strong
-              ><span>视频 · 片段 {{ selectedClipIndex + 1 }}</span>
-            </div>
-          </div>
-          <section class="inspector-section">
-            <h4>片段范围 <span>原素材时间</span></h4>
-            <label
-              >入点
-              <div>
-                <input
-                  type="number"
-                  class="inspector-start"
-                  min="0"
-                  :max="totalDuration"
-                  step="0.1"
-                  :value="displayedRange.start.toFixed(2)"
-                  :disabled="!isMediaReady || isTimelineInteracting"
-                  @change="updateInspectorRange($event, 'start')"
-                /><span>秒</span>
-              </div></label
-            >
-            <label
-              >出点
-              <div>
-                <input
-                  type="number"
-                  class="inspector-end"
-                  min="0"
-                  :max="totalDuration"
-                  step="0.1"
-                  :value="displayedRange.end.toFixed(2)"
-                  :disabled="!isMediaReady || isTimelineInteracting"
-                  @change="updateInspectorRange($event, 'end')"
-                /><span>秒</span>
-              </div></label
-            >
-            <div class="inspector-stat">
-              <span>片段时长</span><b>{{ clipDuration.toFixed(2) }} s</b>
-            </div>
-            <button
-              type="button"
-              class="inspector-reset"
-              :disabled="!isMediaReady || isTimelineInteracting"
-              @click="resetTrim"
-            >
-              <EditorIcon name="reset" />恢复完整素材范围
-            </button>
-          </section>
-          <section class="inspector-section">
-            <h4>原声音量 <span>仅当前视频片段</span></h4>
-            <label>音量<div><input class="video-volume" type="number" min="0" max="100" step="1"
-              :value="Math.round(selectedVideoVolume * 100)" :disabled="isLoading || isTimelineInteracting"
-              @change="updateVideoVolume" /><span>%</span></div></label>
-            <button type="button" class="inspector-reset video-mute" :disabled="isLoading || isTimelineInteracting"
-              @click="setVideoVolume(selectedVideoVolume === 0 ? 1 : 0)">
-              {{ selectedVideoVolume === 0 ? '恢复原声100%' : '静音原声' }}
-            </button>
-            <p class="inspector-note">只改变当前片段原声，不影响背景音乐或原素材。提交后暂停预览，可撤销；预览和导出使用相同设置。</p>
-          </section>
-          <section v-if="isMediaReady" class="inspector-section">
-            <h4>素材信息</h4>
-            <div class="inspector-stat">
-              <span>原始时长</span><b>{{ totalDuration.toFixed(2) }} s</b>
-            </div>
-            <div class="inspector-stat">
-              <span>画面比例</span><b>{{ previewAspectRatio.toFixed(2) }} : 1</b>
-            </div>
-            <div class="inspector-stat"><span>编辑方式</span><b>非破坏性裁剪</b></div>
-          </section>
-          <p v-else class="inspector-note">
-            {{ videoError ? '素材读取失败，请检查文件。' : '正在读取所选素材信息…' }}
-          </p>
-          <p class="inspector-note">
-            修改范围会同步更新预览和时间线，可通过撤销恢复。原素材文件不变。
-          </p>
-        </div>
-        <div v-else class="inspector-empty">
-          <EditorIcon name="film" /><strong>选择一个片段</strong>
-          <p>在时间线上选中视频后，<br />在这里查看并调整它的属性。</p>
-          <span
-            >{{ editorState.assets.length }} 份素材 · {{ editorState.clips.length }} 个片段</span
-          >
-        </div>
-      </aside>
+      <EditorInspector
+        :preview-asset="assetPreview?.asset ?? null"
+        :selected-audio="selectedAudio" :displayed-audio="displayedAudio"
+        :displayed-subtitle="displayedSubtitle" :video="inspectorVideo"
+        :interacting="isTimelineInteracting" :loading="isLoading"
+        :audio-error="audioError" :subtitle-error="subtitleError"
+        :asset-count="editorState.assets.length" :clip-count="editorState.clips.length"
+        @audio-volume="changeAudioVolume" @audio-range="updateAudioRange" @delete-audio="deleteAudio"
+        @subtitle-change="updateSubtitle" @video-range="updateInspectorRange" @reset-video="resetTrim"
+        @video-volume="updateVideoVolume" @set-video-volume="setVideoVolume"
+      />
     </div>
 
     <button
@@ -3083,29 +2459,29 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
           </button>
           <span class="tool-divider"></span>
           <button type="button" class="icon-button add-subtitle" title="添加字幕"
-            :disabled="isLoading || isTimelineInteracting || !!assetPreview || (!isMediaReady && emptyFrameTime === null) || projectDuration <= 0 || editorState.subtitles.length >= 100"
+            :disabled="isLoading || isTimelineInteracting || !!assetPreview || projectDuration <= 0 || editorState.subtitles.length >= 100"
             @click="addSubtitle"
           >
             <EditorIcon name="text" /><span class="tool-caption">添加字幕</span>
           </button>
         </div>
-        <div v-if="(isMediaReady || projectDuration > 0 && !editorState.clips.length) && !assetPreview" class="trim-actions">
+        <div v-if="(selectedClip || projectDuration > 0 && !editorState.clips.length) && !assetPreview" class="trim-actions">
           <span class="tool-divider"></span>
           <button
             type="button"
             class="icon-button"
             :title="selectedAudio ? '分割音频' : selectedSubtitle ? '分割字幕' : '分割'"
-            :disabled="isTimelineInteracting || (!selectedAudio && !selectedSubtitle && !selectedClip)"
+            :disabled="isTimelineInteracting || (!selectedAudio && !selectedSubtitle && (!selectedClip || !isMediaReady))"
             @click="selectedAudio ? splitSelectedAudio() : selectedSubtitle ? splitSelectedSubtitle() : splitSelectedClip()"
           >
             <EditorIcon name="split" /><span class="tool-caption">{{ selectedAudio ? '分割音频' : selectedSubtitle ? '分割字幕' : '分割' }}</span>
           </button>
-          <template v-if="!selectedSubtitle && !selectedAudio && isMediaReady">
+          <template v-if="!selectedSubtitle && !selectedAudio && selectedClip">
           <button
             type="button"
             class="icon-button"
             title="将当前位置设为起点"
-            :disabled="isTimelineInteracting"
+            :disabled="isTimelineInteracting || !isMediaReady"
             @click="setTrimStart"
           >
             <EditorIcon name="start" /><span class="tool-caption">将当前位置设为起点</span>
@@ -3114,7 +2490,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             type="button"
             class="icon-button"
             title="将当前位置设为终点"
-            :disabled="isTimelineInteracting"
+            :disabled="isTimelineInteracting || !isMediaReady"
             @click="setTrimEnd"
           >
             <EditorIcon name="end" /><span class="tool-caption">将当前位置设为终点</span>
@@ -3123,7 +2499,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             type="button"
             class="icon-button"
             title="恢复完整范围"
-            :disabled="isTimelineInteracting"
+            :disabled="isTimelineInteracting || !isMediaReady"
             @click="resetTrim"
           >
             <EditorIcon name="reset" /><span class="tool-caption">恢复完整范围</span>
@@ -3151,11 +2527,11 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
           <span class="tool-divider"></span>
           <template v-if="!isPreviewing">
             <button
-              v-if="!selectedSubtitle && !selectedAudio && isMediaReady"
+              v-if="!selectedSubtitle && !selectedAudio && selectedClip"
               type="button"
               class="icon-button"
               title="预览所选区间"
-              :disabled="isTimelineInteracting"
+              :disabled="isTimelineInteracting || !isMediaReady"
               @click="previewTrimRange"
             >
               <EditorIcon name="range" /><span class="tool-caption">预览所选区间</span>
@@ -3164,7 +2540,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
               type="button"
               class="icon-button"
               title="预览成片"
-              :disabled="isTimelineInteracting || projectDuration <= 0"
+              :disabled="!canTogglePlayback"
               @click="previewProject()"
             >
               <EditorIcon name="play" /><span class="tool-caption">预览成片</span>
@@ -3187,7 +2563,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
           <template v-else-if="displayedSubtitle && !assetPreview">
             <span>字幕：<b>{{ displayedSubtitle.start.toFixed(2) }} ～ {{ displayedSubtitle.end.toFixed(2) }} 秒</b></span>
           </template>
-          <template v-else-if="isMediaReady && !assetPreview"
+          <template v-else-if="selectedClip && !assetPreview"
             ><span
               >起点：<b>{{ displayedRange.start.toFixed(2) }} 秒</b></span
             ><span
@@ -3207,20 +2583,10 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
         </div>
       </div>
       <!-- 切源加载期间依旧可以停止；错误不能被 isMediaReady 条件隐藏。 -->
-      <BackgroundAudio v-if="editorState.audioClips.length" :key="editorState.audioClips[0]!.assetId"
-        :clips="editorState.audioClips" :time="currentProjectTime" :playing="backgroundAudioPlaying"
-        :project-duration="projectDuration" />
-      <div v-if="isPreviewing && !isMediaReady && projectPreviewPhase !== 'tail'" class="preview-wait-controls">
-        <span>正在加载下一个片段…</span
-        ><button type="button" @click="stopRangePreview">停止成片预览</button>
-      </div>
       <div v-if="previewError || trimError || clipReorder.error" class="timeline-feedback">
         <p v-if="previewError" class="trim-error">{{ previewError }}</p>
         <p v-if="trimError" class="trim-error">{{ trimError }}</p>
         <p v-if="clipReorder.error" class="trim-error">{{ clipReorder.error }}</p>
-      </div>
-      <div v-if="isPreviewing && projectPreviewPhase === 'seeking'" class="timeline-feedback">
-        正在定位片段起点…
       </div>
       <div v-if="isPreviewing && previewSource === 'agent'" class="timeline-feedback">
         正在预览 AI 建议区间，正式裁剪范围未改变。
@@ -3242,6 +2608,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             v-for="mark in timelineMarks"
             :key="mark.position"
             class="timeline-mark"
+            :class="{ 'is-start': mark.position === 0, 'is-end': mark.position === 100 }"
             :style="{ left: mark.position + '%' }"
           >
             {{ formatTimelineTime(mark.time) }}
@@ -3381,9 +2748,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
       <div class="timeline-footer">
         <span class="track-tag"><EditorIcon name="film" />视频轨道</span
         ><span>{{
-          hasMultipleSources
-            ? '跨素材切换可能短暂等待；尚非无缝播放'
-            : '拖动片段调整顺序 · 拖动边缘调整范围'
+          '拖动片段调整顺序 · 拖动边缘调整范围'
         }}</span
         ><span>删除仅移除片段引用，可撤销</span>
       </div>
@@ -3392,7 +2757,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
       :style="{ left: timelineMenu.x + 'px', top: timelineMenu.y + 'px' }" @contextmenu.prevent>
       <p>{{ timelineMenu.kind === 'video' ? '视频片段' : timelineMenu.kind === 'subtitle' ? '字幕片段' : timelineMenu.kind === 'audio' ? '音频片段' : '时间线' }}</p>
       <template v-if="timelineMenu.kind">
-        <button type="button" :disabled="isLoading || isTimelineInteracting || !!assetPreview || (!isMediaReady && emptyFrameTime === null)"
+        <button type="button" :disabled="isLoading || isTimelineInteracting || !!assetPreview"
           @click="runTimelineMenuAction('split')"><EditorIcon name="split" />在播放头处分割</button>
         <button type="button" class="menu-delete" :disabled="isLoading || isTimelineInteracting"
           @click="runTimelineMenuAction('delete')"><EditorIcon name="trash" />删除{{ timelineMenu.kind === 'video' ? '片段' : timelineMenu.kind === 'subtitle' ? '字幕' : '音频' }}</button>
@@ -3402,7 +2767,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
       <button type="button" :disabled="!canRedo" @click="runTimelineMenuAction('redo')"><EditorIcon name="redo" />重做编辑</button>
       <template v-if="!timelineMenu.kind">
         <hr />
-        <button type="button" :disabled="isLoading || isTimelineInteracting || !!assetPreview || (!isMediaReady && emptyFrameTime === null) || projectDuration <= 0 || editorState.subtitles.length >= 100"
+        <button type="button" :disabled="isLoading || isTimelineInteracting || !!assetPreview || projectDuration <= 0 || editorState.subtitles.length >= 100"
           @click="runTimelineMenuAction('subtitle')"><EditorIcon name="text" />添加字幕</button>
         <button type="button" :disabled="!canTogglePlayback" @click="runTimelineMenuAction('play')"><EditorIcon :name="isPreviewing ? 'pause' : 'play'" />{{ isPreviewing ? '暂停预览' : '播放成片' }}<span>Space</span></button>
       </template>
@@ -3410,7 +2775,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
   </div>
   <AssetPicker v-if="assetPickerOpen" :existing-ids="editorState.assets.map(asset => asset.id)"
     :adding="isAddingAsset" :error="assetPickerError" @select="addLibraryVideo" @close="closeAssetPicker" />
-  <ProjectExport v-if="exportSnapshot" :snapshot="exportSnapshot" :name="projectName" @close="exportSnapshot = null" />
+  <LazyProjectExport v-if="exportSnapshot" :snapshot="exportSnapshot" :name="projectName" @close="exportSnapshot = null" />
 </template>
 
 <style scoped>
@@ -3462,8 +2827,7 @@ button:disabled {
 }
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible,
-.upload-video:focus-within {
+textarea:focus-visible {
   outline: 2px solid #40bad2;
   outline-offset: 3px;
 }
@@ -3548,7 +2912,6 @@ textarea:focus-visible,
 .autosave-note.is-paused { color: #c65d4b; }
 .save-status i,
 .safety-dot,
-.asset-state i,
 .preview-footer i {
   width: 5px;
   height: 5px;
@@ -3680,230 +3043,11 @@ textarea:focus-visible,
   color: #97a1ad;
   font-size: 10px;
 }
-.upload-video {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  height: 36px;
-  border: 1px dashed #b7dce5;
-  border-radius: 6px;
-  background: #f1fafc;
-  color: #188aa5;
-  font-weight: 550;
-  cursor: pointer;
-  overflow: hidden;
-}
-.upload-video:hover {
-  background: #e8f6fa;
-}
-.upload-video.is-disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.upload-video input {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  cursor: inherit;
-}
-.choose-library-video { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; height: 34px; margin-top: 8px; border: 1px solid #dce8ee; border-radius: 6px; background: #fff; color: #608096; font-size: 11px; }
-.choose-library-video:hover:not(:disabled) { border-color: #98d5e4; color: #188aa5; background: #f5fbfd; }
-.choose-library-video:disabled { opacity: .5; cursor: not-allowed; }
 .library-hint {
   font-size: 10px;
   color: #9aa4af;
   margin: 9px 0 19px;
   text-align: center;
-}
-.project-assets {
-  display: grid;
-  /* 固定卡片宽度；面板变宽只增加列数，不把素材越拉越大。 */
-  grid-template-columns: repeat(auto-fill, 124px);
-  gap: 18px 12px;
-  list-style: none;
-  padding: 0;
-  margin: 0;
-}
-.project-asset {
-  min-width: 0;
-  font-size: 11px;
-}
-.asset-cover {
-  position: relative;
-  border: 2px solid transparent;
-  border-radius: 7px;
-  overflow: hidden;
-  margin-bottom: 7px;
-  background: #e5edf3;
-}
-.asset-preview-button {
-  display: block;
-  width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  text-align: left;
-}
-.asset-preview-button:disabled,
-.asset-name:disabled {
-  opacity: 1;
-}
-.project-asset.is-current .asset-cover {
-  border-color: #21adc5;
-}
-.asset-type,
-.asset-duration {
-  position: absolute;
-  color: #fff;
-  background: #172632a6;
-  font-size: 9px;
-  border-radius: 3px;
-  padding: 2px 4px;
-  pointer-events: none;
-}
-.asset-type {
-  top: 5px;
-  left: 5px;
-}
-.asset-duration {
-  bottom: 5px;
-  right: 5px;
-  font-variant-numeric: tabular-nums;
-}
-.asset-add {
-  position: absolute;
-  right: 5px;
-  top: 5px;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 5px;
-  background: #fff;
-  color: #198aa1;
-  box-shadow: 0 2px 6px #1c405327;
-}
-.asset-add:hover {
-  background: #dcf5fa;
-}
-.asset-add .editor-icon {
-  width: 15px;
-  height: 15px;
-}
-.asset-add .tool-caption {
-  display: none;
-}
-.asset-name {
-  display: block;
-  width: 100%;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  text-align: left;
-  font-weight: 500;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 0 2px;
-}
-.asset-state {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  color: #96a0ab;
-  font-size: 10px;
-  margin: 5px 2px 0;
-}
-.asset-state i {
-  width: 4px;
-  height: 4px;
-  background: #b4bfcb;
-}
-.asset-state.ready i {
-  background: #38b6a0;
-}
-.asset-state.error i {
-  background: #e97e7e;
-}
-.library-tip {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin: 24px 0 0;
-  padding-top: 13px;
-  border-top: 1px solid #f0f3f6;
-  color: #9ba5b1;
-  font-size: 10px;
-  line-height: 1.8;
-}
-.library-tip .editor-icon {
-  width: 13px;
-  height: 13px;
-  margin-top: 3px;
-}
-.library-empty {
-  min-height: 166px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  color: #9aa7b5;
-}
-.library-empty > span {
-  display: grid;
-  place-items: center;
-  width: 46px;
-  height: 46px;
-  border-radius: 12px;
-  background: #f1f6f9;
-  color: #8fa7b9;
-  margin-bottom: 12px;
-}
-.library-empty > strong {
-  font-size: 12px;
-  font-weight: 500;
-  color: #7c8b9b;
-}
-.library-empty p {
-  font-size: 10px;
-  margin-top: 7px;
-}
-.saved-projects {
-  margin-top: 24px;
-}
-.saved-projects h4 {
-  font-size: 11px;
-  font-weight: 500;
-  color: #8c98a5;
-}
-.saved-projects a {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 8px;
-  border: 1px solid #edf1f4;
-  margin-top: 6px;
-  border-radius: 6px;
-  color: #556578;
-  text-decoration: none;
-}
-.saved-projects a:hover {
-  background: #f4f9fb;
-}
-.saved-projects a span {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.saved-projects a .editor-icon {
-  width: 14px;
-  height: 14px;
-  color: #92a2b0;
 }
 .panel-footer {
   flex-shrink: 0;
@@ -3939,6 +3083,27 @@ textarea:focus-visible,
   font-weight: 600;
   margin: 0 0 10px;
 }
+.agent-video-observation { margin: 14px 0; padding: 12px; border: 1px solid #dbeaf0; border-radius: 9px; background: #f7fcfe; }
+.agent-video-observation summary { color: #168da7; cursor: pointer; font-size: 12px; }
+.agent-video-observation > p { font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.agent-generation-reference {
+  margin: 14px 0;
+  padding: 12px;
+  border: 1px solid #cbe6ef;
+  border-radius: 8px;
+  background: #f2fafc;
+  color: #44657b;
+  font-size: 12px;
+  line-height: 1.8;
+}
+.agent-generation-reference p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-generation-reference summary { cursor: pointer; }
+.agent-generation-reference button { border: 0; background: transparent; color: #168daa; padding: 0; cursor: pointer; }
+.agent-caption-draft { margin: 12px 0; padding: 10px; border: 1px solid #dbeaf0; border-radius: 8px; }
+.agent-caption-draft legend { color: #168da7; font-size: 12px; }
+.agent-caption-draft label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #64748b; }
+.agent-caption-draft textarea, .agent-caption-draft input { box-sizing: border-box; width: 100%; min-width: 0; padding: 7px; border: 1px solid #dbe3ec; border-radius: 5px; font: inherit; color: #243b53; background: white; }
+.agent-caption-times { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .agent-trim-form {
   display: flex;
   flex-direction: column;
@@ -4068,6 +3233,7 @@ textarea:focus-visible,
   font-size: 10px;
 }
 .preview-stage {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
@@ -4075,12 +3241,14 @@ textarea:focus-visible,
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 10px 12px 6px;
+  gap: 0;
+  padding: 0;
   overflow: hidden;
   /* 外层只做浅色留白，深色背景仅保留在实际视频画面内。 */
   background: #f3f5f7;
 }
+.preview-hold { position: absolute; inset: 10px 12px 58px; z-index: 2; display: flex; pointer-events: none; }
+.preview-hold canvas { display: block; width: 100%; height: 100%; }
 .timeline-preview-content {
   display: flex;
   flex-direction: column;
@@ -4097,15 +3265,6 @@ textarea:focus-visible,
   text-align: center;
   line-height: 1.8;
   max-width: 460px;
-}
-.preview-video {
-  display: block;
-  min-height: 0;
-  min-width: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  border-radius: 2px;
 }
 .preview-time {
   color: #8091a3;
@@ -4155,7 +3314,7 @@ textarea:focus-visible,
 
 .timeline-panel {
   position: relative;
-  flex: 0 0 282px;
+  flex: 0 0 270px;
   min-height: 0;
   padding: 0 22px;
   background: #fff;
@@ -4242,21 +3401,13 @@ textarea:focus-visible,
 .range-placeholder {
   color: #a7b0ba;
 }
-.timeline-feedback,
-.preview-wait-controls {
+.timeline-feedback {
   display: flex;
   align-items: center;
   gap: 12px;
   color: #8c9aaa;
   font-size: 10px;
   padding: 5px 0;
-}
-.preview-wait-controls button {
-  background: #edf8fb;
-  border: 1px solid #d0eaf2;
-  color: #1c8ba2;
-  padding: 3px 8px;
-  border-radius: 4px;
 }
 .timeline-body {
   position: relative;
@@ -4278,18 +3429,14 @@ textarea:focus-visible,
 .audio-handle::after { content: ''; position: absolute; top: 7px; bottom: 7px; left: 3px; width: 1px; background: #fff; }
 .audio-handle-start { left: 0; border-radius: 3px 0 0 3px; }
 .audio-handle-end { right: 0; border-radius: 0 3px 3px 0; }
-.music-library { margin-top: 20px; border-top: 1px solid #e8edf2; padding-top: 14px; }
-.audio-list-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 10px; border: 1px solid #cfe6dd; border-radius: 6px; background: #f4fbf7; color: #39816a; text-align: left; }
-.audio-list-item span, .audio-clip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.audio-list-item.is-selected { border-color: #55a78c; }
+.audio-clip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .audio-track { position: relative; height: 38px; margin-top: 6px; background: #f6faf8; }
 .audio-clip { display: flex; align-items: center; gap: 6px; position: absolute; top: 4px; left: 0; height: 30px; box-sizing: border-box; padding: 0 9px; border: 1px solid #bedbcd; border-radius: 4px; background: #e1f0e8; color: #397c63; text-align: left; font-size: 11px; }
 .audio-clip.is-selected { border-color: #3a9b78; box-shadow: inset 0 0 0 1px #3a9b78; }
 .audio-track-placeholder { padding-left: 10px; font-size: 10px; line-height: 38px; color: #9eaea5; }
-.delete-audio { margin-top: 12px; padding: 7px 12px; border: 1px solid #ecd6d2; border-radius: 5px; color: #b46a59; background: #fff9f7; font-size: 12px; }
 .timeline-ruler {
   position: relative;
-  height: 55px;
+  height: 38px;
   border-bottom: 1px solid #e5ebf1;
   background: repeating-linear-gradient(90deg, #dfe6ee 0 1px, transparent 1px 2.5%) left bottom /
     100% 4px no-repeat;
@@ -4302,10 +3449,10 @@ textarea:focus-visible,
   font-variant-numeric: tabular-nums;
   transform: translateX(-50%);
 }
-.timeline-mark:first-child {
+.timeline-mark.is-start {
   transform: none;
 }
-.timeline-mark:last-child {
+.timeline-mark.is-end {
   transform: translateX(-100%);
 }
 .subtitle-track {
@@ -4399,17 +3546,6 @@ textarea:focus-visible,
   z-index: 1;
   border: 2px solid #bb8a4e;
   background: #f0dbbf;
-}
-.subtitle-content {
-  width: 100%;
-  min-height: 100px;
-  padding: 10px;
-  resize: vertical;
-  border: 1px solid var(--editor-line);
-  border-radius: 6px;
-  color: #344456;
-  background: #fafbfd;
-  line-height: 1.7;
 }
 .video-track {
   position: relative;
@@ -4561,7 +3697,7 @@ textarea:focus-visible,
   display: flex;
   align-items: center;
   gap: 14px;
-  height: 28px;
+  height: 22px;
   font-size: 9px;
   color: #a4afba;
 }
@@ -4603,12 +3739,6 @@ textarea:focus-visible,
     padding: 0 18px;
   }
 }
-@media (max-height: 780px) {
-  .preview-stage {
-    padding: 8px 12px 6px;
-  }
-}
-
 /* 四区布局的三条分隔线：点击区域有6px，视觉线只在悬停/拖动时强调。 */
 .panel-resizer {
   padding: 0;
@@ -4656,186 +3786,5 @@ textarea:focus-visible,
 }
 .editor-page.is-panel-resizing :deep(*) {
   user-select: none;
-}
-.inspector-panel {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  background: #fff;
-  border: 1px solid var(--editor-line);
-  border-radius: 9px;
-  overflow: hidden;
-}
-.inspector-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 18px;
-  height: 44px;
-  flex-shrink: 0;
-  border-bottom: 1px solid var(--editor-line);
-}
-.inspector-heading strong {
-  font-size: 12px;
-  font-weight: 600;
-  color: #34475c;
-}
-.inspector-heading > span {
-  font-size: 10px;
-  color: #94a2b0;
-}
-.inspector-content {
-  padding: 18px;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-.inspector-object {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 22px;
-}
-.inspector-object-icon {
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  border-radius: 7px;
-  background: #eaf6fa;
-  color: #209bb5;
-  flex-shrink: 0;
-}
-.inspector-object > div {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
-.inspector-object strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  font-weight: 500;
-}
-.inspector-object div > span {
-  color: #97a3af;
-  font-size: 10px;
-}
-.inspector-section {
-  border-top: 1px solid #edf1f5;
-  padding-top: 16px;
-  margin-top: 18px;
-}
-.inspector-section h4 {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0 0 16px;
-  font-size: 11px;
-  font-weight: 600;
-  color: #536a7f;
-}
-.inspector-section h4 span {
-  font-weight: 400;
-  font-size: 9px;
-  color: #a2aeba;
-}
-.inspector-section label,
-.inspector-stat {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: 12px 0;
-  color: #8a98a7;
-  font-size: 12px;
-}
-.inspector-section label > div {
-  display: flex;
-  align-items: center;
-  width: 132px;
-  border: 1px solid #e1e8ee;
-  border-radius: 5px;
-  background: #f7f9fb;
-  padding-right: 9px;
-}
-.inspector-section input {
-  width: 100%;
-  min-width: 0;
-  padding: 8px 9px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: #445e75;
-  font-variant-numeric: tabular-nums;
-}
-.inspector-section input.subtitle-color {
-  height: 32px;
-  padding: 5px 8px;
-  cursor: pointer;
-}
-.inspector-section label > div > span {
-  font-size: 10px;
-  color: #a6b1bb;
-}
-.inspector-stat b {
-  font-weight: 500;
-  color: #617990;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-.inspector-reset {
-  width: 100%;
-  height: 31px;
-  margin-top: 8px;
-  font-size: 10px;
-  color: #59839a;
-  background: #f3f8fa;
-  border: 1px solid #e0edf2;
-  border-radius: 5px;
-}
-.inspector-reset .editor-icon {
-  width: 13px;
-  height: 13px;
-}
-.inspector-note {
-  margin-top: 24px;
-  padding: 12px;
-  background: #f8fafc;
-  border-radius: 6px;
-  font-size: 10px;
-  color: #9da9b5;
-  line-height: 1.9;
-}
-.inspector-empty {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  padding: 24px;
-  text-align: center;
-  color: #a1aebb;
-}
-.inspector-empty > .editor-icon {
-  width: 32px;
-  height: 32px;
-  margin-bottom: 18px;
-  color: #b2c0cc;
-}
-.inspector-empty strong {
-  font-size: 12px;
-  font-weight: 500;
-  color: #7d91a4;
-}
-.inspector-empty p {
-  line-height: 1.9;
-  font-size: 11px;
-}
-.inspector-empty > span {
-  font-size: 10px;
-  margin-top: 14px;
 }
 </style>

@@ -1,8 +1,7 @@
 import { getAssetFileUrl } from '@/shared/api/assets'
 
-// 导入第二个素材时用独立元素读时长，不把正在预览的A换成尚未验证的B。
-// 这里只读元数据，不重新编码，也不把生成请求的整数时长当作真实文件时长。
-export function readAssetDuration(assetId: string, signal: AbortSignal, kind: 'video' | 'audio' = 'video'): Promise<number> {
+// 仅临时探测元数据，完成即释放；它不是编辑器的第二个播放器。
+export function readAssetMetadata(assetId: string, signal: AbortSignal, kind: 'video' | 'audio' = 'video'): Promise<{ duration: number; width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const media = document.createElement(kind)
     let settled = false
@@ -10,7 +9,9 @@ export function readAssetDuration(assetId: string, signal: AbortSignal, kind: 'v
     function finish(error?: Error) {
       if (settled) return
       settled = true
-      const duration = media.duration
+      const metadata = { duration: media.duration,
+        width: media instanceof HTMLVideoElement ? media.videoWidth : 0,
+        height: media instanceof HTMLVideoElement ? media.videoHeight : 0 }
       window.clearTimeout(timer)
       signal.removeEventListener('abort', cancel)
       media.onloadedmetadata = null
@@ -18,7 +19,7 @@ export function readAssetDuration(assetId: string, signal: AbortSignal, kind: 'v
       media.removeAttribute('src')
       media.load() // 释放本次元数据读取的媒体资源。
       if (error) reject(error)
-      else resolve(duration)
+      else resolve(metadata)
     }
     function cancel() { finish(new Error('素材读取已取消')) }
     media.onloadedmetadata = () => {
@@ -32,4 +33,8 @@ export function readAssetDuration(assetId: string, signal: AbortSignal, kind: 'v
     media.preload = 'metadata'
     media.src = getAssetFileUrl(assetId)
   })
+}
+
+export async function readAssetDuration(assetId: string, signal: AbortSignal, kind: 'video' | 'audio' = 'video') {
+  return (await readAssetMetadata(assetId, signal, kind)).duration
 }

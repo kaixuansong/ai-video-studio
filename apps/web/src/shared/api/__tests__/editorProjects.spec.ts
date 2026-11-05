@@ -112,7 +112,13 @@ describe('编辑项目与上传协议', () => {
   it('按项目ID读取并编码地址，不读取生成任务', async () => {
     fetchMock.mockResolvedValueOnce(Response.json({ id: 'p/a', version: 1, ...input() }))
     expect((await getEditorProject('p/a')).snapshot).toEqual(input().snapshot)
-    expect(fetchMock).toHaveBeenCalledWith('/api/projects/p%2Fa', undefined)
+    expect(fetchMock).toHaveBeenCalledWith('/api/projects/p%2Fa', { signal: undefined })
+  })
+  it('读取工程透传取消信号，不新建请求或写入工程', async () => {
+    const controller = new AbortController()
+    fetchMock.mockResolvedValueOnce(Response.json({ id: 'p1', version: 1, ...input() }))
+    await getEditorProject('p1', controller.signal)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/projects/p1', { signal: controller.signal })
   })
   it('版本冲突显示服务端信息，不自动重试', async () => {
     fetchMock.mockResolvedValueOnce(Response.json({ message: '项目已被更新' }, { status: 409 }))

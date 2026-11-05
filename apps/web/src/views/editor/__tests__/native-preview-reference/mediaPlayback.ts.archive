@@ -56,3 +56,14 @@ export function playVideo(video: HTMLVideoElement, signal: AbortSignal) {
     void video.play().then(done, fail)
   }, '启动视频播放超时')
 }
+
+// 应在seek完成后、play之前注册。元数据就绪不代表目标画面已经送到合成器。
+// 沿用原等待的错误/15秒超时/取消机制，不额外建立一套播放状态。
+export function waitForVideoFrame(video: HTMLVideoElement, signal: AbortSignal) {
+  let callbackId: number | null = null
+  return waitForMedia(video, signal, null, done => {
+    callbackId = video.requestVideoFrameCallback(() => { callbackId = null; done() })
+  }, '等待视频画面超时').finally(() => {
+    if (callbackId !== null) video.cancelVideoFrameCallback(callbackId)
+  })
+}

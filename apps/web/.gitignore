@@ -37,6 +37,7 @@ __screenshots__/
 
 # Playwright：失败截图和轨迹是本地验收产物，不提交仓库。
 /test-results/
+/performance-results/
 
 # Vite
 *.timestamp-*-*.mjs

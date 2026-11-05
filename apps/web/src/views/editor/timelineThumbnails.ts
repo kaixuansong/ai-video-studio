@@ -3,6 +3,10 @@ import { createFrameReader } from '@/shared/media/frameReader'
 
 // 这不是播放队列。只限制缩略图取帧串行，防止多个片段同时打开大量解码器。
 let queue: Promise<void> = Promise.resolve()
+// 只保留成功的小JPEG字符串，不保留reader/VideoFrame/待完成Promise。
+// Map按最近使用顺序排列，最多40组（封面也算一组）；刷新页面后自然清空。
+const imageCache = new Map<string, string[]>()
+const maxCachedGroups = 40
 
 export function readTimelineThumbnails(assetId: string, sourceStart: number, sourceEnd: number, cancel: AbortSignal) {
   return readImages(assetId, { start: sourceStart, end: sourceEnd }, cancel)
@@ -14,8 +18,18 @@ export async function readAssetThumbnail(assetId: string, cancel: AbortSignal) {
 }
 
 function readImages(assetId: string, range: { start: number; end: number } | null, cancel: AbortSignal) {
+  // 封面与六帧轨道图分开；保留原始秒数，不舍入后误用相邻范围的图片。
+  const key = JSON.stringify(range ? [assetId, 'timeline', range.start, range.end] : [assetId, 'cover'])
   const result = queue.then(async () => {
     cancel.throwIfAborted() // 等待期间已经切换范围/离页的任务不再读取文件。
+    // 在队列内检查：前一个同范围请求刚完成，后一个也能直接命中。
+    // 各请求仍持有自己的signal，不会因为共享Promise被别的片段连带取消。
+    const cached = imageCache.get(key)
+    if (cached) {
+      imageCache.delete(key)
+      imageCache.set(key, cached) // 使用过的移到末尾，最久未用的留在开头。
+      return [...cached] // 只复制数组，图片字符串复用；调用方不修改缓存数组。
+    }
     if (!window.isSecureContext || !('VideoDecoder' in window)) {
       throw new Error('缩略图需要支持WebCodecs的桌面Chrome或Edge')
     }
@@ -54,6 +68,9 @@ function readImages(assetId: string, range: { start: number; end: number } | nul
           sample?.close() // 绘制失败或任务取消也要释放已经取得的帧。
         }
       }
+      signal.throwIfAborted()
+      imageCache.set(key, [...images]) // 完整取帧成功才保存，失败和取消不缓存。
+      if (imageCache.size > maxCachedGroups) imageCache.delete(imageCache.keys().next().value!)
       return images
     } finally {
       signal.removeEventListener('abort', dispose)

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElDialog } from 'element-plus'
+// Dialog样式入口也包含它所依赖的遮罩和基础样式。
+import 'element-plus/es/components/dialog/style/css'
 import { getAssetList, type AssetSummary } from '@/shared/api/assets'
 import AssetThumbnail from './AssetThumbnail.vue'
 

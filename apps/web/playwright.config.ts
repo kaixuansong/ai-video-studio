@@ -4,6 +4,7 @@ import { defineConfig } from '@playwright/test'
 // 请先启动本地 API/MySQL。每次保留一个 E2E 测试工程和三份测试资产，供人工复查。
 export default defineConfig({
   testDir: './e2e',
+  testIgnore: '**/editor-performance.spec.ts', // 性能基线使用独立生产预览配置。
   timeout: 120_000,
   expect: { timeout: 10_000 },
   workers: 1,

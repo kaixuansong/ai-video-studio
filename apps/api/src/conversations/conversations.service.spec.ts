@@ -5,12 +5,18 @@ import type { VideoTasksService } from '../video-tasks/video-tasks.service.js';
 import { ConversationsService } from './conversations.service.js';
 import type { AgentDecision } from './agent-decision.js';
 import { readToolRecord, type AgentToolCall, type AgentToolRecord } from './agent-tools.js';
+import type { CreationRunsService } from './creation-runs.service.js';
+import { Prisma } from '../generated/prisma/client.js';
+import type { VideoUnderstandingService } from '../video-tasks/video-understanding.service.js';
 
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
 vi.mock('../video-tasks/video-tasks.service.js', () => ({ VideoTasksService: class {} }));
 
 type TestTurn = {
   id: string; conversationId: string; mode: string; prompt: string; ratio: string;
+  firstFrameAssetId: string | null;
+  videoReference?: unknown;
+  referenceImage?: { turnId: string; status: string; assetId: string | null; errorMessage: string | null } | null;
   assistantContent: string | null; generationPrompt: string | null;
   agentDecision: AgentDecision | AgentToolRecord | null; generationConsent: boolean;
   executionClaimedAt: Date | null; executionError: string | null;
@@ -19,7 +25,7 @@ type TestTurn = {
 function newTurn(id = 'turn-1', overrides: Partial<TestTurn> = {}): TestTurn {
   return {
     id, conversationId: 'conversation-1', mode: 'agent', prompt: '生成猫的视频', ratio: '16:9',
-    assistantContent: null, generationPrompt: null, agentDecision: null,
+    assistantContent: null, generationPrompt: null, agentDecision: null, firstFrameAssetId: null,
     generationConsent: true, executionClaimedAt: null, executionError: null,
     generationTasks: [], ...overrides,
   };
@@ -32,6 +38,7 @@ let turns: TestTurn[];
 const fetchMock = vi.fn();
 const createVideo = vi.fn();
 const updateMany = vi.fn();
+const videoUnderstanding = { listSources: vi.fn(), executeTool: vi.fn(), executeImageTool: vi.fn(), analyze: vi.fn() };
 let service: ConversationsService;
 let prisma: { creationTurn: {
   findMany: ReturnType<typeof vi.fn>; findUnique: ReturnType<typeof vi.fn>;
@@ -77,13 +84,15 @@ function nativeCall(value = decision()): AgentToolCall {
     name: value.action === 'reply' ? 'clarify_video' : value.action,
     arguments: JSON.stringify(value.action === 'reply'
       ? { message: value.message, goalTurnId: value.goalTurnId, intent: value.intent }
-      : { message: value.message, goalTurnId: value.goalTurnId, prompt: value.prompt }),
+      : { message: value.message, goalTurnId: value.goalTurnId, prompt: value.prompt,
+        ...(value.action === 'prepare_image' ? { imagePrompt: value.imagePrompt } : {}) }),
   } };
 }
 function respondNative(call: AgentToolCall, finish = 'tool_calls', includeDone = true) {
   fetchMock.mockImplementation(async (_url, init) => {
     const body = JSON.parse(init.body);
-    if (body.tool_choice === 'none') return streamResponse([{ content: '已根据真实任务结果整理说明。' }]);
+    if (body.tool_choice === 'none' || body.tools?.length === 1 && body.tools[0].function.name === 'understand_video')
+      return streamResponse([{ content: '已根据真实任务结果整理说明。' }]);
     const args = call.function.arguments;
     return streamResponse([
       { tool_calls: [{ index: 0, id: call.id, type: call.type, function: { name: call.function.name, arguments: args.slice(0, 13) } }] },
@@ -100,6 +109,7 @@ function respond(value: AgentDecision, finish = 'stop', includeDone = true) {
 }
 beforeEach(() => {
   vi.resetAllMocks();
+  videoUnderstanding.listSources.mockResolvedValue([]);
   turns = [newTurn()];
   prisma = { creationTurn: {
     // 每次查询返回独立快照，避免共享对象引用掩盖跨实例的条件更新竞态。
@@ -117,7 +127,7 @@ beforeEach(() => {
     const turn = turns.find(item => item.id === where.id);
     if (!turn || (where.executionClaimedAt === null && turn.executionClaimedAt !== null) ||
         (where.assistantContent === null && turn.assistantContent !== null) ||
-        (where.agentDecision && JSON.stringify(where.agentDecision.equals) !== JSON.stringify(turn.agentDecision))) return { count: 0 };
+        (where.agentDecision && JSON.stringify(where.agentDecision.equals === Prisma.DbNull ? null : where.agentDecision.equals) !== JSON.stringify(turn.agentDecision))) return { count: 0 };
     Object.assign(turn, data); return { count: 1 };
   });
   createVideo.mockImplementation(async input => {
@@ -129,10 +139,264 @@ beforeEach(() => {
   };
   service = new ConversationsService(prisma as unknown as PrismaService,
     { create: createVideo } as unknown as VideoTasksService,
-    { get: (key: string) => values[key] } as ConfigService);
+    { get: (key: string) => values[key] } as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
   vi.stubGlobal('fetch', fetchMock);
 });
 afterEach(() => vi.unstubAllGlobals());
+
+describe('Agent按需理解视频', () => {
+  it('图片理解由模型选择，真实观察交回规划并保存，重复回复不重读', async () => {
+    turns[0]!.firstFrameAssetId = 'image-selected';
+    const call: AgentToolCall = { id: 'look-image', type: 'function', function: { name: 'understand_image', arguments: '{"question":"图里有什么？"}' } };
+    videoUnderstanding.executeImageTool.mockImplementation(async () => {
+      const observation = { state: 'completed', call, assetId: 'image-selected', question: '图里有什么？', content: '小狗和橙色球。' };
+      const record = { imageObservation: observation }; turns[0]!.agentDecision = record as unknown as TestTurn['agentDecision'];
+      return { record, observation };
+    });
+    fetchMock.mockResolvedValueOnce(streamResponse([{ tool_calls: [{ index: 0, ...call }] }], 'tool_calls'))
+      .mockResolvedValueOnce(streamResponse([{ content: '可以让图中的小狗追球，保留当前首帧。' }]));
+    const reply = await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(reply.imageObservation?.content).toContain('橙色球');
+    expect(videoUnderstanding.executeImageTool).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', null, call, 'image-selected');
+    const first = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(first.tools.some((t: { function: { name: string } }) => t.function.name === 'understand_image')).toBe(true);
+    const next = JSON.parse(fetchMock.mock.calls[1]![1].body);
+    expect(next.messages.some((m: { role: string; content: string }) => m.role === 'tool' && m.content.includes('橙色球'))).toBe(true);
+    expect(next.tools.some((t: { function: { name: string } }) => t.function.name === 'understand_image')).toBe(false);
+    await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(fetchMock).toHaveBeenCalledTimes(2); expect(createVideo).not.toHaveBeenCalled();
+  });
+  const call: AgentToolCall = { id: 'read-video-1', type: 'function', function: { name: 'understand_video',
+    arguments: JSON.stringify({ taskId: 'source-video', mode: 'transcribe', question: '视频里说了什么？' }) } };
+  function observed(state: 'completed' | 'failed' = 'completed') {
+    videoUnderstanding.listSources.mockResolvedValue([{ taskId: 'source-video', assetId: 'asset-source', sourceTurnId: 'old', name: '原视频' }]);
+    videoUnderstanding.executeTool.mockImplementation(async () => {
+      const observation = { state, call, taskId: 'source-video', mode: 'transcribe', question: '视频里说了什么？',
+        ...(state === 'completed' ? { assetId: 'asset-source', content: '欢迎来到公园。' } : { error: '模型不可用' }) };
+      const record = { videoObservation: observation };
+      turns[0]!.agentDecision = record as unknown as TestTurn['agentDecision'];
+      return { record, observation };
+    });
+    fetchMock.mockImplementationOnce(async () => streamResponse([{ tool_calls: [{ index: 0, ...call }] }], 'tool_calls'));
+    fetchMock.mockImplementationOnce(async () => streamResponse([{ content: state === 'completed' ? '视频中的原话是：欢迎来到公园。' : '本次读取失败，不能判断实际讲话。' }]));
+  }
+  it('用户只提出目标，由模型选择转写，再把真实回执交回Agent；历史重读不再执行', async () => {
+    turns[0]!.prompt = '视频里的人说了什么？';
+    observed();
+    const reply = await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(reply.assistantContent).toContain('欢迎来到公园');
+    expect(videoUnderstanding.executeTool).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', null, call, expect.any(Array), undefined);
+    const first = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(first.tools.some((tool: { function: { name: string } }) => tool.function.name === 'understand_video')).toBe(true);
+    const next = JSON.parse(fetchMock.mock.calls[1]![1].body);
+    expect(next.messages.find((message: { role: string }) => message.role === 'tool').content).toContain('欢迎来到公园');
+    expect(next.tools.some((tool: { function: { name: string } }) => tool.function.name === 'understand_video')).toBe(false);
+    await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(createVideo).not.toHaveBeenCalled();
+    expect((turns[0]!.agentDecision as unknown as { videoObservation: { state: string } }).videoObservation.state).toBe('completed');
+  });
+  it('有可读视频也不强制理解：模型直接沟通时只有原来的一次请求', async () => {
+    videoUnderstanding.listSources.mockResolvedValue([{ taskId: 'source-video' }]);
+    respond({ action: 'reply', intent: 'discuss', message: '可以把文字方案改得更简短。', prompt: null, goalTurnId: null });
+    await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(videoUnderstanding.executeTool).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it('理解失败也给Agent真实失败回执，但禁止据此继续生成或重试理解', async () => {
+    observed('failed');
+    const reply = await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(reply.assistantContent).toContain('读取失败');
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body).tool_choice).toBe('none');
+    expect(createVideo).not.toHaveBeenCalled();
+    expect(videoUnderstanding.executeTool).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('首帧图片随用户轮次持久化', () => {
+  function inputService(image: { type: string } | null = { type: 'image' }) {
+    const db = {
+      asset: { findUnique: vi.fn().mockResolvedValue(image) },
+      conversation: { create: vi.fn().mockResolvedValue({ id: 'conversation-1' }), findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn() },
+      creationTurn: { create: vi.fn().mockResolvedValue({ id: 'turn-1' }) },
+    };
+    const runner = { start: vi.fn() };
+    return { db, runner, instance: new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, runner as unknown as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService) };
+  }
+  const input = { prompt: '让图片动起来', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'image-a' } as const;
+  it('文字确认消息不创建运行或新生成许可，不能偷带换图/新授权', async () => {
+    const { db, instance, runner } = inputService();
+    await instance.addTurn('conversation-1', { prompt: '就用这张图生成', mode: 'agent', ratio: '16:9', imageReply: true, replyImageTurnId: 'original' });
+    const data = db.creationTurn.create.mock.calls[0]![0].data;
+    expect(data).toMatchObject({ generationConsent: false, firstFrameAssetId: null,
+      agentDecision: { kind: 'image_reply', state: 'pending', targetTurnId: 'original' } });
+    expect(data).not.toHaveProperty('run'); expect(runner.start).not.toHaveBeenCalled();
+    await expect(instance.addTurn('conversation-1', { ...input, imageReply: true })).rejects.toThrow('不能同时');
+    await expect(instance.addTurn('conversation-1', { prompt: '采用', mode: 'agent', ratio: '16:9', imageReply: true, generationConsent: 'single_video_5s' })).rejects.toThrow('不能同时');
+  });
+  it('自主授权不能仅靠executionMode，缺明确范围时拒绝创建', async () => {
+    const { db, instance } = inputService();
+    await expect(instance.create({ ...input, executionMode: 'autonomous' })).rejects.toThrow('明确授权');
+    expect(db.conversation.create).not.toHaveBeenCalled();
+  });
+  it('自主授权与轮次一起保存固定额度，创建后启动且不沿用手动权限', async () => {
+    const { db, instance, runner } = inputService();
+    db.conversation.create.mockResolvedValueOnce({ id: 'conversation-1', turns: [{ id: 'turn-1' }] });
+    await instance.create({ ...input, executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s', generationConsent: 'single_video_5s' });
+    expect(db.conversation.create.mock.calls[0]![0].data.turns.create).toMatchObject({ generationConsent: false,
+      run: { create: { policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 5 }, steps: [] } } });
+    expect(runner.start).toHaveBeenCalledExactlyOnceWith('turn-1');
+  });
+  it('新对话和追加轮次均保存相同资产引用，不复制图片内容', async () => {
+    const { db, instance } = inputService();
+    await instance.create(input);
+    expect(db.conversation.create.mock.calls[0]![0].data.turns.create.firstFrameAssetId).toBe('image-a');
+    await instance.addTurn('conversation-1', input);
+    expect(db.creationTurn.create.mock.calls[0]![0].data.firstFrameAssetId).toBe('image-a');
+  });
+  it('移除图片保存null，不从数据库隐式找上一张', async () => {
+    const { db, instance } = inputService();
+    await instance.create({ ...input, firstFrameAssetId: null });
+    expect(db.conversation.create.mock.calls[0]![0].data.turns.create.firstFrameAssetId).toBeNull();
+    expect(db.asset.findUnique).not.toHaveBeenCalled();
+  });
+  it.each([null, { type: 'video' }, { type: 'audio' }])('无效引用不创建对话或轮次', async image => {
+    const { db, instance } = inputService(image);
+    await expect(instance.create(input)).rejects.toThrow('不是图片资产');
+    await expect(instance.addTurn('conversation-1', input)).rejects.toThrow('不是图片资产');
+    expect(db.conversation.create).not.toHaveBeenCalled();
+    expect(db.creationTurn.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('自主参考图反馈迭代', () => {
+  const input = { prompt: '球换成足球，其它尽量不变', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'source-image',
+    sourceImageTurnId: 'old-turn', executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' } as const;
+  function fixture() {
+    const source = { id: 'old-turn', generationPrompt: '小狗追球，镜头缓慢推进，午后暖光',
+      run: { status: 'awaiting_image_approval', stopRequested: false }, referenceImage: { status: 'succeeded', assetId: 'source-image' } };
+    const persisted: unknown[] = [];
+    const runner = { start: vi.fn() };
+    const db = {
+      asset: { findUnique: vi.fn().mockResolvedValue({ type: 'image' }) },
+      conversation: { findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn() },
+      creationTurn: {
+        findFirst: vi.fn(async (_query: unknown): Promise<typeof source | null> => structuredClone(source)),
+        create: vi.fn(async ({ data }) => { const saved = { id: 'new-turn', ...data }; persisted.push(saved); return saved; }),
+      },
+      creationRun: { updateMany: vi.fn(async ({ data }) => { Object.assign(source.run, data); return { count: 1 }; }) },
+    };
+    // 模拟事务的提交/回滚边界，不触碰真实数据库。
+    const transaction = vi.fn(async (work: (tx: typeof db) => Promise<unknown>) => {
+      const before = structuredClone(source.run);
+      try { return await work(db); }
+      catch (error) { Object.assign(source.run, before); persisted.length = 0; throw error; }
+    });
+    const instance = new ConversationsService({ ...db, $transaction: transaction } as unknown as PrismaService,
+      {} as VideoTasksService, {} as ConfigService, runner as unknown as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
+    return { db, source, persisted, runner, instance, transaction };
+  }
+  it('从指定轮次取实际图片和视频要求，原子停止旧流程并保存新授权，提交后才启动', async () => {
+    const f = fixture();
+    const saved = await f.instance.addTurn('conversation-1', input);
+    expect(f.db.creationTurn.findFirst.mock.calls[0]![0]).toMatchObject({ where: { id: 'old-turn', conversationId: 'conversation-1' } });
+    expect(saved).toMatchObject({ firstFrameAssetId: 'source-image', generationConsent: false,
+      run: { create: { policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4 }, steps: [] } } });
+    expect(saved.prompt).toContain(f.source.generationPrompt);
+    expect(saved.prompt).toContain(input.prompt);
+    expect(f.source.run).toMatchObject({ status: 'stopped', stopRequested: true });
+    expect(f.runner.start).toHaveBeenCalledExactlyOnceWith('new-turn');
+    expect(f.runner.start.mock.invocationCallOrder[0]).toBeGreaterThan(f.db.conversation.update.mock.invocationCallOrder[0]!);
+    expect(fetchMock).not.toHaveBeenCalled(); expect(createVideo).not.toHaveBeenCalled();
+  });
+  it('没有新授权、引用不属于本对话或换了图片时拒绝，不停止原运行', async () => {
+    const f = fixture();
+    await expect(f.instance.addTurn('conversation-1', { ...input, autonomyConsent: undefined })).rejects.toThrow('明确授权');
+    f.db.creationTurn.findFirst.mockResolvedValueOnce(null);
+    await expect(f.instance.addTurn('conversation-1', input)).rejects.toThrow('不可修改');
+    await expect(f.instance.addTurn('conversation-1', { ...input, firstFrameAssetId: 'other-image' })).rejects.toThrow('不可修改');
+    expect(f.source.run.status).toBe('awaiting_image_approval'); expect(f.persisted).toHaveLength(0);
+    expect(f.runner.start).not.toHaveBeenCalled();
+  });
+  it('与采用图片发生状态冲突时回滚新轮次，不启动新生成', async () => {
+    const f = fixture(); f.db.creationRun.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(f.instance.addTurn('conversation-1', input)).rejects.toThrow('状态已变化');
+    expect(f.persisted).toHaveLength(0); expect(f.source.run.status).toBe('awaiting_image_approval');
+    expect(f.runner.start).not.toHaveBeenCalled();
+  });
+});
+
+describe('引用成功视频的方案快照', () => {
+  const input = { prompt: '镜头再近一点，先给方案', mode: 'agent', ratio: '9:16', firstFrameAssetId: null, sourceTaskId: 'source-a' } as const;
+  const snapshot = { sourceTaskId: 'source-a', sourceTurnId: 'old-a', prompt: '原视频实际使用的生成描述', ratio: '16:9', firstFrameAssetId: 'ai-frame' };
+  function fixture() {
+    const db = {
+      asset: { findUnique: vi.fn().mockResolvedValue({ type: 'image' }) },
+      conversation: { findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn(), create: vi.fn() },
+      generationTask: { findFirst: vi.fn().mockResolvedValue({ id: 'source-a', prompt: snapshot.prompt, ratio: '16:9',
+        turn: { id: 'old-a', firstFrameAssetId: 'uploaded-frame', referenceImage: { status: 'succeeded', assetId: 'ai-frame' } } }) },
+      creationTurn: { create: vi.fn(async ({ data }) => ({ id: 'new-turn', ...data })) },
+    };
+    const instance = new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
+    return { db, instance };
+  }
+  it('只查本对话成功video，冻结任务实际prompt，不相信客户端伪造的快照', async () => {
+    const { db, instance } = fixture();
+    const spoofed = { ...input, videoReference: { prompt: '客户端伪造的原方案' } };
+    const saved = await instance.addTurn('conversation-1', spoofed);
+    expect(db.generationTask.findFirst.mock.calls[0]![0].where).toEqual({ id: 'source-a', kind: 'video', status: 'succeeded', turn: { conversationId: 'conversation-1' } });
+    expect(saved).toMatchObject({ id: 'new-turn', prompt: input.prompt, videoReference: snapshot, firstFrameAssetId: null, ratio: '9:16', generationConsent: false });
+    expect(createVideo).not.toHaveBeenCalled(); expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it.each(['另一对话', '未成功', '不是视频', '已删除'])('%s的来源在查询边界不可见时拒绝，不保存或执行', async () => {
+    const { db, instance } = fixture(); db.generationTask.findFirst.mockResolvedValueOnce(null);
+    await expect(instance.addTurn('conversation-1', input)).rejects.toThrow('不属于当前对话或尚未成功');
+    expect(db.creationTurn.create).not.toHaveBeenCalled(); expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it('来源无AI首帧时冻结原上传图，当前轮次仍允许显式换图', async () => {
+    const { db, instance } = fixture();
+    db.generationTask.findFirst.mockResolvedValueOnce({ id: 'source-a', prompt: snapshot.prompt, ratio: '16:9',
+      turn: { id: 'old-a', firstFrameAssetId: 'uploaded-frame', referenceImage: null } });
+    const saved = await instance.addTurn('conversation-1', { ...input, firstFrameAssetId: 'new-frame' });
+    expect(saved).toMatchObject({ firstFrameAssetId: 'new-frame', videoReference: { firstFrameAssetId: 'uploaded-frame' } });
+  });
+  it('新对话和直接生成模式不能偷带引用', async () => {
+    const { db, instance } = fixture();
+    await expect(instance.create(input)).rejects.toThrow('当前已有对话');
+    await expect(instance.addTurn('conversation-1', { ...input, mode: 'video' })).rejects.toThrow('只支持Agent模式');
+    expect(db.generationTask.findFirst).not.toHaveBeenCalled(); expect(db.creationTurn.create).not.toHaveBeenCalled();
+  });
+  it.each(['', ' ', 1, 'x'.repeat(101)])('来源ID%j非法时在入口拒绝', async sourceTaskId => {
+    const { db, instance } = fixture();
+    await expect(instance.addTurn('conversation-1', { ...input, sourceTaskId: sourceTaskId as string })).rejects.toThrow('有效任务ID');
+    expect(db.generationTask.findFirst).not.toHaveBeenCalled();
+  });
+  it('旧来源不在历史时，仍根据新轮次保存的快照给出方案，不执行生成', async () => {
+    turns = [newTurn('turn-1', { prompt: input.prompt, videoReference: snapshot, generationConsent: false })];
+    respond(decision({ action: 'prepare_video', intent: 'preview', prompt: '镜头更近的新方案' }));
+    expect((await service.replyToTurn('conversation-1', 'turn-1', vi.fn())).action).toBe('prepare_video');
+    const messages = JSON.parse(fetchMock.mock.calls[0]![1].body).messages;
+    expect(JSON.parse(messages[1].content).videoReference).toEqual(snapshot);
+    expect(messages[0].content).toContain('不是视频画面');
+    expect(createVideo).not.toHaveBeenCalled();
+  });
+  it('新引用不能借用来源旧目标，即使首帧和比例相同也拒绝', async () => {
+    turns[0]!.assistantContent = '来源旧方案';
+    turns[0]!.agentDecision = decision();
+    turns.push(newTurn('continued', { videoReference: snapshot }));
+    respond(decision());
+    await expect(service.replyToTurn('conversation-1', 'continued', vi.fn())).rejects.toThrow('模型决策解析失败');
+    expect(createVideo).not.toHaveBeenCalled(); expect(updateMany).not.toHaveBeenCalled();
+  });
+  it('明确生成且引用新目标时只执行新轮次，原目标不被占用或覆盖', async () => {
+    turns[0]!.assistantContent = '原方案'; turns[0]!.generationPrompt = '旧描述';
+    turns.push(newTurn('continued', { videoReference: snapshot, prompt: '按新要求生成视频' }));
+    respond(decision({ goalTurnId: 'continued' }));
+    expect((await service.replyToTurn('conversation-1', 'continued', vi.fn())).task?.taskId).toBe('task-1');
+    expect(createVideo).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'continued' }), { agentExecution: true });
+    expect(turns[0]!.executionClaimedAt).toBeNull(); expect(turns[0]!.generationPrompt).toBe('旧描述');
+  });
+});
 
 describe('正文实时转发与正式结果边界', () => {
   it('结束前逐段转发正文，不提前落库；结束后不重复追加全文', async () => {
@@ -176,7 +440,7 @@ describe('正文实时转发与正式结果边界', () => {
     expect((await service.replyToTurn('conversation-1', 'turn-1', vi.fn())).assistantContent).toBe('完整回复');
   });
 
-  it('工具参数不当作正文转发，即使参数已收齐也要等正常结束后才执行', async () => {
+  it('只转发工具的文字草稿，不转发JSON；即使参数已收齐也等正常结束才执行', async () => {
     const stream = controlledStream();
     fetchMock.mockResolvedValueOnce(stream.response)
       .mockResolvedValueOnce(streamResponse([{ content: '视频任务已提交' }]));
@@ -186,14 +450,69 @@ describe('正文实时转发与正式结果边界', () => {
     stream.delta({ tool_calls: [{ index: 0, ...call }] });
     // 后续正文抵达，证明前面的工具参数已经经过解析，但还没收到结束标记。
     stream.delta({ content: '正在准备生成请求' });
-    await vi.waitFor(() => expect(onDelta).toHaveBeenCalledExactlyOnceWith('正在准备生成请求'));
+    await vi.waitFor(() => expect(onDelta.mock.calls).toEqual([['小猫在客厅玩球'], ['\n\n正在准备生成请求']]));
     expect(updateMany).not.toHaveBeenCalled();
     expect(createVideo).not.toHaveBeenCalled();
 
     stream.finish('tool_calls');
     expect((await reply).task?.taskId).toBe('task-1');
     expect(createVideo).toHaveBeenCalledTimes(1);
-    expect(onDelta).toHaveBeenCalledTimes(1);
+    expect(onDelta).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['prepare_image', 'prepare_video', 'generate_video', 'clarify_video'])('%s没有content时也在结束前转发文字，不提前保存或执行', async name => {
+    const stream = controlledStream();
+    fetchMock.mockResolvedValueOnce(stream.response)
+      .mockResolvedValueOnce(streamResponse([{ content: '任务已提交' }]));
+    const onDelta = vi.fn();
+    const pending = service.replyToTurn('conversation-1', 'turn-1', onDelta);
+    const field = name === 'prepare_image' ? 'imagePrompt' : name === 'clarify_video' ? 'message' : 'prompt';
+    const args: Record<string, string> = { [field]: '一只小狗在草地上', message: '请确认方案', goalTurnId: 'turn-1' };
+    if (name === 'clarify_video') { args.message = '一只小狗在草地上'; args.intent = 'preview'; }
+    else { args.prompt ??= '小狗在草地上奔跑'; }
+    const json = JSON.stringify(args);
+    const split = json.indexOf('小狗');
+    stream.delta({ tool_calls: [{ index: 0, id: 'call-stream', type: 'function', function: { name, arguments: json.slice(0, split) } }] });
+    await vi.waitFor(() => expect(onDelta).toHaveBeenCalledExactlyOnceWith('一只'));
+    stream.delta({ tool_calls: [{ index: 0, function: { arguments: json.slice(split, split + 2) } }] });
+    await vi.waitFor(() => expect(onDelta.mock.calls).toEqual([['一只'], ['小狗']]));
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(createVideo).not.toHaveBeenCalled();
+    stream.delta({ tool_calls: [{ index: 0, function: { arguments: json.slice(split + 2) } }] });
+    await vi.waitFor(() => expect(onDelta.mock.calls.flat().join('')).toBe('一只小狗在草地上'));
+    expect(updateMany).not.toHaveBeenCalled();
+    stream.finish('tool_calls');
+    const result = await pending;
+    expect(result.assistantContent).toBeTruthy();
+    expect(onDelta.mock.calls.flat().join('')).toBe('一只小狗在草地上');
+    expect(createVideo).toHaveBeenCalledTimes(name === 'generate_video' ? 1 : 0);
+  });
+
+  it('工具文字已展示但流被截断时，不落库、不生成', async () => {
+    const stream = controlledStream();
+    fetchMock.mockResolvedValueOnce(stream.response);
+    const onDelta = vi.fn();
+    const failed = expect(service.replyToTurn('conversation-1', 'turn-1', onDelta)).rejects.toThrow('未完整结束');
+    stream.delta({ tool_calls: [{ index: 0, id: 'call-cut', type: 'function', function: { name: 'generate_video', arguments: '{"prompt":"小狗追球' } }] });
+    await vi.waitFor(() => expect(onDelta).toHaveBeenCalledExactlyOnceWith('小狗追球'));
+    stream.close();
+    await failed;
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(createVideo).not.toHaveBeenCalled();
+  });
+
+  it('工具文字已展示但最终目标校验失败时，仍不落库或执行', async () => {
+    const stream = controlledStream();
+    fetchMock.mockResolvedValueOnce(stream.response);
+    const onDelta = vi.fn();
+    const failed = expect(service.replyToTurn('conversation-1', 'turn-1', onDelta)).rejects.toThrow('模型决策解析失败');
+    const call = nativeCall(decision({ goalTurnId: '不存在的目标' }));
+    stream.delta({ tool_calls: [{ index: 0, ...call }] });
+    await vi.waitFor(() => expect(onDelta).toHaveBeenCalledExactlyOnceWith('小猫在客厅玩球'));
+    stream.finish('tool_calls');
+    await failed;
+    expect(updateMany).not.toHaveBeenCalled();
+    expect(createVideo).not.toHaveBeenCalled();
   });
 
   it('页面展示回调异常不阻止后台保存，也不重试模型或生成', async () => {
@@ -209,6 +528,34 @@ describe('正文实时转发与正式结果边界', () => {
 });
 
 describe('明确决策与执行权限', () => {
+  it('有原图时允许prepare_image准备修改方案，但不执行图片或视频生成', async () => {
+    turns[0]!.firstFrameAssetId = 'original-image';
+    respond(decision({ action: 'prepare_image', intent: 'preview', imagePrompt: '把球换成黑白足球，尽量保持小狗和场景不变' }));
+    const reply = await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(reply).toMatchObject({ action: 'prepare_image', referenceImage: null, task: null });
+    expect(turns[0]!.firstFrameAssetId).toBe('original-image');
+    expect(fetchMock).toHaveBeenCalledTimes(1); // 只有文本模型，没有Seedream调用。
+    expect(createVideo).not.toHaveBeenCalled();
+    await expect(service.confirmGeneration('conversation-1', 'turn-1')).rejects.toThrow('先生成并查看参考图');
+  });
+  it('prepare_image仅保存静态首帧与动作方案，不调用任何视频生成；无图不能绕过确认', async () => {
+    respond(decision({ action: 'prepare_image', intent: 'preview', imagePrompt: '小猫坐在红球旁，午后客厅' }));
+    const reply = await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(reply).toMatchObject({ action: 'prepare_image', imagePrompt: '小猫坐在红球旁，午后客厅', referenceImage: null });
+    expect(createVideo).not.toHaveBeenCalled();
+    await expect(service.confirmGeneration('conversation-1', 'turn-1')).rejects.toThrow('先生成并查看参考图');
+    expect(createVideo).not.toHaveBeenCalled();
+  });
+  it('参考图成功后仍不自动生成，明确点击视频按钮只提交一次', async () => {
+    turns[0] = newTurn('turn-1', { assistantContent: '参考图方案', generationPrompt: '小猫玩球',
+      agentDecision: decision({ action: 'prepare_image', intent: 'preview', imagePrompt: '小猫坐在球前' }),
+      referenceImage: { turnId: 'turn-1', status: 'succeeded', assetId: 'ai-image', errorMessage: null } });
+    expect((await service.replyToTurn('conversation-1', 'turn-1', vi.fn())).task).toBeNull();
+    expect(createVideo).not.toHaveBeenCalled();
+    await service.confirmGeneration('conversation-1', 'turn-1');
+    await service.confirmGeneration('conversation-1', 'turn-1');
+    expect(createVideo).toHaveBeenCalledTimes(1);
+  });
   it('首次请求只有用户需求，没有决策、任务或历史工具结果', async () => {
     respond(decision({ action: 'reply', intent: 'discuss', message: '你好！', prompt: null, goalTurnId: null }));
     await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
@@ -233,7 +580,7 @@ describe('明确决策与执行权限', () => {
     expect(body.response_format).toBeUndefined();
     expect(body.tool_choice).toBe('auto');
     expect(body.tools.map((tool: { function: { name: string } }) => tool.function.name))
-      .toEqual(['generate_video', 'prepare_video', 'clarify_video']);
+      .toEqual(['prepare_image', 'generate_video', 'prepare_video', 'clarify_video']);
   });
   it('明确生成由后端执行一次，返回真实taskId', async () => {
     respond(decision());
@@ -282,6 +629,45 @@ describe('明确决策与执行权限', () => {
     expect(turns[0]!.executionClaimedAt).not.toBeNull();
     expect(turns[1]!.executionClaimedAt).not.toBeNull();
   });
+  it('同一张首帧可随澄清延续，模型只收到图片ID而非文件或看图结果', async () => {
+    turns[0]!.firstFrameAssetId = 'image-a';
+    turns[0]!.agentDecision = decision({ action: 'reply', prompt: null, message: '怎么动起来？' });
+    turns[0]!.assistantContent = '怎么动起来？';
+    turns.push(newTurn('turn-2', { prompt: '镜头缓慢推进', firstFrameAssetId: 'image-a' }));
+    respond(decision());
+    expect((await service.replyToTurn('conversation-1', 'turn-2', vi.fn())).task?.taskId).toBe('task-1');
+    const messages = JSON.parse(fetchMock.mock.calls[0]![1].body).messages;
+    expect(messages.filter((item: { role: string }) => item.role === 'user')
+      .map((item: { content: string }) => JSON.parse(item.content).firstFrameAssetId)).toEqual(['image-a', 'image-a']);
+    expect(messages[0].content).toContain('并未看到图片内容');
+  });
+  it('最新产物是B时，新轮次显式选A，模型上下文和执行仍绑定新轮次的A', async () => {
+    turns = ['a', 'b'].map(id => newTurn(id, { assistantContent: `参考图${id}`,
+      generationConsent: false,
+      agentDecision: decision({ action: 'prepare_image', intent: 'preview', goalTurnId: id, imagePrompt: `静态图${id}` }),
+      referenceImage: { turnId: id, status: 'succeeded', assetId: `image-${id}`, errorMessage: null } }));
+    turns.push(newTurn('continued', { firstFrameAssetId: 'image-a', prompt: '用选中的A生成视频' }));
+    respond(decision({ goalTurnId: 'continued' }));
+    await service.replyToTurn('conversation-1', 'continued', vi.fn());
+    const messages = JSON.parse(fetchMock.mock.calls[0]![1].body).messages;
+    const facts = messages.filter((item: { role: string }) => item.role === 'user')
+      .map((item: { content: string }) => JSON.parse(item.content));
+    expect(facts[1].referenceImage.assetId).toBe('image-b');
+    expect(facts[2].firstFrameAssetId).toBe('image-a');
+    expect(createVideo).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: 'continued' }), { agentExecution: true });
+    expect(turns[0]!.executionClaimedAt).toBeNull();
+    expect(turns[1]!.executionClaimedAt).toBeNull();
+  });
+  it.each(['image-b', null])('替换/移除首帧%s后不能借用旧图授权', async firstFrameAssetId => {
+    turns[0]!.firstFrameAssetId = 'image-a';
+    turns[0]!.agentDecision = decision({ action: 'reply', prompt: null });
+    turns[0]!.assistantContent = '追问';
+    turns.push(newTurn('turn-2', { firstFrameAssetId }));
+    respond(decision());
+    await expect(service.replyToTurn('conversation-1', 'turn-2', vi.fn())).rejects.toThrow('决策解析失败');
+    expect(createVideo).not.toHaveBeenCalled();
+    expect(turns.every(turn => turn.executionClaimedAt === null)).toBe(true);
+  });
   it('预览目标补充风格后仍保持待确认', async () => {
     turns[0]!.agentDecision = decision({ action: 'prepare_video', intent: 'preview' });
     turns[0]!.assistantContent = '先看方案';
@@ -326,7 +712,7 @@ describe('明确决策与执行权限', () => {
     turns[0]!.generationPrompt = '猫玩球';
     turns[0]!.agentDecision = decision({ action: 'prepare_video', intent: 'preview' });
     const other = new ConversationsService(prisma as unknown as PrismaService,
-      { create: createVideo } as unknown as VideoTasksService, {} as ConfigService);
+      { create: createVideo } as unknown as VideoTasksService, {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
     await Promise.all([service.confirmGeneration('conversation-1', 'turn-1'),
       other.confirmGeneration('conversation-1', 'turn-1')]);
     expect(createVideo).toHaveBeenCalledTimes(1);
@@ -361,7 +747,7 @@ describe('明确决策与执行权限', () => {
     const first = service.confirmGeneration('conversation-1', 'turn-2');
     await waiting;
     const other = new ConversationsService(prisma as unknown as PrismaService,
-      { create: createVideo } as unknown as VideoTasksService, {} as ConfigService);
+      { create: createVideo } as unknown as VideoTasksService, {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
     await other.confirmGeneration('conversation-1', 'turn-2');
     expect(createVideo).not.toHaveBeenCalled();
     release();
@@ -455,6 +841,36 @@ describe('明确决策与执行权限', () => {
     expect(createVideo).toHaveBeenCalledTimes(1);
   });
 
+  it('生成后按需核对本次真实视频，保存观察和说明，重复读取结果不重跑模型', async () => {
+    respond(decision()); await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    turns[0]!.generationTasks[0] = { id: 'task-1', status: 'succeeded', asset: { id: 'asset-1' } };
+    const call = { id: 'post-read', type: 'function', function: { name: 'understand_video',
+      arguments: JSON.stringify({ taskId: 'task-1', mode: 'describe', question: '小猫是否在客厅玩球？' }) } };
+    videoUnderstanding.analyze.mockResolvedValueOnce({ taskId: 'task-1', assetId: 'asset-1', content: '小猫在客厅，球在身边但没有明显玩球动作。' });
+    fetchMock.mockResolvedValueOnce(streamResponse([{ tool_calls: [{ index: 0, ...call }] }], 'tool_calls'))
+      .mockResolvedValueOnce(streamResponse([{ content: '场景符合；玩球动作无法判断，未重新生成。' }]));
+    const reply = await service.summarizeResult('conversation-1', 'turn-1');
+    expect(reply.resultReview).toMatchObject({ state: 'completed', taskId: 'task-1', assetId: 'asset-1', content: expect.stringContaining('没有明显玩球') });
+    expect(reply.resultSummary).toContain('无法判断');
+    expect(videoUnderstanding.analyze).toHaveBeenCalledExactlyOnceWith('task-1', { mode: 'describe', question: expect.stringContaining('生成猫的视频') });
+    expect(JSON.parse(fetchMock.mock.calls.at(-1)![1].body).tool_choice).toBe('none');
+    await service.summarizeResult('conversation-1', 'turn-1'); await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    expect(videoUnderstanding.analyze).toHaveBeenCalledOnce(); expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(createVideo).toHaveBeenCalledOnce();
+  });
+  it('结果核对的观察先保存，后续说明失败仍保留观察和成功视频，不重新读取', async () => {
+    respond(decision()); await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
+    turns[0]!.generationTasks[0] = { id: 'task-1', status: 'succeeded', asset: { id: 'asset-1' } };
+    videoUnderstanding.analyze.mockResolvedValueOnce({ assetId: 'asset-1', content: '小猫正在玩球。' });
+    fetchMock.mockResolvedValueOnce(streamResponse([{ tool_calls: [{ index: 0, id: 'read-once', type: 'function', function: {
+      name: 'understand_video', arguments: JSON.stringify({ taskId: 'task-1', mode: 'describe', question: '核对玩球动作' }),
+    } }] }], 'tool_calls')).mockRejectedValueOnce(new Error('说明超时'));
+    const reply = await service.summarizeResult('conversation-1', 'turn-1');
+    expect(reply.resultSummaryState).toBe('failed'); expect(reply.resultReview?.content).toBe('小猫正在玩球。');
+    expect(reply.task?.status).toBe('succeeded');
+    await service.summarizeResult('conversation-1', 'turn-1');
+    expect(videoUnderstanding.analyze).toHaveBeenCalledOnce(); expect(createVideo).toHaveBeenCalledOnce();
+  });
   it.each(['succeeded', 'failed', 'cancelled'])('真实终态%s回填模型，只总结一次且不再次生成', async status => {
     respond(decision());
     await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
@@ -465,7 +881,7 @@ describe('明确决策与执行权限', () => {
     expect(reply.resultSummaryState).toBe('completed');
     expect(reply.resultSummary).toBe('已根据真实任务结果整理说明。');
     const body = JSON.parse(fetchMock.mock.calls[2]![1].body);
-    expect(body.tool_choice).toBe('none');
+    expect(body.tool_choice).toBe(status === 'succeeded' ? 'auto' : 'none');
     const result = JSON.parse(body.messages.find((item: { role: string }) => item.role === 'tool').content);
     expect(result.taskStatus).toBe(status);
     expect(result.assetId).toBe(status === 'succeeded' ? 'asset-1' : null);
@@ -537,7 +953,7 @@ describe('明确决策与执行权限', () => {
     turns[0]!.generationTasks[0]!.status = 'succeeded';
     const values: Record<string, string> = { ARK_API_KEY: 'test-only', ARK_BASE_URL: 'https://test.invalid', ARK_AGENT_MODEL: 'test-model' };
     const other = new ConversationsService(prisma as unknown as PrismaService,
-      { create: createVideo } as unknown as VideoTasksService, { get: (key: string) => values[key] } as ConfigService);
+      { create: createVideo } as unknown as VideoTasksService, { get: (key: string) => values[key] } as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
     await Promise.all([service.summarizeResult('conversation-1', 'turn-1'), other.summarizeResult('conversation-1', 'turn-1')]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(createVideo).toHaveBeenCalledTimes(1);

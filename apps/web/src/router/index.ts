@@ -12,6 +12,10 @@ const router = createRouter({
       path: '/labs/webav-export',
       name: 'webav-export-lab',
       component: () => import('@/views/media-lab/WebavExportLab.vue'),
+    }, {
+      path: '/labs/webav-preview',
+      name: 'webav-preview-lab',
+      component: () => import('@/views/media-lab/WebavPreviewLab.vue'),
     }] : []),
     {
       path: '/',

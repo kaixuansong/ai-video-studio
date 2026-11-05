@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 
 type Edge = 'left' | 'right' | 'bottom'
 type Sizes = { left: number; right: number; bottom: number }
-const defaults: Sizes = { left: 300, right: 300, bottom: 290 }
+const defaults: Sizes = { left: 300, right: 300, bottom: 270 }
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), max)
 
 // 尺寸限制是布局规则：侧栏不能挤没播放器，时间线不能占满工作区。

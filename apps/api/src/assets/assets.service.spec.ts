@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdir, writeFile, unlink } from 'node:fs/promises';
+import { mkdir, writeFile, unlink, readFile } from 'node:fs/promises';
 import { AssetsService } from './assets.service.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
@@ -7,11 +7,13 @@ vi.mock('node:fs/promises', () => ({
   mkdir: vi.fn(),
   writeFile: vi.fn(),
   unlink: vi.fn(),
+  readFile: vi.fn(),
 }));
 const create = vi.fn();
 const findMany = vi.fn();
+const findUnique = vi.fn();
 const service = new AssetsService({
-  asset: { create, findMany },
+  asset: { create, findMany, findUnique },
 } as unknown as PrismaService);
 const mp4 = () => ({
   originalname: '../../猫.mp4',
@@ -24,6 +26,50 @@ beforeEach(() => {
   vi.mocked(writeFile).mockResolvedValue();
   vi.mocked(unlink).mockResolvedValue();
   create.mockResolvedValue({ id: 'upload-a' });
+});
+
+describe('首帧图片资产', () => {
+  it.each([
+    ['png', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])],
+    ['jpeg', Buffer.from([0xff, 0xd8, 0xff, 0xe0])],
+    ['webp', Buffer.from('RIFF0000WEBP')],
+  ])('按签名保存%s，不创建生成任务', async (extension, buffer) => {
+    await service.uploadImage({ originalname: '../../首帧.jpg', size: buffer.length, buffer });
+    expect(create).toHaveBeenCalledWith({ data: {
+      name: '../../首帧.jpg', type: 'image', mimeType: `image/${extension}`,
+      storageKey: expect.stringMatching(new RegExp(`^images/upload-[\\w-]+\\.${extension}$`)),
+    } });
+    expect(writeFile).toHaveBeenCalledWith(expect.any(String), buffer);
+  });
+  it.each([undefined, { ...mp4(), size: 0 }, { ...mp4(), size: 11 * 1024 * 1024 }, mp4()])(
+    '无文件、超限或伪装文件拒绝写入', async file => {
+      await expect(service.uploadImage(file)).rejects.toThrow();
+      expect(writeFile).not.toHaveBeenCalled();
+      expect(create).not.toHaveBeenCalled();
+    },
+  );
+  it('数据库失败回收本次图片', async () => {
+    create.mockRejectedValueOnce(new Error('db unavailable'));
+    await expect(service.uploadImage({ originalname: 'a.jpg', size: 3, buffer: Buffer.from([255, 216, 255]) }))
+      .rejects.toThrow('db unavailable');
+    expect(unlink).toHaveBeenCalledWith(vi.mocked(writeFile).mock.calls[0]![0]);
+  });
+  it('只读取本地图片资产并编码Data URL，不请求外部地址', async () => {
+    findUnique.mockResolvedValue({ type: 'image', mimeType: 'image/png', storageKey: 'images/test.png' });
+    vi.mocked(readFile).mockResolvedValue(Buffer.from('image bytes'));
+    expect(await service.readImageDataUrl('image-1')).toBe('data:image/png;base64,aW1hZ2UgYnl0ZXM=');
+    expect(readFile).toHaveBeenCalledWith(expect.stringContaining('test.png'));
+  });
+  it.each([null, { type: 'video' }, { type: 'audio' }])('不存在或类型不符时禁止读取', async asset => {
+    findUnique.mockResolvedValue(asset);
+    await expect(service.readImageDataUrl('bad')).rejects.toThrow('不是图片资产');
+    expect(readFile).not.toHaveBeenCalled();
+  });
+  it('图片文件缺失不能静默降级为文生视频', async () => {
+    findUnique.mockResolvedValue({ type: 'image', storageKey: 'images/gone.png', mimeType: 'image/png' });
+    vi.mocked(readFile).mockRejectedValueOnce(new Error('ENOENT'));
+    await expect(service.readImageDataUrl('gone')).rejects.toThrow('ENOENT');
+  });
 });
 describe('上传素材不依赖生成任务', () => {
   it.each(['小猫玩球.mp4', 'café.mp4', 'video.mp4', '🎬演示.mp4'])('正常文件名不被误转换：%s', async name => {

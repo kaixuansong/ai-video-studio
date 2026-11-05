@@ -64,6 +64,9 @@ model Conversation {
   turns     CreationTurn[]
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
+  // 编辑器创作使用同一套轮次/视频任务；关联项目后可在刷新时找回。
+  editorProjectId String? @unique
+  editorProject EditorProject? @relation(fields: [editorProjectId], references: [id], onDelete: SetNull)
 
   @@map("conversations")
 }
@@ -75,6 +78,13 @@ model CreationTurn {
   prompt         String       @db.Text
   mode           CreationMode
   ratio          String
+
+  // 图片文件属于 Asset；轮次只保存不可变的首帧引用，空值表示纯文本生成。
+  firstFrameAssetId String?
+  firstFrameAsset   Asset? @relation(fields: [firstFrameAssetId], references: [id], onDelete: Restrict)
+
+  // 用户引用的成功视频及当时生成参数快照；不是执行许可，也不依赖旧轮次一直存在。
+  videoReference Json?
 
   // 2. 页面与执行参数：回复可以是追问/提交说明，不能直接当视频描述。
   assistantContent String? @db.LongText
@@ -99,12 +109,15 @@ model CreationTurn {
   updatedAt       DateTime         @updatedAt
   conversation    Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   generationTasks GenerationTask[]
+  referenceImage  ReferenceImage?
+  run             CreationRun?
 
   // 旧版遗留：当前不读取/写入，但本地有历史内容，暂不删物理列。
   // @ignore 将它排除出生成的 Prisma Client；不是 DROP COLUMN，也不影响旧数据。
   assistantReasoningContent String? @ignore @db.LongText
 
   @@index([conversationId, createdAt])
+  @@index([firstFrameAssetId])
   @@map("creation_turns")
 }
 
@@ -112,6 +125,46 @@ enum AssetType {
   video
   image
   audio
+}
+
+// 一次有限自主授权属于一个固定轮次；不把执行步骤塞进聊天正文。
+model CreationRun {
+  turnId        String @id
+  status        String @default("queued")
+  policy        Json
+  steps         Json
+  decisionCount Int @default(0)
+  stopRequested Boolean @default(false)
+  message       String? @db.Text
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  turn          CreationTurn @relation(fields: [turnId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@map("creation_runs")
+}
+
+// 同步生图也要保存执行归属。一个方案只执行一次；改图需要新轮次，不能刷新重放。
+enum ReferenceImageStatus {
+  processing
+  succeeded
+  failed
+  unconfirmed
+}
+
+model ReferenceImage {
+  turnId       String @id
+  status       ReferenceImageStatus @default(processing)
+  model        String
+  size         String
+  assetId      String? @unique
+  errorMessage String? @db.Text
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  turn         CreationTurn @relation(fields: [turnId], references: [id], onDelete: Cascade)
+  asset        Asset? @relation(fields: [assetId], references: [id], onDelete: Restrict)
+
+  @@map("reference_images")
 }
 
 model Asset {
@@ -127,6 +180,8 @@ model Asset {
   generationTask   GenerationTask? @relation(fields: [generationTaskId], references: [id], onDelete: Cascade)
   createdAt        DateTime        @default(now())
   updatedAt        DateTime        @updatedAt
+  firstFrameTurns  CreationTurn[]
+  referenceImage   ReferenceImage?
 
   @@map("assets")
 }
@@ -139,6 +194,7 @@ model EditorProject {
   version   Int      @default(1)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+  creationConversation Conversation?
 
   @@map("editor_projects")
 }

@@ -1,5 +1,8 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
+import type { CreationRun } from '@/shared/api/creationRuns'
+import type { VideoResultReview } from '@/shared/api/videoResultReview'
+import type { ImageObservation } from '@/shared/api/imageObservation'
 import {
   getConversationDetail,
   getConversationList,
@@ -7,15 +10,20 @@ import {
   type AgentAction,
   type AgentExecutionState,
   type AgentResultState,
+  type ReferenceImageFields,
+  type VideoReference,
 } from '@/shared/api/conversations'
 
 
 
-export type ConversationMessage = {
+export type ConversationMessage = ReferenceImageFields & {
+  run?: CreationRun | null
   turnId: string
   taskId: string | null
   content: string
   imageUrl: string
+  firstFrameAssetId?: string | null
+  videoReference?: VideoReference | null
   videoUrl: string
   mode: 'agent' | 'video'
   status:
@@ -27,10 +35,6 @@ export type ConversationMessage = {
     | null
   ratio: '16:9' | '9:16' | '1:1'
   duration: number | null
-  agentDraft: {
-    prompt: string
-    ratio: '16:9' | '9:16' | '1:1'
-  } | null
 
   isCreatingTask: boolean
   requestError: string
@@ -42,6 +46,8 @@ export type ConversationMessage = {
   resultSummary: string | null
   resultSummaryError: string
   resultSummaryState: AgentResultState
+  resultReview?: VideoResultReview | null
+  imageObservation?: ImageObservation | null
   canSummarizeResult: boolean
   isSummarizingResult: boolean
   replyDraft: string
@@ -83,16 +89,21 @@ export const useCreationHistoryStore = defineStore(
 
         return {
           turnId: turn.id,
+          run: turn.run ?? null,
           taskId: latestTask?.id || null,
           content: turn.prompt,
           assistantContent: turn.assistantContent ?? null,
           // 旧记录没有动作描述，不用普通正文兜底，防止追问被误生成。
           generationPrompt: turn.generationPrompt ?? null,
+          imagePrompt: turn.imagePrompt ?? null,
+          referenceImage: turn.referenceImage ?? null,
           action: turn.action ?? null,
           executionState: turn.executionState ?? 'idle',
           resultSummary: turn.resultSummary ?? null,
           resultSummaryError: turn.resultSummaryError ?? '',
           resultSummaryState: turn.resultSummaryState ?? 'idle',
+          resultReview: turn.resultReview ?? null,
+          imageObservation: turn.imageObservation ?? null,
           canSummarizeResult: turn.canSummarizeResult ?? false,
           isSummarizingResult: false,
 
@@ -101,30 +112,22 @@ export const useCreationHistoryStore = defineStore(
           isReplying: false,
           replyError: '',
 
-          // 参考图片还没有持久化地址，刷新后暂时无法恢复。
-          imageUrl: '',
+          // 只恢复资产引用，不重新上传图片、更不重新创建视频。
+          firstFrameAssetId: turn.firstFrameAssetId ?? null,
+          videoReference: turn.videoReference ?? null,
+          imageUrl: turn.firstFrameAssetId
+            ? `/api/assets/${encodeURIComponent(turn.firstFrameAssetId)}/file` : '',
 
           videoUrl: latestTask?.asset
             ? `/api/assets/${encodeURIComponent(latestTask.asset.id)}/file`
             : latestTask?.videoUrl || '',
           mode: turn.mode,
 
-          // 轮次已保存但生成任务创建失败时，
-          // generationTasks 可能是空数组，页面允许用户重新生成。
+          // 空任务数组只代表本地尚无记录；不能据此判定远端未创建并自动重发。
           // 没有任务，只能说明暂无任务，不能推断为生成失败
           status: latestTask?.status ?? null,
           ratio: turn.ratio,
           duration: latestTask?.duration ?? null,
-          // 没有任务的 Agent 轮次，从原始输入重建用户草稿
-          // 处理 agent 模式下 generationTask 还没创建的过渡状态
-          agentDraft:
-            turn.mode === 'agent' && !latestTask
-              ? {
-                  prompt: turn.prompt,
-                  ratio: turn.ratio,
-                }
-              : null,
-
           isCreatingTask: false,
           // 不确定的提交不可通过刷新恢复成可再次执行。
           requestError: turn.executionError || (turn.executionState === 'unconfirmed'

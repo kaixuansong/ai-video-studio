@@ -1,11 +1,13 @@
 // 模型负责选择下一步；这份数据本身不是执行授权。
-export type AgentAction = 'reply' | 'prepare_video' | 'generate_video';
+export type AgentAction = 'reply' | 'prepare_video' | 'generate_video' | 'prepare_image';
 export type AgentIntent = 'discuss' | 'preview' | 'execute';
 export type AgentDecision = {
   action: AgentAction;
   intent: AgentIntent;
   message: string;
   prompt: string | null;
+  // 仅prepare_image存在：静态首帧和视频动作分开，不能把动作中途画面当首帧。
+  imagePrompt?: string;
   // 指向本对话中发起这个目标的用户轮次，用于延续澄清与防重复执行。
   goalTurnId: string | null;
 };
@@ -16,11 +18,11 @@ export function parseAgentDecision(value: unknown): AgentDecision {
     throw new Error('决策必须为JSON对象');
   }
   const data = value as Record<string, unknown>;
-  const keys = ['action', 'intent', 'message', 'prompt', 'goalTurnId'];
+  const keys = ['action', 'intent', 'message', 'prompt', 'goalTurnId', ...(data.action === 'prepare_image' ? ['imagePrompt'] : [])];
   if (Object.keys(data).length !== keys.length || keys.some(key => !(key in data))) {
     throw new Error('决策字段缺失或包含未知字段');
   }
-  if (!['reply', 'prepare_video', 'generate_video'].includes(data.action as string) ||
+  if (!['reply', 'prepare_video', 'generate_video', 'prepare_image'].includes(data.action as string) ||
       !['discuss', 'preview', 'execute'].includes(data.intent as string) ||
       typeof data.message !== 'string' || !data.message.trim() || data.message.length > 8000) {
     throw new Error('动作、意图或正文不正确');
@@ -34,8 +36,11 @@ export function parseAgentDecision(value: unknown): AgentDecision {
       (data.intent !== 'discuss' && (typeof data.goalTurnId !== 'string' ||
         !data.goalTurnId.trim() || data.goalTurnId.length > 100)) ||
       (data.action === 'generate_video' && data.intent !== 'execute') ||
-      (data.action === 'prepare_video' && data.intent !== 'preview')) {
+      (['prepare_video', 'prepare_image'].includes(data.action as string) && data.intent !== 'preview')) {
     throw new Error('动作与目标意图不一致');
+  }
+  if (data.action === 'prepare_image' && (typeof data.imagePrompt !== 'string' || !data.imagePrompt.trim() || data.imagePrompt.trim().length > 4000)) {
+    throw new Error('静态首帧描述为空或过长');
   }
   return {
     action: data.action as AgentAction,
@@ -43,6 +48,7 @@ export function parseAgentDecision(value: unknown): AgentDecision {
     message: data.message.trim(),
     prompt: typeof data.prompt === 'string' ? data.prompt.trim() : null,
     goalTurnId: data.goalTurnId as string | null,
+    ...(data.action === 'prepare_image' ? { imagePrompt: (data.imagePrompt as string).trim() } : {}),
   };
 }
 

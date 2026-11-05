@@ -50,3 +50,16 @@ export async function uploadEditorAudio(file: File) {
   if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string') throw new Error('上传结果无效')
   return { id: data.id }
 }
+
+export async function uploadCreationImage(file: File, signal?: AbortSignal) {
+  const body = new FormData()
+  body.append('file', file)
+  const response = await fetch('/api/assets/upload-image', { method: 'POST', body, signal })
+  const data: unknown = await response.json()
+  if (!response.ok) {
+    const message = data && typeof data === 'object' && 'message' in data ? data.message : null
+    throw new Error(typeof message === 'string' ? message : '首帧图片上传失败')
+  }
+  if (!data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'string') throw new Error('上传结果无效')
+  return { id: data.id }
+}

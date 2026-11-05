@@ -45,7 +45,10 @@ export async function createVideoTask(input: CreateVideoTaskInput): Promise<Crea
             errorText || `创建视频任务失败：${response.status}`,
         )
     }
-    return (await response.json()) as CreateVideoTaskResponse
+    // 创建响应也在HTTP入口校验；缺少有效ID不能被页面当成提交成功。
+    return z.object({
+      taskId: z.string().min(1), status: z.enum(['queued', 'running', 'cancelled', 'succeeded', 'failed']),
+    }).parse(await response.json())
 }
 export async function getVideoTask(
   taskId: string,

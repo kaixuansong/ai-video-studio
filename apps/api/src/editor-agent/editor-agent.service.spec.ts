@@ -3,6 +3,7 @@ import type { ConfigService } from '@nestjs/config';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { EditorAgentService } from './editor-agent.service.js';
 import type { EditorSnapshot } from './editor-agent-tools.js';
+import type { VideoUnderstandingService } from '../video-tasks/video-understanding.service.js';
 
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
 
@@ -31,6 +32,9 @@ const fetchMock = vi.fn();
 const findUnique = vi.fn();
 const assetLookup = vi.fn();
 const projectLookup = vi.fn();
+const prepareGeneration = vi.fn();
+const readGenerationSource = vi.fn();
+const analyzeAsset = vi.fn();
 let service: EditorAgentService;
 
 function streamReply(
@@ -103,10 +107,221 @@ beforeEach(() => {
       editorProject: { findUnique: projectLookup },
     } as unknown as PrismaService,
     { get: (key: string) => config[key] } as ConfigService,
+    { prepare: prepareGeneration, readSource: readGenerationSource } as unknown as import('./editor-generations.service.js').EditorGenerationsService,
+    { analyzeAsset } as unknown as VideoUnderstandingService,
   );
   vi.stubGlobal('fetch', fetchMock);
 });
 afterEach(() => vi.unstubAllGlobals());
+
+describe('按内容裁剪所选片段', () => {
+  function semanticInput() {
+    const uploadedSnapshot = structuredClone(snapshot);
+    delete uploadedSnapshot.taskId; // 上传素材没有任务字段，不用undefined冒充HTTP中不存在的键。
+    return { instruction: '只保留小狗追球的部分，不要重新生成', snapshot: {
+      ...uploadedSnapshot, duration: 12, range: { start: 5, end: 10 },
+    } };
+  }
+  function readCall() {
+    return { ...call('understand_video', { question: '当前片段里小狗追球的连续区间是什么？' }), id: 'read-1' };
+  }
+  it('模型按需读实际上传素材，再给原素材绝对秒数的裁剪建议，不依赖任务或生成新片', async () => {
+    assetLookup.mockResolvedValue({ type: 'video' });
+    analyzeAsset.mockResolvedValue({ assetId: 'asset-1', content: '第6～8秒，小狗开始追球并跑到球旁。' });
+    fetchMock.mockResolvedValueOnce(streamReply(readCall()))
+      .mockResolvedValueOnce(streamReply(call('trim_video', { start: 6, end: 8, message: '候选追球区间，请先预览' })));
+    const reply = await service.propose(semanticInput());
+    expect(analyzeAsset).toHaveBeenCalledExactlyOnceWith('asset-1', expect.stringContaining('第5～10秒'));
+    expect(reply).toMatchObject({ proposal: { kind: 'trim_video', range: { start: 6, end: 8 } },
+      observation: { assetId: 'asset-1', range: { start: 5, end: 10 }, content: expect.stringContaining('追球') } });
+    const next = JSON.parse(fetchMock.mock.calls[1]![1].body);
+    expect(next.tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['trim_video']);
+    expect(next.messages.find((message: { role: string }) => message.role === 'tool').tool_call_id).toBe('read-1');
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(prepareGeneration).not.toHaveBeenCalled();
+  });
+  it('明确给时间时不强制理解，维持原来的一次模型请求', async () => {
+    fetchMock.mockResolvedValueOnce(streamReply(call()));
+    await service.propose(input());
+    expect(analyzeAsset).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it('理解后拒绝把范围扩到已裁掉的画面，也拒绝越权改成成片裁剪', async () => {
+    assetLookup.mockResolvedValue({ type: 'video' });
+    analyzeAsset.mockResolvedValue({ content: '候选为第6～8秒' });
+    for (const tool of [call('trim_video', { start: 4, end: 8, message: '非法扩大' }),
+      call('trim_project', { start: 1, end: 4, message: '非法目标' })]) {
+      fetchMock.mockResolvedValueOnce(streamReply(readCall())).mockResolvedValueOnce(streamReply(tool));
+      await expect(service.propose(semanticInput())).rejects.toThrow('本次没有修改工程');
+    }
+    expect(prepareGeneration).not.toHaveBeenCalled();
+  });
+  it('理解失败不猜测、不自动重试；找不到事件时可只返回澄清和观察依据', async () => {
+    assetLookup.mockResolvedValue({ type: 'video' });
+    analyzeAsset.mockRejectedValueOnce(new Error('视频读取失败'));
+    fetchMock.mockResolvedValueOnce(streamReply(readCall()));
+    await expect(service.propose(semanticInput())).rejects.toThrow('视频读取失败');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    analyzeAsset.mockResolvedValueOnce({ content: '范围内未找到追球动作' });
+    fetchMock.mockResolvedValueOnce(streamReply(readCall())).mockResolvedValueOnce(streamReply(null, '当前范围没看到追球，是否要换一个片段？'));
+    expect(await service.propose(semanticInput())).toMatchObject({ proposal: null, observation: { content: '范围内未找到追球动作' } });
+  });
+});
+
+describe('画面配文草稿', () => {
+  const captionInput = () => ({ instruction: '按这段画面配两句活泼的字幕，不改视频', snapshot: {
+    ...structuredClone(snapshot), duration: 12, range: { start: 5, end: 10 },
+    timeline: { duration: 20, subtitleCount: 0, clipStart: 8 },
+  } });
+  const captionsCall = () => call('add_video_captions', { message: '画面配文待确认', subtitles: [
+    { text: '足球，我来了！', start: 6, end: 7 }, { text: '追球小能手', start: 8, end: 9 },
+  ] });
+  it('先观察真实画面，再把源6～7秒映射为成片9～10秒，只返回草稿', async () => {
+    analyzeAsset.mockResolvedValue({ content: '第6～7秒小狗看向足球，8～9秒追球。' });
+    fetchMock.mockResolvedValueOnce(streamReply(call('understand_video', { question: '画面有哪些适合配文的事件及原素材时间？' })))
+      .mockResolvedValueOnce(streamReply(captionsCall()));
+    const reply = await service.propose(captionInput());
+    expect(reply.proposal).toMatchObject({ kind: 'add_video_captions', subtitles: [
+      { text: '足球，我来了！', start: 9, end: 10 }, { text: '追球小能手', start: 11, end: 12 },
+    ] });
+    const initial = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(initial.tools.some((t: { function: { name: string } }) => t.function.name === 'add_video_captions')).toBe(false);
+    const next = JSON.parse(fetchMock.mock.calls[1]![1].body);
+    expect(next.tools.map((t: { function: { name: string } }) => t.function.name)).toEqual(['add_video_captions', 'trim_video']);
+    expect(next.messages.find((m: { role: string }) => m.role === 'tool').content).toContain('第6～7秒');
+    expect(analyzeAsset).toHaveBeenCalledTimes(1);
+    expect(prepareGeneration).not.toHaveBeenCalled();
+  });
+  it('没有真实观察、字幕容量不足或源时间越出选段时整组拒绝', async () => {
+    fetchMock.mockResolvedValueOnce(streamReply(captionsCall()));
+    await expect(service.propose(captionInput())).rejects.toThrow('本次没有修改工程');
+    analyzeAsset.mockResolvedValue({ content: '观察到追球' });
+    for (const invalid of [
+      { body: { ...captionInput(), snapshot: { ...captionInput().snapshot, timeline: { duration: 20, subtitleCount: 99, clipStart: 8 } } }, tool: captionsCall() },
+      { body: captionInput(), tool: call('add_video_captions', { message: '越界', subtitles: [{ text: '错误', start: 4, end: 6 }] }) },
+    ]) {
+      fetchMock.mockResolvedValueOnce(streamReply(call('understand_video', { question: '观察画面' })))
+        .mockResolvedValueOnce(streamReply(invalid.tool));
+      await expect(service.propose(invalid.body)).rejects.toThrow('本次没有修改工程');
+    }
+    expect(prepareGeneration).not.toHaveBeenCalled();
+  });
+  it('回执接受用户修改后的合法文案与成片时间，原工具仍配对，结果阶段禁工具', async () => {
+    fetchMock.mockResolvedValueOnce(streamReply(null, '已加入两句配文，可一次撤销。'));
+    const subtitles = [
+      { id: 'caption-1', text: '冲呀！', start: 9.2, end: 10.2, fontSize: 36, color: '#ffffff' },
+      { id: 'caption-2', text: '足球别跑', start: 11, end: 12, fontSize: 36, color: '#ffffff' },
+    ];
+    await service.summarize({ ...captionInput(), call: captionsCall(), result: { status: 'applied', subtitles, revision: 2 } });
+    const request = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(request.tool_choice).toBe('none');
+    expect(JSON.parse(request.messages.at(-1).content).subtitles).toEqual(subtitles);
+    expect(request.messages.at(-1).tool_call_id).toBe(captionsCall().id);
+    await expect(service.summarize({ ...captionInput(), call: captionsCall(), result: { status: 'applied', subtitles, revision: 3 } })).rejects.toThrow('回执无效');
+  });
+});
+
+describe('空项目创作上下文', () => {
+  const projectInput = () => ({ instruction: '生成5秒的小狗追球视频',
+    snapshot: { kind: 'project', projectId: 'empty-project', revision: 0 } });
+  it('不读取素材，仅给模型生成工具，完整建议落库但不自动执行', async () => {
+    projectLookup.mockResolvedValue({ id: 'empty-project' });
+    prepareGeneration.mockResolvedValue('empty-generation');
+    fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', { prompt: '金毛幼犬在草地追足球', ratio: '16:9', message: '等待确认' })));
+    expect(await service.propose(projectInput())).toMatchObject({ snapshot: projectInput().snapshot,
+      proposal: { kind: 'generate_video', generationId: 'empty-generation' } });
+    expect(assetLookup).not.toHaveBeenCalled();
+    expect(findUnique).not.toHaveBeenCalled();
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['generate_video']);
+    expect(prepareGeneration).toHaveBeenCalledExactlyOnceWith('empty-project', projectInput().instruction, expect.objectContaining({ kind: 'generate_video' }), null, null);
+  });
+  it('空项目不能执行裁剪，混入假素材字段及不存在的项目在入口拒绝', async () => {
+    projectLookup.mockResolvedValue({ id: 'empty-project' });
+    fetchMock.mockResolvedValueOnce(streamReply(call()));
+    await expect(service.propose(projectInput())).rejects.toThrow('模型编辑建议无效');
+    expect(prepareGeneration).not.toHaveBeenCalled();
+    const invalid = projectInput();
+    await expect(service.propose({ ...invalid, snapshot: { ...invalid.snapshot, assetId: 'fake' } })).rejects.toThrow('快照无效');
+    projectLookup.mockResolvedValueOnce(null);
+    await expect(service.propose(projectInput())).rejects.toThrow('编辑项目不存在');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('指定生成方案再创作', () => {
+  it('来源从后端读取并给模型，反馈与比例在上下文中，新方案保存但不执行原工程', async () => {
+    projectLookup.mockResolvedValue({ id: 'p1' });
+    const reference = { sourceTaskId: 'task-old', sourceTurnId: 'turn-old', prompt: '小狗在草地追球，写实风格', ratio: '9:16', firstFrameAssetId: null };
+    readGenerationSource.mockResolvedValue(reference);
+    prepareGeneration.mockResolvedValue('turn-new');
+    const args = { prompt: '动画小狗在草地慢跑追球', ratio: '9:16', message: '新方案等待确认' };
+    fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', args)));
+    const request = { instruction: '动作改成慢跑，风格改动画，先给方案',
+      snapshot: { kind: 'project', projectId: 'p1', revision: 1 }, sourceGenerationId: 'turn-old' };
+    expect(await service.propose(request)).toMatchObject({ proposal: { kind: 'generate_video', generationId: 'turn-new', ratio: '9:16' } });
+    expect(readGenerationSource).toHaveBeenCalledExactlyOnceWith('p1', 'turn-old');
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(JSON.parse(body.messages[body.messages.length - 1].content)).toEqual({ instruction: request.instruction, snapshot: request.snapshot, videoReference: reference });
+    expect(body.tools.map((tool: { function: { name: string } }) => tool.function.name)).toEqual(['generate_video']);
+    expect(prepareGeneration).toHaveBeenCalledExactlyOnceWith('p1', request.instruction, expect.objectContaining({ prompt: args.prompt }), reference, null);
+    fetchMock.mockResolvedValueOnce(streamReply(call()));
+    await expect(service.propose(request)).rejects.toThrow('模型编辑建议无效');
+    expect(prepareGeneration).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('编辑器生成建议', () => {
+  it('原生工具请求只保存新片段建议，不自动生成；未保存项目不能用此工具', async () => {
+    assetLookup.mockResolvedValue({ id: 'asset-1', type: 'video' });
+    projectLookup.mockResolvedValue({ snapshot: { assets: [{ id: 'asset-1' }] } });
+    prepareGeneration.mockResolvedValue('g1');
+    const args = { prompt: '金毛小狗在草地追足球', ratio: '16:9', message: '准备生成结尾，等待确认' };
+    fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', args)));
+    const request = input();
+    request.snapshot.projectId = 'p1';
+    const reply = await service.propose(request);
+    expect(reply.proposal).toMatchObject({ kind: 'generate_video', generationId: 'g1', prompt: args.prompt });
+    expect(prepareGeneration).toHaveBeenCalledExactlyOnceWith('p1', request.instruction, expect.objectContaining({ kind: 'generate_video', prompt: args.prompt }), null, null);
+    fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', args)));
+    await expect(service.propose(input())).rejects.toThrow('模型编辑建议无效');
+    expect(prepareGeneration).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('编辑器单张首帧', () => {
+  it('图片只作为上下文ID，建议保存首帧；错误资产在模型请求前拒绝', async () => {
+    projectLookup.mockResolvedValue({ id: 'p1' });
+    assetLookup.mockResolvedValue({ type: 'image' });
+    prepareGeneration.mockResolvedValue('g-image');
+    const request = { instruction: '以这张小狗图为首帧生成5秒追球视频',
+      snapshot: { kind: 'project', projectId: 'p1', revision: 1 }, firstFrameAssetId: 'image-a' };
+    fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', { prompt: '小狗追球，镜头缓慢跟随', ratio: '16:9', message: '待确认' })));
+    await service.propose(request);
+    expect(prepareGeneration).toHaveBeenCalledExactlyOnceWith('p1', request.instruction, expect.objectContaining({ kind: 'generate_video' }), null, 'image-a');
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(JSON.parse(body.messages[body.messages.length - 1].content).firstFrameAssetId).toBe('image-a');
+    expect(body.messages.some((message: { content: unknown }) => Array.isArray(message.content))).toBe(false);
+    assetLookup.mockResolvedValueOnce({ type: 'video' });
+    await expect(service.propose(request)).rejects.toThrow('不是图片');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it('引用默认继承来源图，但显式null移除不恢复旧图，新图可覆盖来源', async () => {
+    projectLookup.mockResolvedValue({ id: 'p1' });
+    assetLookup.mockResolvedValue({ type: 'image' });
+    const reference = { sourceTaskId: 'task-old', sourceTurnId: 'turn-old', prompt: '小狗追球', ratio: '9:16', firstFrameAssetId: 'image-old' };
+    readGenerationSource.mockResolvedValue(reference);
+    prepareGeneration.mockResolvedValue('g-new');
+    const request = { instruction: '动作改成慢跑', sourceGenerationId: 'turn-old', snapshot: { kind: 'project', projectId: 'p1', revision: 1 } };
+    for (const extra of [{}, { firstFrameAssetId: null }, { firstFrameAssetId: 'image-new' }]) {
+      fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', { prompt: '小狗慢跑追球', ratio: '9:16', message: '待确认' })));
+      await service.propose({ ...request, ...extra });
+    }
+    expect(prepareGeneration.mock.calls.map(args => args[4])).toEqual(['image-old', null, 'image-new']);
+    const removed = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(JSON.parse(removed.messages[removed.messages.length - 1].content)).toMatchObject({ firstFrameAssetId: null, videoReference: reference });
+    expect(assetLookup).toHaveBeenCalledTimes(2);
+  });
+});
 
 describe('固定成片裁剪加字幕组合', () => {
   const args = () => ({ start: 1, end: 8, subtitle: { text: '小猫出发了', start: 0, end: 2 }, message: '先裁剪再在新成片添加字幕，等待确认' });

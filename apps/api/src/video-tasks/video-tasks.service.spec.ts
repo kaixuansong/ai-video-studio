@@ -12,6 +12,7 @@ const create = vi.fn();
 const findTask = vi.fn();
 const updateTask = vi.fn();
 const saveVideo = vi.fn();
+const readImage = vi.fn();
 const fetchMock = vi.fn();
 let service: VideoTasksService;
 
@@ -29,7 +30,7 @@ beforeEach(() => {
   service = new VideoTasksService(
     config as ConfigService,
     { creationTurn: { findUnique }, generationTask: { create, findUnique: findTask, update: updateTask } } as unknown as PrismaService,
-    { saveGeneratedVideo: saveVideo } as unknown as AssetsService,
+    { saveGeneratedVideo: saveVideo, readImageDataUrl: readImage } as unknown as AssetsService,
   );
   vi.stubGlobal('fetch', fetchMock);
 });
@@ -40,6 +41,54 @@ afterEach(() => {
 });
 
 describe('Agent生成描述绑定', () => {
+  it('AI参考图方案确认后使用本轮产物，不用原始输入图片或正文猜地址', async () => {
+    findUnique.mockResolvedValue({ id: 'turn-1', mode: 'agent', ratio: '16:9', generationPrompt: '猫在玩球', firstFrameAssetId: null,
+      referenceImage: { status: 'succeeded', assetId: 'ai-image' } });
+    readImage.mockResolvedValue('data:image/jpeg;base64,/9j/');
+    await service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
+    expect(readImage).toHaveBeenCalledExactlyOnceWith('ai-image');
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).content[1]).toEqual({ type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/' }, role: 'first_frame' });
+  });
+  it.each(['processing', 'unconfirmed', 'failed'])('参考图%s时禁止悄悄文生视频', async status => {
+    findUnique.mockResolvedValue({ id: 'turn-1', mode: 'agent', ratio: '16:9', generationPrompt: '猫在玩球', firstFrameAssetId: null,
+      referenceImage: { status, assetId: null } });
+    await expect(service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true })).rejects.toThrow('参考图尚未就绪');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it.each(['agent', 'video'])('%s模式把本轮图片真实加入首帧请求，仍保留5秒和比例', async mode => {
+    findUnique.mockResolvedValue({ id: 'turn-1', mode, ratio: '16:9', generationPrompt: '猫在玩球', firstFrameAssetId: 'image-1' });
+    readImage.mockResolvedValue('data:image/png;base64,dGVzdA==');
+    await service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
+    expect(readImage).toHaveBeenCalledExactlyOnceWith('image-1');
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toMatchObject({
+      duration: 5, ratio: '16:9', content: [
+        { type: 'text', text: '猫在玩球' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,dGVzdA==' }, role: 'first_frame' },
+      ],
+    });
+  });
+  it('没有图片时只传文字', async () => {
+    await service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).content).toEqual([{ type: 'text', text: '猫在玩球' }]);
+    expect(readImage).not.toHaveBeenCalled();
+  });
+  it.each(['agent', 'video'])('%s新轮次引用旧图A时，只读取该轮保存的A，不查最新产物B', async mode => {
+    findUnique.mockResolvedValue({ id: 'continued', mode, ratio: '16:9', generationPrompt: '小狗追球', firstFrameAssetId: 'image-a', referenceImage: null });
+    readImage.mockResolvedValue('data:image/png;base64,aW1hZ2UtYQ==');
+    await service.create({ turnId: 'continued', prompt: '小狗追球', ratio: '16:9' }, { agentExecution: true });
+    expect(findUnique).toHaveBeenCalledTimes(1);
+    expect(findUnique.mock.calls[0]![0].where).toEqual({ id: 'continued' });
+    expect(readImage).toHaveBeenCalledExactlyOnceWith('image-a');
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).content[1]).toEqual({ type: 'image_url', role: 'first_frame', image_url: { url: 'data:image/png;base64,aW1hZ2UtYQ==' } });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+  it('读取图片失败时不请求Provider、更不降级', async () => {
+    findUnique.mockResolvedValue({ id: 'turn-1', mode: 'video', firstFrameAssetId: 'image-1' });
+    readImage.mockRejectedValueOnce(new Error('图片已丢失'));
+    await expect(service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' })).rejects.toThrow('图片已丢失');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
   it.each([
     ['只有普通回复', null, '猫在玩球', '16:9'],
     ['描述被替换', '猫在玩球', '狗在奔跑', '16:9'],

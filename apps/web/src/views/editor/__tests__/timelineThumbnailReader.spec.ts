@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createFrameReader, type FrameReader, type FrameMetadata } from '@/shared/media/frameReader'
-import { readTimelineThumbnails, readAssetThumbnail } from '../timelineThumbnails'
+// 每例重新加载模块，隔离真实的队列和内存缓存，不为测试暴露生产清空接口。
+let readTimelineThumbnails: typeof import('../timelineThumbnails')['readTimelineThumbnails']
+let readAssetThumbnail: typeof import('../timelineThumbnails')['readAssetThumbnail']
 
 vi.mock('@/shared/media/frameReader', () => ({ createFrameReader: vi.fn<typeof createFrameReader>() }))
 const metadata: FrameMetadata = { duration: 20, startTimestamp: .04, width: 1920, height: 1080, codec: 'avc' }
@@ -11,7 +13,11 @@ const makeReader = (): FrameReader => ({ readMetadata: vi.fn<FrameReader['readMe
 let reader: FrameReader
 let context: CanvasRenderingContext2D
 
-beforeEach(() => {
+beforeEach(async () => {
+  vi.resetModules()
+  const thumbnails = await import('../timelineThumbnails')
+  readTimelineThumbnails = thumbnails.readTimelineThumbnails
+  readAssetThumbnail = thumbnails.readAssetThumbnail
   vi.stubGlobal('isSecureContext', true)
   vi.stubGlobal('VideoDecoder', class {})
   reader = makeReader()
@@ -23,6 +29,59 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('时间线有限缩略图读取', () => {
+  it('同范围同时排队三次只取六帧；命中返回独立数组且已取消请求不读缓存', async () => {
+    const signal = new AbortController().signal
+    const results = await Promise.all(Array.from({ length: 3 }, () => readTimelineThumbnails('a', 0, 5, signal)))
+    expect(createFrameReader).toHaveBeenCalledOnce()
+    expect(reader.getSample).toHaveBeenCalledTimes(6)
+    expect(reader.dispose).toHaveBeenCalledOnce()
+    expect(results[0]).toEqual(results[1])
+    expect(results[0]).not.toBe(results[1])
+    results[0]!.pop()
+    expect(await readTimelineThumbnails('a', 0, 5, signal)).toHaveLength(6)
+    const canceled = new AbortController(); canceled.abort()
+    await expect(readTimelineThumbnails('a', 0, 5, canceled.signal)).rejects.toHaveProperty('name', 'AbortError')
+    expect(createFrameReader).toHaveBeenCalledOnce()
+  })
+
+  it('不同素材、入点、出点和封面不能误命中，封面本身可复用', async () => {
+    const signal = new AbortController().signal
+    await readTimelineThumbnails('a', 0, 5, signal)
+    await readTimelineThumbnails('b', 0, 5, signal)
+    await readTimelineThumbnails('a', 1, 5, signal)
+    await readTimelineThumbnails('a', 0, 4, signal)
+    await readAssetThumbnail('a', signal)
+    await readAssetThumbnail('a', signal)
+    expect(createFrameReader).toHaveBeenCalledTimes(5)
+    expect(reader.getSample).toHaveBeenCalledTimes(25)
+  })
+
+  it.each(['失败', '取消'])('%s结果不缓存，后续同范围请求可以重新读取', async reason => {
+    const controller = new AbortController()
+    vi.mocked(reader.getSample).mockImplementationOnce(async () => {
+      if (reason === '取消') controller.abort()
+      else throw new Error('取帧失败')
+      return sample()
+    })
+    const first = readTimelineThumbnails('a', 0, 5, controller.signal)
+    const second = readTimelineThumbnails('a', 0, 5, new AbortController().signal)
+    await expect(first).rejects.toThrow()
+    expect(await second).toHaveLength(6)
+    expect(createFrameReader).toHaveBeenCalledTimes(2)
+    expect(reader.getSample).toHaveBeenCalledTimes(7)
+  })
+
+  it('最多保留40组，命中更新最近使用顺序，淘汰后才重新取帧', async () => {
+    const signal = new AbortController().signal
+    for (let i = 0; i < 40; i++) await readTimelineThumbnails(`asset-${i}`, 0, 5, signal)
+    await readTimelineThumbnails('asset-0', 0, 5, signal) // 刷新最近使用，不应淘汰它。
+    await readTimelineThumbnails('asset-40', 0, 5, signal)
+    await readTimelineThumbnails('asset-0', 0, 5, signal)
+    expect(createFrameReader).toHaveBeenCalledTimes(41)
+    await readTimelineThumbnails('asset-1', 0, 5, signal)
+    expect(createFrameReader).toHaveBeenCalledTimes(42)
+  })
+
   it('封面只取开头约0.1秒一张，完成即释放reader', async () => {
     expect(await readAssetThumbnail('a', new AbortController().signal)).toBe('data:image/jpeg;base64,thumbnail')
     expect(reader.getSample).toHaveBeenCalledExactlyOnceWith(.1)

@@ -111,8 +111,8 @@ async function request(path: string, init?: RequestInit): Promise<unknown> {
   }
   return data
 }
-export async function getEditorProject(id: string) {
-  return editorProjectSchema.parse(await request(`/${encodeURIComponent(id)}`))
+export async function getEditorProject(id: string, signal?: AbortSignal) {
+  return editorProjectSchema.parse(await request(`/${encodeURIComponent(id)}`, { signal }))
 }
 export async function saveEditorProject(input: ProjectInput, existing?: { id: string; version: number }) {
   return editorProjectSchema.parse(await request(existing ? `/${encodeURIComponent(existing.id)}` : '', {

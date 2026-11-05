@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getVideoTask } from '../videoTasks'
+import { createVideoTask, getVideoTask } from '../videoTasks'
 
 afterEach(() => vi.unstubAllGlobals())
 describe('任务查询HTTP入口', () => {
+  it('创建响应缺少有效taskId时拒绝假成功，不自动重发', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(Response.json({ status: 'queued' }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(createVideoTask({ turnId: 'turn', prompt: '小狗', ratio: '16:9' })).rejects.toThrow()
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
   const response = { taskId: 'task-1', status: 'running', videoUrl: null, assetId: null, duration: 5, errorMessage: null }
   it('解析实际任务并编码ID；服务端其他字段不参与跟踪', async () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ...response, source: 'real' })))

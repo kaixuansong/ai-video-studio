@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { requestEditorProposal, summarizeEditorResult, type EditorRequest } from '../editorAgent'
+import { requestEditorProposal, requestProjectCreationProposal, summarizeEditorResult, type EditorRequest } from '../editorAgent'
 
 const input: EditorRequest = {
   instruction: '保留第1到第4秒',
@@ -38,7 +38,52 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+describe('空项目创作接口', () => {
+  it('只携带项目事实，拒绝其他项目、额外假素材或裁剪回包', async () => {
+    const request = { instruction: '生成小狗视频', snapshot: { kind: 'project' as const, projectId: 'p1', revision: 0 }, history: [] }
+    const data = { snapshot: request.snapshot, message: '等待确认', proposal: {
+      kind: 'generate_video', generationId: 'g1', prompt: '小狗追球', ratio: '16:9',
+      call: { id: 'call-g1', type: 'function', function: { name: 'generate_video', arguments: JSON.stringify({ prompt: '小狗追球', ratio: '16:9', message: '等待确认' }) } },
+    } }
+    fetchMock.mockResolvedValueOnce(Response.json(data))
+    expect((await requestProjectCreationProposal(request, new AbortController().signal)).proposal?.generationId).toBe('g1')
+    expect(JSON.parse(fetchMock.mock.calls[0]![1]!.body as string)).toEqual(request)
+    fetchMock.mockResolvedValueOnce(Response.json({ ...data, snapshot: { ...request.snapshot, projectId: 'other' } }))
+    await expect(requestProjectCreationProposal(request, new AbortController().signal)).rejects.toThrow('项目不一致')
+    fetchMock.mockResolvedValueOnce(Response.json({ ...data, proposal: reply().proposal }))
+    await expect(requestProjectCreationProposal(request, new AbortController().signal)).rejects.toThrow()
+    fetchMock.mockResolvedValueOnce(Response.json({ ...data, snapshot: { ...request.snapshot, assetId: 'fake' } }))
+    await expect(requestProjectCreationProposal(request, new AbortController().signal)).rejects.toThrow()
+  })
+})
+
 describe('编辑器Agent接口边界', () => {
+  it('画面配文必须有观察，源时间按所选片段位置映射，整组拒绝错位或超容量', async () => {
+    const snapshot = { ...input.snapshot, duration: 12, range: { start: 5, end: 10 }, timeline: { duration: 20, subtitleCount: 0, clipStart: 8 } }
+    const body = { snapshot, message: '等待确认配文', observation: { assetId: snapshot.assetId, range: snapshot.range, content: '第6秒追球' },
+      proposal: { kind: 'add_video_captions', subtitles: [{ text: '冲呀', start: 9, end: 10 }],
+        call: { id: 'captions', type: 'function', function: { name: 'add_video_captions', arguments: JSON.stringify({ message: '等待确认', subtitles: [{ text: '冲呀', start: 6, end: 7 }] }) } } } }
+    fetchMock.mockResolvedValueOnce(Response.json(body))
+    expect((await requestEditorProposal({ ...input, snapshot }, new AbortController().signal)).proposal).toMatchObject({ subtitles: [{ start: 9, end: 10 }] })
+    for (const invalid of [
+      { ...body, observation: undefined },
+      { ...body, proposal: { ...body.proposal, subtitles: [{ text: '冲呀', start: 6, end: 7 }] } },
+      { ...body, snapshot: { ...snapshot, timeline: { ...snapshot.timeline, subtitleCount: 100 } } },
+    ]) {
+      fetchMock.mockResolvedValueOnce(Response.json(invalid))
+      await expect(requestEditorProposal({ ...input, snapshot: invalid.snapshot }, new AbortController().signal)).rejects.toThrow()
+    }
+  })
+  it('按内容裁剪的观察必须绑定当前素材和已保留范围，不能借观察扩大范围', async () => {
+    const body = { ...reply(), observation: { assetId: input.snapshot.assetId, range: { ...input.snapshot.range }, content: '小狗追球' } };
+    fetchMock.mockResolvedValueOnce(Response.json(body));
+    expect((await requestEditorProposal(input, new AbortController().signal)).observation?.content).toBe('小狗追球');
+    fetchMock.mockResolvedValueOnce(Response.json({ ...body, observation: { ...body.observation, assetId: 'other-asset' } }));
+    await expect(requestEditorProposal(input, new AbortController().signal)).rejects.toThrow('所选片段不一致');
+    fetchMock.mockResolvedValueOnce(Response.json(body));
+    const cropped = { ...input, snapshot: { ...input.snapshot, range: { start: 2, end: 5 } } };
+    await expect(requestEditorProposal(cropped, new AbortController().signal)).rejects.toThrow();
+  })
   const combined = () => ({ snapshot: { ...structuredClone(input.snapshot), timeline: { duration: 10, subtitleCount: 100 } }, message: '组合等待确认', proposal: {
     kind: 'trim_project_with_subtitle', range: { start: 1, end: 8 }, subtitle: { text: '出发', start: 0, end: 2 },
     call: { id: 'combo', type: 'function', function: { name: 'trim_project_with_subtitle', arguments: JSON.stringify({ start: 1, end: 8, subtitle: { text: '出发', start: 0, end: 2 }, message: '等待确认' }) } },

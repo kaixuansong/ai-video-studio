@@ -56,6 +56,7 @@ function readMetadata(event: Event) {
   flex: 1;
   min-height: 0;
   width: 100%;
+  padding: 10px 12px 6px;
   gap: 8px;
   align-items: center;
 }

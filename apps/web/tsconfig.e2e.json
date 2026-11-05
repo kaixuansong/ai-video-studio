@@ -1,6 +1,6 @@
 {
   "extends": "./tsconfig.node.json",
-  "include": ["playwright.config.ts", "e2e/**/*.ts"],
+  "include": ["playwright.config.ts", "playwright.performance.config.ts", "e2e/**/*.ts"],
   "compilerOptions": {
     "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "paths": { "@/*": ["./src/*"] },

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { waitForMetadata, seekVideo, playVideo } from '../mediaPlayback'
+import { waitForMetadata, seekVideo, playVideo, waitForVideoFrame } from '../mediaPlayback'
 
 let video: HTMLVideoElement
 let controller: AbortController
@@ -11,6 +11,31 @@ beforeEach(() => {
 afterEach(() => { controller.abort(); vi.restoreAllMocks(); vi.useRealTimers() })
 
 describe('可取消的媒体等待', () => {
+  it('等合成器帧回调而不是metadata或playing，回调后清理等待', async () => {
+    let frame!: VideoFrameRequestCallback
+    video.requestVideoFrameCallback = vi.fn(callback => { frame = callback; return 7 })
+    video.cancelVideoFrameCallback = vi.fn()
+    const pending = waitForVideoFrame(video, controller.signal), done = vi.fn()
+    void pending.then(done)
+    video.dispatchEvent(new Event('loadedmetadata')); video.dispatchEvent(new Event('playing'))
+    await Promise.resolve()
+    expect(done).not.toHaveBeenCalled()
+    frame(0, {} as VideoFrameCallbackMetadata)
+    await pending
+    expect(video.cancelVideoFrameCallback).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+  it.each(['取消', '超时', 'error'])('%s会撤销尚未到达的帧回调，不残留等待', async reason => {
+    video.requestVideoFrameCallback = vi.fn(() => 7)
+    video.cancelVideoFrameCallback = vi.fn()
+    const pending = waitForVideoFrame(video, controller.signal).catch((error: Error) => error)
+    if (reason === '取消') controller.abort()
+    else if (reason === 'error') video.dispatchEvent(new Event('error'))
+    else await vi.advanceTimersByTimeAsync(15000)
+    expect(await pending).toMatchObject({ name: reason === '取消' ? 'AbortError' : 'Error' })
+    expect(video.cancelVideoFrameCallback).toHaveBeenCalledExactlyOnceWith(7)
+    expect(vi.getTimerCount()).toBe(0)
+  })
   it('资源已就绪时不等待第二次元数据事件', async () => {
     Object.defineProperty(video, 'readyState', { value: 1 })
     await expect(waitForMetadata(video, controller.signal)).resolves.toBeUndefined()

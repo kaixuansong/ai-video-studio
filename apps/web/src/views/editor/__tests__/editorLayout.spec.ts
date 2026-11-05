@@ -106,8 +106,8 @@ describe('分隔条Pointer会话', () => {
       const expected = {
         left: 300,
         right: 300,
-        bottom: 290,
-        [edge]: edge === 'left' ? 340 : edge === 'right' ? 260 : 250,
+        bottom: 270,
+        [edge]: edge === 'left' ? 340 : edge === 'right' ? 260 : 230,
       }
       expect(sizes()).toEqual(expected)
       await pointer(window, 'pointerup', 140, 140)
@@ -165,7 +165,7 @@ describe('分隔条Pointer会话', () => {
     await Promise.resolve()
     expect(wrapper.get('span').text()).toBe('false')
     expect(sizes().left).toBe(300)
-    expect(sizes().bottom).toBe(282)
+    expect(sizes().bottom).toBe(270)
     await pointer(window, 'pointermove', 300)
     expect(sizes().left).toBe(300)
   })

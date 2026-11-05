@@ -1,8 +1,9 @@
 import { BadGatewayException } from '@nestjs/common';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { AGENT_TOOLS, type AgentChatMessage, type AgentToolCall, type AgentToolDefinition } from './agent-tools.js';
+import { readToolTextDraft } from './tool-text-draft.js';
 
-type ModelConfig = { apiKey: string; baseUrl: string; model: string };
+export type ModelConfig = { apiKey: string; baseUrl: string; model: string };
 
 // 只负责HTTP/SSE协议，不执行工具。正文可实时展示，但完整接收后业务代码才有机会执行。
 export async function requestAgentModel(
@@ -40,6 +41,14 @@ export async function requestAgentModel(
   let call: AgentToolCall | null = null;
   let finishReason: string | null = null;
   let receivedDone = false;
+  let toolText = '';
+  let displaySource: 'content' | 'tool' | null = null;
+  // 模型既可能先说一句content再给工具，也可能只给工具；两种文字之间分段显示。
+  const sendText = (source: 'content' | 'tool', text: string) => {
+    if (!text) return;
+    onTextDelta?.((displaySource && displaySource !== source ? '\n\n' : '') + text);
+    displaySource = source;
+  };
   try {
     while (true) {
       const { value: event, done } = await reader.read();
@@ -58,9 +67,8 @@ export async function requestAgentModel(
         if (typeof delta.content !== 'string') throw new Error('正文格式错误');
         content += delta.content;
         if (content.length > 8000) throw new Error('回复过长');
-        // 只转发自然语言正文；同时继续累积，用于结束后的校验、保存和历史恢复。
-        // tool_calls.arguments是可能未闭合的JSON，不能当作正文展示或提前执行。
-        if (delta.content) onTextDelta?.(delta.content);
+        // content仍原样增量转发，并保留全文供结束后的校验/保存。
+        sendText('content', delta.content);
       }
       if (delta?.tool_calls != null) {
         if (!allowTools || !Array.isArray(delta.tool_calls)) throw new Error('非预期工具调用');
@@ -85,6 +93,14 @@ export async function requestAgentModel(
       }
       if (call && (call.id.length > 200 ||
           call.function.name.length > 100 || call.function.arguments.length > 20_000)) throw new Error('回复过长');
+      if (call && onTextDelta) {
+        // 工具-only回复没有delta.content。只展示约定字段的新增文字，不发送JSON/ID。
+        const draft = readToolTextDraft(call);
+        if (draft.length > toolText.length && draft.startsWith(toolText)) {
+          sendText('tool', draft.slice(toolText.length));
+          toolText = draft;
+        }
+      }
       if (choice.finish_reason != null) finishReason = choice.finish_reason;
     }
   } catch { throw new BadGatewayException('模型工具调用流异常，本次没有执行新动作'); }

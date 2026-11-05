@@ -3,8 +3,24 @@ import type {
   VideoTaskStatus,
 } from './videoTasks'
 import { EventSourceParserStream } from 'eventsource-parser/stream'
+import { z } from 'zod'
+import { creationRunSchema, type CreationRun } from './creationRuns'
+import { videoResultReviewSchema, type VideoResultReview } from './videoResultReview'
+import { imageObservationSchema, type ImageObservation } from './imageObservation'
 export type CreationMode = 'agent' | 'video'
-export type AgentAction = 'reply' | 'prepare_video' | 'generate_video'
+export type AgentAction = 'reply' | 'prepare_video' | 'generate_video' | 'prepare_image'
+const referenceImageSchema = z.object({
+  turnId: z.string().min(1), status: z.enum(['processing', 'succeeded', 'failed', 'unconfirmed']),
+  assetId: z.string().min(1).nullable(), errorMessage: z.string().nullable(),
+}).refine(value => value.status !== 'succeeded' || value.assetId !== null, '成功的参考图缺少资产')
+export type ReferenceImage = z.infer<typeof referenceImageSchema>
+export type ReferenceImageFields = { imagePrompt?: string | null; referenceImage?: ReferenceImage | null }
+// 引用快照由后端从成功任务读取；客户端提交时只发送sourceTaskId。
+const videoReferenceSchema = z.object({
+  sourceTaskId: z.string().min(1), sourceTurnId: z.string().min(1), prompt: z.string().min(1),
+  ratio: z.enum(['16:9', '9:16', '1:1']), firstFrameAssetId: z.string().min(1).nullable(),
+})
+export type VideoReference = z.infer<typeof videoReferenceSchema>
 export type AgentExecutionState = 'idle' | 'submitted' | 'unconfirmed'
 export type AgentResultState = 'idle' | 'processing' | 'completed' | 'failed'
 // 可选是为了兼容旧接口/旧历史；新接口会明确返回这些字段。
@@ -13,6 +29,8 @@ export type AgentResultFields = {
   resultSummaryError?: string | null
   resultSummaryState?: AgentResultState
   canSummarizeResult?: boolean
+  resultReview?: VideoResultReview | null
+  imageObservation?: ImageObservation | null
 }
 // 左侧历史栏只需要这些字段
 export type ConversationSummary = {
@@ -35,8 +53,11 @@ export type ConversationTask = {
   } | null
 }
 // 用户的一次提交
-export type ConversationTurn = AgentResultFields & {
+export type ConversationTurn = AgentResultFields & ReferenceImageFields & {
+  run?: CreationRun | null
   id: string
+  firstFrameAssetId?: string | null
+  videoReference?: VideoReference | null
   prompt: string
 
   // 从历史接口读取已经保存的模型回复。
@@ -63,7 +84,14 @@ export type ConversationDetail = {
 }
 // 创建对话、追加轮次时提交的数据
 export type SaveConversationInput = {
+  executionMode?: 'autonomous'
+  autonomyConsent?: 'one_image_one_video_5s'
   prompt: string
+  firstFrameAssetId?: string | null
+  sourceTaskId?: string // 只允许引用当前已有对话的成功视频。
+  sourceImageTurnId?: string // 本对话待采用参考图的来源轮次；旧流程由服务端在保存新轮次时停止。
+  imageReply?: boolean
+  replyImageTurnId?: string
   mode: CreationMode
   ratio: VideoRatio
   // 只表示用户从已告知范围的界面发送；模型仍需判断是否真的要生成。
@@ -76,19 +104,24 @@ export type CreateConversationResponse = {
   title: string
   updatedAt: string
   turns: {
+    run?: CreationRun | null
     id: string
     prompt: string
     mode: CreationMode
     ratio: VideoRatio
+    firstFrameAssetId?: string | null
     createdAt: string
   }[]
 }
 
 // 在已有对话中继续提交后，后端返回的新轮次
 export type AddConversationTurnResponse = {
+  run?: CreationRun | null
   id: string
   conversationId: string
   prompt: string
+  firstFrameAssetId?: string | null
+  videoReference?: VideoReference | null
   mode: CreationMode
   ratio: VideoRatio
   createdAt: string
@@ -161,9 +194,8 @@ export async function addConversationTurn(
     )
   }
 
-  return (
-    await response.json()
-  ) as AddConversationTurnResponse
+  const data = await response.json() as AddConversationTurnResponse
+  return { ...data, run: data.run == null ? null : creationRunSchema.parse(data.run), videoReference: data.videoReference == null ? null : videoReferenceSchema.parse(data.videoReference) }
 }
 
 // 场景：用户点击历史记录后，读取该对话的全部内容
@@ -182,9 +214,12 @@ export async function getConversationDetail(
     )
   }
 
-  return (
-    await response.json()
-  ) as ConversationDetail
+  const data = await response.json() as ConversationDetail
+  return { ...data, turns: data.turns.map(turn => ({ ...turn,
+    run: turn.run == null ? null : creationRunSchema.parse(turn.run),
+    videoReference: turn.videoReference == null ? null : videoReferenceSchema.parse(turn.videoReference),
+    imageObservation: turn.imageObservation == null ? null : imageObservationSchema.parse(turn.imageObservation),
+  })) }
 }
 export async function deleteConversationTurn(conversationId:string,turnId:string):Promise<void>{
   // 这里返回 Promise<void>，是因为后端成功后返回的是 204 No Content，没有 JSON 数据需要解析。
@@ -199,7 +234,7 @@ export async function deleteConversationTurn(conversationId:string,turnId:string
     throw new Error(errorText||`删除创作内容失败：${response.status}`)
   }
 }
-export type ConversationReply = AgentResultFields & {
+export type ConversationReply = AgentResultFields & ReferenceImageFields & {
   turnId: string
   assistantContent: string
   generationPrompt: string | null
@@ -218,9 +253,10 @@ function parseConversationReply(value: unknown, turnId: string): ConversationRep
   }
   if (data.generationPrompt !== null && (typeof data.generationPrompt !== 'string' ||
     !data.generationPrompt.trim() || data.generationPrompt.length > 4000)) throw new Error('生成描述格式不正确')
-  if (data.action !== null && !['reply', 'prepare_video', 'generate_video'].includes(data.action as string)) {
+  if (data.action !== null && !['reply', 'prepare_video', 'generate_video', 'prepare_image'].includes(data.action as string)) {
     throw new Error('缺少有效动作，不能将回复直接用于生成')
   }
+  if (data.action === 'prepare_image' && (typeof data.imagePrompt !== 'string' || !data.imagePrompt.trim())) throw new Error('参考图方案缺少画面描述')
   if (!['idle', 'submitted', 'unconfirmed'].includes(data.executionState as string) ||
       (data.executionError !== null && typeof data.executionError !== 'string')) throw new Error('执行状态不正确')
   let task: ConversationReply['task'] = null
@@ -241,6 +277,8 @@ function parseConversationReply(value: unknown, turnId: string): ConversationRep
   }
   return {
     turnId, assistantContent: data.assistantContent,
+    imagePrompt: data.imagePrompt == null ? null : z.string().min(1).max(4000).parse(data.imagePrompt),
+    referenceImage: data.referenceImage == null ? null : parseReferenceImage(data.referenceImage, turnId),
     generationPrompt: data.generationPrompt as string | null,
     action: data.action as AgentAction | null,
     executionState: data.executionState as AgentExecutionState,
@@ -250,7 +288,26 @@ function parseConversationReply(value: unknown, turnId: string): ConversationRep
     resultSummaryError: (data.resultSummaryError as string | null | undefined) ?? null,
     resultSummaryState: (data.resultSummaryState as AgentResultState | undefined) ?? 'idle',
     canSummarizeResult: data.canSummarizeResult === true,
+    resultReview: data.resultReview == null ? null : videoResultReviewSchema.parse(data.resultReview),
+    imageObservation: data.imageObservation == null ? null : imageObservationSchema.parse(data.imageObservation),
   }
+}
+
+function parseReferenceImage(value: unknown, turnId: string): ReferenceImage {
+  const image = referenceImageSchema.parse(value)
+  if (image.turnId !== turnId) throw new Error('参考图不属于当前轮次')
+  return image
+}
+
+// POST是一次生图许可；GET仅重读，不允许网络恢复时自动重发付费请求。
+export async function requestReferenceImage(conversationId: string, turnId: string, method: 'GET' | 'POST', signal?: AbortSignal): Promise<ReferenceImage | null> {
+  const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/image`, { method, signal })
+  const data: unknown = await response.json()
+  if (!response.ok) {
+    const message = data && typeof data === 'object' && 'message' in data ? data.message : null
+    throw new Error(typeof message === 'string' ? message : `参考图请求失败：${response.status}`)
+  }
+  return data === null ? null : parseReferenceImage(data, turnId)
 }
 
 // 请求Agent总结真实终态。POST会调用文本模型，但绝不创建/重试视频任务。

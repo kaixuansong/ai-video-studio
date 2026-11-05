@@ -49,4 +49,10 @@ export class AssetsController {
   uploadAudio(@UploadedFile() file?: { buffer: Buffer; originalname: string; size: number }) {
     return this.assetsService.uploadAudio(file);
   }
+
+  @Post('upload-image')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 0 } }))
+  uploadImage(@UploadedFile() file?: { buffer: Buffer; originalname: string; size: number }) {
+    return this.assetsService.uploadImage(file);
+  }
 }
