@@ -378,7 +378,6 @@
         <InputComposer
           ref="composer"
           compact
-          show-execution-options
           :disabled="isPageBusy"
           :first-frame-url="firstFrameAssetId ? getAssetFileUrl(firstFrameAssetId) : ''"
           :first-frame-source="firstFrameSource"
@@ -437,7 +436,6 @@ import {
 type submitData={
   imageReply?: true
   replyImageTurnId?: string
-  executionMode?: 'autonomous'
   autonomyConsent?: 'one_image_one_video_5s'
   prompt:string
   mode:'agent'|'video'
@@ -1040,7 +1038,7 @@ function reviseAutonomousImage(message: userMessage) {
   firstFrameOverride.value = message.referenceImage!.assetId
   videoReferenceDraft.value = null
   imageRevisionDraft.value = { turnId: message.turnId, label: `第 ${userMessages.value.indexOf(message) + 1} 轮 · ${message.content.slice(0, 28)}` }
-  composer.value?.restoreInput({ prompt: '', image: null, mode: 'agent', ratio: message.ratio, executionMode: 'autonomous' })
+  composer.value?.restoreInput({ prompt: '', image: null, mode: 'agent', ratio: message.ratio })
   composer.value?.useSavedFirstFrame()
 }
 
@@ -1080,9 +1078,7 @@ async function handleSubmit(data: submitData) {
       ...(videoReferenceDraft.value ? { sourceTaskId: videoReferenceDraft.value.taskId } : {}),
       ...(revision ? { sourceImageTurnId: revision.turnId } : {}),
       ...(data.imageReply ? { imageReply: true, replyImageTurnId: data.replyImageTurnId }
-        : data.executionMode === 'autonomous'
-        ? { executionMode: data.executionMode, autonomyConsent: data.autonomyConsent }
-        : { generationConsent: data.mode === 'agent' ? 'single_video_5s' as const : undefined }),
+        : { autonomyConsent: data.mode === 'agent' ? data.autonomyConsent : undefined }),
     }
 
     if (conversationId) {

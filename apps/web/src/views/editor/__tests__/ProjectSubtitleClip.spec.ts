@@ -17,6 +17,18 @@ beforeEach(() => {
 })
 afterEach(() => vi.unstubAllGlobals())
 describe('成片字幕透明层', () => {
+  it('相邻切点只显示下一句，向后定位重新显示前一句', async () => {
+    const layer = new ProjectSubtitleClip([
+      { ...subtitles[0]!, text: '第一句', start: 1, end: 2 },
+      { ...subtitles[1]!, text: '第二句', start: 2, end: 3 },
+    ], 1280, 720, 4)
+    for (const [time, expected] of [[1, ['第一句']], [2, ['第二句']], [3, []], [1.5, ['第一句']]] as const) {
+      draws.length = 0
+      await layer.tick(time * 1e6)
+      expect(draws.map(d => d.text)).toEqual(expected)
+    }
+    layer.destroy()
+  })
   it('重叠按工程顺序向上堆叠，每条字号/颜色独立；结束点不再出现', async () => {
     const layer = new ProjectSubtitleClip(subtitles, 1280, 720, 3)
     await layer.tick(500000)

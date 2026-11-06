@@ -13,19 +13,15 @@ const props = defineProps<{
   videoReferenceLabel?: string // 引用方案不是视频编辑或参考视频输入。
   imageRevisionLabel?: string // 明确修改哪张参考图；点击入口本身不生成。
   imageReplyOptions?: { turnId: string; label: string }[] // 待采用任务列表，选择只是上下文，不是确认。
-  showExecutionOptions?: boolean // 只在创建页展示，首页保持原输入框。
 }>()
 const prompt = ref('')
 const promptInput = ref<HTMLTextAreaElement | null>(null)
 const creationMode = ref<'agent' | 'video'>('agent')//创作模式，默认 Agent 模式
-const executionMode = ref<'stepwise' | 'autonomous'>('stepwise')
 const imageReplyTarget = ref('')
 const isImageReply = computed(() => creationMode.value === 'agent' && Boolean(props.imageReplyOptions?.length))
 watch(() => props.imageReplyOptions, options => {
     if (!options?.some(option => option.turnId === imageReplyTarget.value)) imageReplyTarget.value = ''
 })
-const isAutonomous = computed(() => props.showExecutionOptions && creationMode.value === 'agent' && executionMode.value === 'autonomous')
-const autonomyAccepted = ref(false)
 const selectedImage=ref<File|null>(null)//提交给后端的文件
 const imageInput = ref<HTMLInputElement | null>(null)
 const imageUrl = ref('')//浏览器中的预览地址
@@ -35,13 +31,11 @@ const imageReady = ref(false)
 const canSubmit = computed(
     // 文本必填；选了图片就必须可读取且尺寸合法，不能带着错误退回纯文本生成。
     () => !props.disabled && Boolean(prompt.value.trim()) && (isImageReply.value ||
-        ((!isAutonomous.value || autonomyAccepted.value) && !imageError.value && (!selectedImage.value || imageReady.value)))
+        (!imageError.value && (!selectedImage.value || imageReady.value)))
 )
 
 type VideoRatio='16:9'| '9:16' | '1:1'
 const videoRatio=ref<VideoRatio>('16:9')
-// 改了目标或输入图后，不能把之前勾选的授权套到新内容上。
-watch([prompt, videoRatio, selectedImage, executionMode, () => props.firstFrameUrl, () => props.videoReferenceLabel, () => props.imageRevisionLabel], () => { autonomyAccepted.value = false })
 
 function removeImage() {
     if (imageUrl.value) URL.revokeObjectURL(imageUrl.value)
@@ -92,12 +86,10 @@ function checkImageSize(event: Event) {
 }
 
 // 上传或轮次保存失败时让用户修正后再发；不会自动重试视频生成。
-function restoreInput(data: { prompt: string; image: File | null; mode: 'agent' | 'video'; ratio: VideoRatio; executionMode?: 'stepwise' | 'autonomous' }) {
-    autonomyAccepted.value = false
+function restoreInput(data: { prompt: string; image: File | null; mode: 'agent' | 'video'; ratio: VideoRatio }) {
     prompt.value = data.prompt
     creationMode.value = data.mode
     videoRatio.value = data.ratio
-    executionMode.value = data.executionMode ?? 'stepwise'
     removeImage()
     if (data.image) {
         selectedImage.value = data.image
@@ -156,7 +148,6 @@ const emit=defineEmits<{
             mode:'agent'|'video'
             image:File | null
             ratio:VideoRatio
-            executionMode?: 'autonomous'
             autonomyConsent?: 'one_image_one_video_5s'
             imageReply?: true
             replyImageTurnId?: string
@@ -174,7 +165,7 @@ function submitCreation(){
         ratio:videoRatio.value,
         ...(isImageReply.value ? { imageReply: true as const,
             replyImageTurnId: props.imageReplyOptions!.length === 1 ? props.imageReplyOptions![0]!.turnId : imageReplyTarget.value || undefined }
-            : isAutonomous.value ? { executionMode: 'autonomous' as const, autonomyConsent: 'one_image_one_video_5s' as const } : {}),
+            : creationMode.value === 'agent' ? { autonomyConsent: 'one_image_one_video_5s' as const } : {}),
     })
     prompt.value=''
     removeImage()
@@ -259,23 +250,7 @@ onBeforeUnmount(removeImage)
       }}
     </p>
     <p v-if="imageError && !isImageReply" class="image-error">{{ imageError }}</p>
-    <div v-if="!isImageReply && showExecutionOptions && creationMode === 'agent'" class="execution-options">
-      <span>执行方式</span>
-      <button type="button" :class="{ 'is-active': executionMode === 'stepwise' }" :disabled="disabled || Boolean(imageRevisionLabel)" @click="executionMode = 'stepwise'">逐步确认</button>
-      <button type="button" :class="{ 'is-active': executionMode === 'autonomous' }" :disabled="disabled" @click="executionMode = 'autonomous'">自主执行</button>
-    </div>
-    <div v-if="isAutonomous && !isImageReply" class="autonomy-preview">
-      <strong>自主执行 · 本次授权范围</strong>
-      <div class="autonomy-limits"><span>按需生成至多1张图</span><span>1个5秒视频 · {{ videoRatio }}</span><span>不自动付费重试</span></div>
-      <p>需要新参考图时直接生图，不再单独询问；图生成后等你确认采用再生成视频。不需要新图则直接生成视频，含按需图片/视频理解和收尾最多4次模型调用。</p>
-      <label class="autonomy-consent"><input v-model="autonomyAccepted" type="checkbox" :disabled="disabled" />我授权本次范围内自动执行，图片、视频及模型调用可能消耗额度。</label>
-    </div>
-    <p v-if="creationMode === 'agent' && !isImageReply" class="image-hint">Agent可按需读取当前参考图或本对话视频，沟通阶段每类最多一次；普通模式本轮只选择一类读取。生成后可再核对视频一次，可能消耗额度。普通结果交付至多3次文本/理解调用，自主决策/理解/收尾合计最多4次，图/视频生成另按授权计费；预算不足跳过核对，不自动重新生成。</p>
-    <p v-if="creationMode === 'agent' && !isImageReply && !isAutonomous" class="image-hint">
-      明确要求生成视频时，将直接生成1个5秒视频（比例{{
-        videoRatio
-      }}，可能消耗额度）；仅看方案请说明。
-    </p>
+    <p v-if="creationMode === 'agent' && !isImageReply" class="image-hint">发送后按需执行，最多1张图和1个5秒视频，可能消耗额度；只要方案请说明。</p>
 
     <div class="composer-toolbar">
       <div class="creation-settings">
@@ -326,7 +301,7 @@ onBeforeUnmount(removeImage)
         <button
           class="start-button"
           type="button"
-          :title="isImageReply ? '回复待确认参考图' : isAutonomous ? '按本次授权范围开始创作' : '发送'"
+          :title="isImageReply ? '回复待确认参考图' : '发送'"
           :disabled="!canSubmit"
           @click="submitCreation"
         >
@@ -379,18 +354,6 @@ onBeforeUnmount(removeImage)
 .video-reference-input strong, .video-reference-input span { display: block; overflow-wrap: anywhere; line-height: 1.6; }
 .video-reference-input span { margin-top: 3px; color: #8296a3; }
 .video-reference-input button { flex-shrink: 0; background: transparent; border: 0; color: #37829a; cursor: pointer; }
-.execution-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 0 0 12px 8px; color: #8291a2; font-size: 12px; }
-.execution-options > span { margin-right: 4px; }
-.execution-options button { padding: 6px 10px; border: 1px solid #e3eaf0; border-radius: 7px; background: #fff; color: #73859a; cursor: pointer; }
-.execution-options button.is-active { border-color: #bce3ed; background: #f0fafc; color: #1583a6; }
-.execution-options button:disabled { opacity: .5; cursor: not-allowed; }
-.execution-options small { margin-left: 3px; color: #8998a9; font-size: 10px; }
-.autonomy-preview { margin: 0 0 12px 8px; padding: 11px 13px; border: 1px solid #d8eaf1; border-radius: 9px; background: #f5fafc; color: #32758c; font-size: 12px; }
-.autonomy-limits { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
-.autonomy-limits span { padding: 3px 7px; border-radius: 5px; background: #e9f3f7; }
-.autonomy-preview p { margin: 8px 0 0; color: #7c8fa1; line-height: 1.7; }
-.autonomy-consent { display: flex; align-items: flex-start; gap: 7px; margin-top: 9px; line-height: 1.7; cursor: pointer; }
-.autonomy-consent input { margin-top: 4px; accent-color: #1583a6; }
 
 .composer-body {
   display: flex;

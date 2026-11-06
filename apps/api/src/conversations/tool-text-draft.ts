@@ -4,7 +4,7 @@ import type { AgentToolCall } from './agent-tools.js';
 // 这里只取“可展示的文字草稿”，不生成AgentDecision，也不授予执行权限。
 // 不用正则截JSON：引号、换行、Unicode转义都交给解析库处理。
 export function readToolTextDraft(call: AgentToolCall): string {
-  const field = call.function.name === 'prepare_image' ? 'imagePrompt'
+  const field = ['prepare_image', 'generate_image'].includes(call.function.name) ? 'imagePrompt'
     : ['prepare_video', 'generate_video'].includes(call.function.name) ? 'prompt'
     : call.function.name === 'clarify_video' ? 'message' : null;
   if (!field) return '';

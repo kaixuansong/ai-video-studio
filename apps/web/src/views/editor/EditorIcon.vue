@@ -14,8 +14,6 @@ const paths = {
   redo: 'm16 4 5 5-5 5M21 9H11a6 6 0 0 0 0 12',
   split: 'M12 3v18M4 6h4v12H4M20 6h-4v12h4',
   trash: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7',
-  start: 'M6 4v16M6 12h14m-5-5 5 5-5 5',
-  end: 'M18 4v16M4 12h14m-9-5-5 5 5 5',
   reset: 'M4 10a8 8 0 1 1 1 8M4 4v6h6',
   earlier: 'm11 5-7 7 7 7M20 5v14',
   later: 'm13 5 7 7-7 7M4 5v14',

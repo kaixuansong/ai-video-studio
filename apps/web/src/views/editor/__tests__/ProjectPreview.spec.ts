@@ -19,6 +19,8 @@ it('打开只定位不播放；连续拖动串行处理最新目标，卸载取�
   await flushPromises()
   expect(previewFrame).toHaveBeenCalledWith(2e6)
   expect(canvas.play).not.toHaveBeenCalled()
+  expect(page.get('.canvas-play').text()).toBe('')
+  expect(page.get('.canvas-play').attributes('title')).toBe('播放 · Space')
   expect(page.emitted('status')![0]).toEqual([{ ready: false, playing: false, seeking: false, preparing: true }])
   const states = page.emitted('status')!
   expect(states[states.length - 1]).toEqual([{ ready: true, playing: false, seeking: false, preparing: false }])

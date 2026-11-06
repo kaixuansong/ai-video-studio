@@ -117,11 +117,6 @@ const emit = defineEmits<{
       <span><EditorIcon name="film" /></span><strong>从一份素材开始</strong>
       <p>上传视频或从资产库选择，在时间线中继续剪辑</p>
     </div>
-    <p class="library-tip">
-      <EditorIcon name="plus" /><span
-        >导入会追加新片段，不覆盖已有剪辑。点击素材上的 + 可再次入轨。</span
-      >
-    </p>
     <section class="music-library">
       <div class="library-heading"><strong>背景音乐</strong><span>一首音乐 · 可分割</span></div>
       <label class="upload-video upload-audio" :class="{ 'is-disabled': !controls.uploadAudio }">
@@ -380,22 +375,6 @@ input:focus-visible,
 }
 .asset-state.error i {
   background: #e97e7e;
-}
-.library-tip {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  margin: 24px 0 0;
-  padding-top: 13px;
-  border-top: 1px solid #f0f3f6;
-  color: #9ba5b1;
-  font-size: 10px;
-  line-height: 1.8;
-}
-.library-tip .editor-icon {
-  width: 13px;
-  height: 13px;
-  margin-top: 3px;
 }
 .library-empty {
   min-height: 166px;

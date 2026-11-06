@@ -84,7 +84,6 @@ export type ConversationDetail = {
 }
 // 创建对话、追加轮次时提交的数据
 export type SaveConversationInput = {
-  executionMode?: 'autonomous'
   autonomyConsent?: 'one_image_one_video_5s'
   prompt: string
   firstFrameAssetId?: string | null
@@ -95,7 +94,6 @@ export type SaveConversationInput = {
   mode: CreationMode
   ratio: VideoRatio
   // 只表示用户从已告知范围的界面发送；模型仍需判断是否真的要生成。
-  generationConsent?: 'single_video_5s'
 }
 
 // 第一次提交后，后端返回的新对话

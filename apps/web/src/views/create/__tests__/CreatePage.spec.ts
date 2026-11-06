@@ -196,9 +196,9 @@ it('自主提交保存明确授权，进度只GET，不走手动回复或生成�
   const page = await openPage([savedTurn()]);
   vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'turn-2', conversationId: 'conversation-1', prompt: '小狗追球', mode: 'agent', ratio: '16:9', createdAt: timestamp, updatedAt: timestamp, run: autonomousRun });
   vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...autonomousRun, status: 'needs_input', message: '请补充视频主体' }, assistantContent: '请补充视频主体', generationPrompt: null, referenceImage: null, task: null });
-  page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '小狗追球', mode: 'agent', ratio: '16:9', image: null, executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' });
+  page.findComponent({ name: 'InputComposer' }).vm.$emit('submit', { prompt: '小狗追球', mode: 'agent', ratio: '16:9', image: null, autonomyConsent: 'one_image_one_video_5s' });
   await flushPromises();
-  expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' }));
+  expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ autonomyConsent: 'one_image_one_video_5s' }));
   expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-2', 'refresh', undefined);
   expect(requestConversationReply).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled();
   expect(requestReferenceImage).not.toHaveBeenCalled(); expect(page.get('.autonomous-run-card').text()).toContain('等待补充');
@@ -283,7 +283,7 @@ describe('自主任务收尾', () => {
   it('视频已完成仍读取收尾进度，说明失败保留视频且不重新生成', async () => {
     vi.useFakeTimers();
     const page = await openPage([completedTurn('processing')]);
-    expect(page.text()).toContain('正在根据真实任务结果整理说明');
+    expect(page.text()).toContain('Agent 正在交付结果');
     vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...autonomousRun, turnId: 'turn-1', status: 'completed', decisionCount: 2 },
       assistantContent: null, generationPrompt: null, referenceImage: null,
       task: { taskId: 'task-1', status: 'succeeded', assetId: 'asset-1', duration: 5 },
@@ -311,7 +311,7 @@ describe('自主参考图反馈迭代', () => {
     await page.get('.modify-image-button').trigger('click');
     expect(input.attributes('first-frame-url')).toBe('/api/assets/source-image/file');
     expect(input.attributes('image-revision-label')).toContain('第 1 轮');
-    expect(restore).toHaveBeenCalledWith({ prompt: '', image: null, mode: 'agent', ratio: '9:16', executionMode: 'autonomous' });
+    expect(restore).toHaveBeenCalledWith({ prompt: '', image: null, mode: 'agent', ratio: '9:16' });
     expect(addConversationTurn).not.toHaveBeenCalled(); expect(requestCreationRun).not.toHaveBeenCalled();
     const savedPrompt = '原视频目标：小狗追球，镜头推进\n本次修改：球换成足球';
     vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'revision', conversationId: 'conversation-1', prompt: savedPrompt,
@@ -319,7 +319,7 @@ describe('自主参考图反馈迭代', () => {
     vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...autonomousRun, turnId: 'revision', status: 'needs_input' },
       assistantContent: '补充修改说明', generationPrompt: null, referenceImage: null, task: null });
     input.vm.$emit('submit', { prompt: '球换成足球', mode: 'agent', ratio: '9:16', image: null,
-      executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' });
+      autonomyConsent: 'one_image_one_video_5s' });
     await flushPromises();
     expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ sourceImageTurnId: 'source-turn', firstFrameAssetId: 'source-image',
       ratio: '9:16', autonomyConsent: 'one_image_one_video_5s' }));
@@ -335,7 +335,7 @@ describe('自主参考图反馈迭代', () => {
     await page.get('.modify-image-button').trigger('click');
     vi.mocked(addConversationTurn).mockRejectedValueOnce(new Error('保存失败'));
     const input = page.findComponent({ name: 'InputComposer' });
-    input.vm.$emit('submit', { prompt: '换足球', mode: 'agent', ratio: '9:16', image: null, executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' });
+    input.vm.$emit('submit', { prompt: '换足球', mode: 'agent', ratio: '9:16', image: null, autonomyConsent: 'one_image_one_video_5s' });
     await flushPromises();
     expect(page.text()).toContain('等待采用参考图'); expect(input.attributes('image-revision-label')).toContain('第 1 轮');
     expect(page.get('.modify-image-button').attributes('disabled')).toBeUndefined();
@@ -862,7 +862,7 @@ describe('生成确认入口分流', () => {
     })
     await flushPromises()
     expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({
-      generationConsent: 'single_video_5s',
+      autonomyConsent: undefined,
     }))
     expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
     expect(generationButtons(page)).toHaveLength(0)

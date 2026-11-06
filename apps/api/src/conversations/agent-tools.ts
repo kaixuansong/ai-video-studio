@@ -100,6 +100,12 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
   },
 ];
 
+// 新请求统一使用真实生图工具；prepare_image只兼容历史记录。
+export const CREATION_TOOLS: AgentToolDefinition[] = AGENT_TOOLS.map(tool =>
+  tool.function.name === 'prepare_image'
+    ? { ...tool, function: { ...tool.function, name: 'generate_image', description: '确实需要新图或修改首帧时，使用本次额度生成一张图；无原图文生图，有原图图生图。只改动作或运镜不生图；生成后等待采用，最多一次。' } }
+    : tool);
+
 export type ToolResult = {
   status: 'awaiting_user_input' | 'awaiting_approval' | 'submitted' | 'submission_uncertain' | 'not_executed';
   taskId: string | null;
@@ -128,7 +134,7 @@ export function toolDecision(call: AgentToolCall): AgentDecision {
   const args: unknown = JSON.parse(call.function.arguments);
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('工具参数必须为对象');
   const data = args as Record<string, unknown>;
-  const name = call.function.name;
+  const name = call.function.name === 'generate_image' ? 'prepare_image' : call.function.name;
   const keys = name === 'clarify_video' ? ['message', 'goalTurnId', 'intent'] : ['message', 'goalTurnId', 'prompt', ...(name === 'prepare_image' ? ['imagePrompt'] : [])];
   if (!['generate_video', 'prepare_video', 'clarify_video', 'prepare_image'].includes(name) ||
       Object.keys(data).length !== keys.length || keys.some(key => !(key in data))) {

@@ -52,9 +52,6 @@ defineEmits<{
     <div class="inspector-stat">
       <span>原始时长</span><b>{{ previewAsset.duration === null ? '—' : previewAsset.duration.toFixed(2) + ' 秒' }}</b>
     </div>
-    <p class="inspector-note">
-      正在查看原始素材，不修改时间线片段。点击素材上的 + 可加入时间线。
-    </p>
   </div>
   <div v-else-if="selectedAudio" class="inspector-content audio-inspector">
     <div class="inspector-object">
@@ -68,7 +65,7 @@ defineEmits<{
         @change="$emit('audio-volume', $event)" /><span>%</span></div></label>
     </section>
     <section v-if="displayedAudio" class="inspector-section">
-      <h4>位置与保留范围 <span>失焦后提交，可撤销</span></h4>
+      <h4>位置与保留范围</h4>
       <label>成片位置<div><input class="audio-start" type="number" min="0" max="720000" step="0.1"
         :value="displayedAudio.start.toFixed(2)" :disabled="interacting" @change="$emit('audio-range', $event, 'start')" /><span>秒</span></div></label>
       <label>素材入点<div><input class="audio-source-start" type="number" min="0" :max="selectedAudio.duration" step="0.1"
@@ -79,7 +76,6 @@ defineEmits<{
     <div class="inspector-stat"><span>音乐时长</span><b>{{ selectedAudio.duration.toFixed(2) }} 秒</b></div>
     <div v-if="displayedAudio" class="inspector-stat"><span>保留时长</span><b>{{ (displayedAudio.sourceEnd - displayedAudio.sourceStart).toFixed(2) }} 秒</b></div>
     <p v-if="audioError" class="trim-error">{{ audioError }}</p>
-    <p class="inspector-note">工具栏按播放头分割。拖动主体移动、两侧裁剪，不能跨过相邻音频。删除仅移除本段、保留空白；原始文件不变。</p>
     <button type="button" class="delete-audio" :disabled="interacting" @click="$emit('delete-audio')">删除音频片段</button>
   </div>
   <div v-else-if="displayedSubtitle" class="inspector-content subtitle-inspector">
@@ -88,7 +84,7 @@ defineEmits<{
       <div><strong>文字字幕</strong><span>独立字幕轨 · 成片时间</span></div>
     </div>
     <section class="inspector-section">
-      <h4>字幕内容 <span>失焦后提交，可撤销</span></h4>
+      <h4>字幕内容</h4>
       <textarea class="subtitle-content" :value="displayedSubtitle.text" maxlength="200"
         :disabled="interacting" @change="$emit('subtitle-change', $event, 'text')"></textarea>
       <label>开始<div><input class="subtitle-start" type="number" min="0" max="720000" step="0.1"
@@ -107,7 +103,6 @@ defineEmits<{
         :disabled="interacting" @change="$emit('subtitle-change', $event, 'color')" /></div></label>
     </section>
     <p v-if="subtitleError" class="trim-error">{{ subtitleError }}</p>
-    <p class="inspector-note">字幕固定在成片时间，不随视频重排自动移动；当前仅预览，不烧录进原文件。</p>
   </div>
   <div v-else-if="video" class="inspector-content">
     <div class="inspector-object">
@@ -170,7 +165,6 @@ defineEmits<{
         @click="$emit('set-video-volume', video.volume === 0 ? 1 : 0)">
         {{ video.volume === 0 ? '恢复原声100%' : '静音原声' }}
       </button>
-      <p class="inspector-note">只改变当前片段原声，不影响背景音乐或原素材。提交后暂停预览，可撤销；预览和导出使用相同设置。</p>
     </section>
     <section v-if="video.ready || video.transitioning" class="inspector-section">
       <h4>素材信息</h4>
@@ -180,13 +174,9 @@ defineEmits<{
       <div class="inspector-stat">
         <span>画面比例</span><b>{{ video.ready ? video.aspectRatio.toFixed(2) + ' : 1' : '—' }}</b>
       </div>
-      <div class="inspector-stat"><span>编辑方式</span><b>非破坏性裁剪</b></div>
     </section>
     <p v-else class="inspector-note">
       {{ video.hasError ? '素材读取失败，请检查文件。' : '正在读取所选素材信息…' }}
-    </p>
-    <p class="inspector-note">
-      修改范围会同步更新预览和时间线，可通过撤销恢复。原素材文件不变。
     </p>
   </div>
   <div v-else class="inspector-empty">

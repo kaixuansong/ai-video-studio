@@ -2,7 +2,7 @@ import type { IClip } from '@webav/av-cliper'
 import type { Subtitle } from '@/shared/api/editorProjects'
 
 // 字幕是前端画面布局，不参与解码。合成器只需要一个透明字幕层。
-// 每条独立字号/颜色，重叠时按工程顺序向上排列，与SubtitleOverlay相同。
+// 每条独立字号/颜色，重叠时按工程顺序向上排列；预览与导出共用此层。
 export class ProjectSubtitleClip implements IClip {
   readonly meta: IClip['meta']
   readonly ready: IClip['ready']

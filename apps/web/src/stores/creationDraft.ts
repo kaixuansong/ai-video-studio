@@ -3,6 +3,7 @@ import { defineStore } from "pinia";
 
 type VideoRatio='16:9'|'9:16'|'1:1'
 export type CreationDraft={
+  autonomyConsent?: 'one_image_one_video_5s'
     prompt:string
     mode: 'agent' | 'video'
     image: File | null

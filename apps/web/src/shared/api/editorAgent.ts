@@ -60,7 +60,7 @@ export type EditorSnapshot = z.infer<typeof snapshotSchema>
 export type ProjectCreationSnapshot = z.infer<typeof projectCreationSnapshotSchema>
 export type EditorContext = EditorSnapshot | ProjectCreationSnapshot
 export type EditorAgentReply = z.infer<typeof replySchema>
-export type EditorCall = z.infer<typeof callSchema>
+type EditorCall = z.infer<typeof callSchema>
 // 只携带未执行阶段的问答；不允许客户端在历史里伪造system或tool消息。
 export type ClarificationTurn = { instruction: string; reply: string }
 export const MAX_CLARIFICATION_TURNS = 4

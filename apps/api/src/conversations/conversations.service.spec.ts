@@ -217,13 +217,13 @@ describe('首帧图片随用户轮次持久化', () => {
   function inputService(image: { type: string } | null = { type: 'image' }) {
     const db = {
       asset: { findUnique: vi.fn().mockResolvedValue(image) },
-      conversation: { create: vi.fn().mockResolvedValue({ id: 'conversation-1' }), findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn() },
+      conversation: { create: vi.fn().mockResolvedValue({ id: 'conversation-1', turns: [{ id: 'turn-1' }] }), findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn() },
       creationTurn: { create: vi.fn().mockResolvedValue({ id: 'turn-1' }) },
     };
     const runner = { start: vi.fn() };
     return { db, runner, instance: new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, runner as unknown as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService) };
   }
-  const input = { prompt: '让图片动起来', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'image-a' } as const;
+  const input = { autonomyConsent: 'one_image_one_video_5s', prompt: '让图片动起来', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'image-a' } as const;
   it('文字确认消息不创建运行或新生成许可，不能偷带换图/新授权', async () => {
     const { db, instance, runner } = inputService();
     await instance.addTurn('conversation-1', { prompt: '就用这张图生成', mode: 'agent', ratio: '16:9', imageReply: true, replyImageTurnId: 'original' });
@@ -234,15 +234,15 @@ describe('首帧图片随用户轮次持久化', () => {
     await expect(instance.addTurn('conversation-1', { ...input, imageReply: true })).rejects.toThrow('不能同时');
     await expect(instance.addTurn('conversation-1', { prompt: '采用', mode: 'agent', ratio: '16:9', imageReply: true, generationConsent: 'single_video_5s' })).rejects.toThrow('不能同时');
   });
-  it('自主授权不能仅靠executionMode，缺明确范围时拒绝创建', async () => {
+  it('Agent新请求缺明确范围授权时拒绝创建', async () => {
     const { db, instance } = inputService();
-    await expect(instance.create({ ...input, executionMode: 'autonomous' })).rejects.toThrow('明确授权');
+    await expect(instance.create({ ...input, autonomyConsent: undefined })).rejects.toThrow('明确授权');
     expect(db.conversation.create).not.toHaveBeenCalled();
   });
   it('自主授权与轮次一起保存固定额度，创建后启动且不沿用手动权限', async () => {
     const { db, instance, runner } = inputService();
     db.conversation.create.mockResolvedValueOnce({ id: 'conversation-1', turns: [{ id: 'turn-1' }] });
-    await instance.create({ ...input, executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s', generationConsent: 'single_video_5s' });
+    await instance.create({ ...input, autonomyConsent: 'one_image_one_video_5s', generationConsent: 'single_video_5s' });
     expect(db.conversation.create.mock.calls[0]![0].data.turns.create).toMatchObject({ generationConsent: false,
       run: { create: { policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 5 }, steps: [] } } });
     expect(runner.start).toHaveBeenCalledExactlyOnceWith('turn-1');
@@ -271,7 +271,7 @@ describe('首帧图片随用户轮次持久化', () => {
 
 describe('自主参考图反馈迭代', () => {
   const input = { prompt: '球换成足球，其它尽量不变', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'source-image',
-    sourceImageTurnId: 'old-turn', executionMode: 'autonomous', autonomyConsent: 'one_image_one_video_5s' } as const;
+    sourceImageTurnId: 'old-turn', autonomyConsent: 'one_image_one_video_5s' } as const;
   function fixture() {
     const source = { id: 'old-turn', generationPrompt: '小狗追球，镜头缓慢推进，午后暖光',
       run: { status: 'awaiting_image_approval', stopRequested: false }, referenceImage: { status: 'succeeded', assetId: 'source-image' } };
@@ -327,7 +327,7 @@ describe('自主参考图反馈迭代', () => {
 });
 
 describe('引用成功视频的方案快照', () => {
-  const input = { prompt: '镜头再近一点，先给方案', mode: 'agent', ratio: '9:16', firstFrameAssetId: null, sourceTaskId: 'source-a' } as const;
+  const input = { autonomyConsent: 'one_image_one_video_5s', prompt: '镜头再近一点，先给方案', mode: 'agent', ratio: '9:16', firstFrameAssetId: null, sourceTaskId: 'source-a' } as const;
   const snapshot = { sourceTaskId: 'source-a', sourceTurnId: 'old-a', prompt: '原视频实际使用的生成描述', ratio: '16:9', firstFrameAssetId: 'ai-frame' };
   function fixture() {
     const db = {
@@ -337,7 +337,7 @@ describe('引用成功视频的方案快照', () => {
         turn: { id: 'old-a', firstFrameAssetId: 'uploaded-frame', referenceImage: { status: 'succeeded', assetId: 'ai-frame' } } }) },
       creationTurn: { create: vi.fn(async ({ data }) => ({ id: 'new-turn', ...data })) },
     };
-    const instance = new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
+    const instance = new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, { start: vi.fn() } as unknown as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
     return { db, instance };
   }
   it('只查本对话成功video，冻结任务实际prompt，不相信客户端伪造的快照', async () => {
@@ -560,7 +560,8 @@ describe('明确决策与执行权限', () => {
     respond(decision({ action: 'reply', intent: 'discuss', message: '你好！', prompt: null, goalTurnId: null }));
     await service.replyToTurn('conversation-1', 'turn-1', vi.fn());
     const body = JSON.parse(fetchMock.mock.calls[0]![1].body);
-    expect(body.messages.map((message: { role: string }) => message.role)).toEqual(['system', 'user']);
+    expect(body.messages.map((message: { role: string }) => message.role)).toEqual(['system', 'user', 'user']);
+    expect(JSON.parse(body.messages[2].content)).toEqual({ videoSources: [] });
     expect(JSON.parse(body.messages[1].content)).toMatchObject({
       turnId: 'turn-1', prompt: '生成猫的视频',
       previousDecision: null, executionResult: null, executionClaimedAt: null,
@@ -637,9 +638,9 @@ describe('明确决策与执行权限', () => {
     respond(decision());
     expect((await service.replyToTurn('conversation-1', 'turn-2', vi.fn())).task?.taskId).toBe('task-1');
     const messages = JSON.parse(fetchMock.mock.calls[0]![1].body).messages;
-    expect(messages.filter((item: { role: string }) => item.role === 'user')
+    expect(messages.filter((item: { role: string; content: string }) => item.role === 'user' && JSON.parse(item.content).turnId)
       .map((item: { content: string }) => JSON.parse(item.content).firstFrameAssetId)).toEqual(['image-a', 'image-a']);
-    expect(messages[0].content).toContain('并未看到图片内容');
+    expect(messages[0].content).toContain('你只收到图片ID');
   });
   it('最新产物是B时，新轮次显式选A，模型上下文和执行仍绑定新轮次的A', async () => {
     turns = ['a', 'b'].map(id => newTurn(id, { assistantContent: `参考图${id}`,

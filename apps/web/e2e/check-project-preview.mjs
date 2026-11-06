@@ -127,9 +127,9 @@ try {
       await page.screenshot({ path: fileURLToPath(new URL(`layout-${process.env.LAYOUT_LABEL ?? 'current'}-${width}.png`, output)) })
     }
     await page.locator('.canvas-play').click()
-    await expect(page.locator('.canvas-play')).toHaveText('暂停')
+    await expect(page.locator('.canvas-play')).toHaveAttribute('title', '暂停 · Space')
     await page.keyboard.press('Space')
-    await expect(page.locator('.canvas-play')).toHaveText('播放')
+    await expect(page.locator('.canvas-play')).toHaveAttribute('title', '播放 · Space')
     const beforeResize = await page.locator('.project-canvas-host').boundingBox()
     const resizer = await page.locator('.resizer-bottom').boundingBox()
     await page.mouse.move(resizer.x + resizer.width / 2, resizer.y + resizer.height / 2)
@@ -219,10 +219,10 @@ try {
     expect(groups).toEqual(['1280x720', '720x1280', '1280x720'])
     const readCount = reads.length, pausedAt = parseFloat(await page.locator('.canvas-time').innerText())
     await page.keyboard.press('Space')
-    await expect(page.locator('.canvas-play')).toHaveText('暂停')
+    await expect(page.locator('.canvas-play')).toHaveAttribute('title', '暂停 · Space')
     await expect.poll(async () => parseFloat(await page.locator('.canvas-time').innerText())).toBeGreaterThan(pausedAt + .1)
     await page.keyboard.press('Space')
-    await expect(page.locator('.canvas-play')).toHaveText('播放')
+    await expect(page.locator('.canvas-play')).toHaveAttribute('title', '播放 · Space')
     expect(reads.length).toBe(readCount) // 暂停续播沿用会话，不重新准备素材。
     const ruler = await page.locator('.timeline-ruler').boundingBox()
     // 直接点击/Pointer拖动真实时间线，而非只操作窗口里的range。
@@ -241,7 +241,7 @@ try {
     await page.locator('.subtitle-content').fill('WebAV暂停编辑后更新的字幕')
     await page.locator('.subtitle-content').dispatchEvent('change')
     await expect(page.locator('.canvas-play')).toBeEnabled({ timeout: 30000 })
-    await expect(page.locator('.canvas-play')).toHaveText('播放')
+    await expect(page.locator('.canvas-play')).toHaveAttribute('title', '播放 · Space')
     await expect(page.locator('.canvas-time')).toContainText('6.50')
     await page.locator('[title="撤销编辑"]').click()
     await expect(page.locator('.canvas-play')).toBeEnabled({ timeout: 30000 })
@@ -425,7 +425,7 @@ try {
     await page.locator('.canvas-seek').fill('299.96'); await page.locator('.canvas-seek').dispatchEvent('input')
     await expect(page.locator('.canvas-play')).toBeEnabled({ timeout: 30000 })
     await page.locator('.canvas-play').click()
-    await expect(page.locator('.canvas-play')).toHaveText('暂停', { timeout: 30000 })
+    await expect(page.locator('.canvas-play')).toHaveAttribute('title', '暂停 · Space', { timeout: 30000 })
     expect(parseFloat(await page.locator('.canvas-time').innerText())).toBeLessThan(2)
     await page.locator('.canvas-play').click()
     // 真实文件失败可编辑/保存；恢复后显式重试，不把失败结果缓存。

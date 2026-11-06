@@ -9,6 +9,7 @@ const router = useRouter()
 const creationDraftStore=useCreationDraftStore()
 
 type ComposerSubmitData={
+  autonomyConsent?: 'one_image_one_video_5s'
   prompt:string
   mode:'agent'|'video'
   image:File|null

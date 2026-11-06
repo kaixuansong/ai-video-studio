@@ -22,7 +22,7 @@ beforeEach(() => {
 });
 afterEach(() => { services.forEach(service => service.onModuleDestroy()); services.length = 0; });
 function response(name: 'prepare_image' | 'generate_video' | 'prepare_video', id: string = name) {
-  return { content: '', call: { id, type: 'function' as const, function: { name, arguments: JSON.stringify({
+  return { content: '', call: { id, type: 'function' as const, function: { name: name === 'prepare_image' ? 'generate_image' : name, arguments: JSON.stringify({
     goalTurnId: 't', message: name === 'prepare_image' ? '准备足球首帧' : '小狗追足球', prompt: '小狗追足球，镜头推进',
     ...(name === 'prepare_image' ? { imagePrompt: '将球换成足球，尽量保留场景和小狗' } : {}),
   }) } } };
@@ -31,7 +31,7 @@ function fixture() {
   const run = { turnId: 't', status: 'queued', policy: RUN_POLICY, steps: [] as unknown[], decisionCount: 0,
     stopRequested: false, message: null as string | null, createdAt: new Date(), updatedAt: new Date() };
   const turn = { id: 't', conversationId: 'c', prompt: '生成小狗追足球视频，参考图由你准备', ratio: '16:9',
-    firstFrameAssetId: 'original', videoReference: null, assistantContent: null, generationPrompt: null,
+    firstFrameAssetId: 'original' as string | null, videoReference: null, assistantContent: null, generationPrompt: null,
     executionClaimedAt: null as Date | null, createdAt: new Date() };
   const storedTurn = { ...turn, agentDecision: null as AgentToolRecord | null };
   let image: { turnId: string; status: string; assetId: string | null; errorMessage: string | null } | null = null;
@@ -77,6 +77,34 @@ function fixture() {
   services.push(service);
   return { run, turn: storedTurn, db, images, videos, service, tasks, videoUnderstanding };
 }
+
+it('多轮补充保留对话角色，助手旧建议不混入用户需求或重复发送', async () => {
+  const f = fixture();
+  f.turn.prompt = '新品是一杯桂花燕麦拿铁，想突出桂花香和顺滑口感。其他你来安排。';
+  f.turn.firstFrameAssetId = null;
+  const previousReply = '新品是宠物用品吗？你补充后我先给方案，暂不生成。';
+  // 数据库按时间倒序返回；发给模型时应恢复为“用户→助手→用户补充”。
+  f.db.creationTurn.findMany.mockResolvedValueOnce([
+    { ...f.turn, referenceImage: null, generationTasks: [] },
+    { id: 'previous', prompt: '店里上了新品，想发条视频，但不想像硬广告。',
+      assistantContent: previousReply, agentDecision: null, firstFrameAssetId: null,
+      videoReference: null, referenceImage: null, generationTasks: [] },
+  ]);
+  vi.mocked(requestAgentModel).mockResolvedValueOnce({ content: '新的创作回复', call: null });
+  f.service.start('t');
+  await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
+  const messages = vi.mocked(requestAgentModel).mock.calls[0]![1];
+  const history = messages.slice(1, 4);
+  expect(history.map(message => message.role)).toEqual(['user', 'assistant', 'user']);
+  expect(JSON.parse(history[0]!.content!).prompt).toContain('不想像硬广告');
+  expect(history[1]!.content).toBe(previousReply);
+  expect(JSON.parse(history[2]!.content!).prompt).toBe(f.turn.prompt);
+  expect(messages.filter(message => message.content?.includes(previousReply))).toHaveLength(1);
+  expect(messages.filter(message => message.role === 'user')
+    .every(message => !Object.hasOwn(JSON.parse(message.content!), 'assistantContent'))).toBe(true);
+  expect(f.images.create).not.toHaveBeenCalled();
+  expect(f.videos.create).not.toHaveBeenCalled();
+});
 
 it('自主图片理解消费原预算，观察回交后继续方案，不自动生成或历史重放', async () => {
   const f = fixture();

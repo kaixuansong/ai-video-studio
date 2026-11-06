@@ -121,14 +121,16 @@ defineExpose({ toggle, pause, seek })
     </div>
     <div class="preview-controls">
       <button type="button" class="canvas-play" :disabled="preparing || !!error || seeking" :title="playing ? '暂停 · Space' : '播放 · Space'" @click="toggle">
-        <EditorIcon :name="playing ? 'pause' : 'play'" /><span>{{ playing ? '暂停' : '播放' }}</span>
+        <EditorIcon :name="playing ? 'pause' : 'play'" />
       </button>
       <span class="canvas-time">{{ time.toFixed(2) }} <span>/ {{ duration.toFixed(2) }} 秒</span></span>
       <input class="canvas-seek" type="range" min="0" :max="Math.max(0, duration - .04)" step=".01" :value="time"
         :style="{ '--seek-progress': (duration ? time / duration * 100 : 0) + '%' }" title="定位成片画面"
         :disabled="preparing || !!error" @input="seek(Number(($event.target as HTMLInputElement).value))">
-      <kbd class="preview-shortcut" title="空格键播放 / 暂停">Space</kbd>
-      <span class="preview-fit" title="完整等比显示，不裁切画面。支持原工程容量；导出仍为30秒短工程范围。">16:9 · 适应</span>
+      <div class="preview-control-meta">
+        <kbd class="preview-shortcut" title="空格键播放 / 暂停">Space</kbd>
+        <span class="preview-fit" title="完整等比显示，不裁切画面。支持原工程容量；导出仍为30秒短工程范围。">16:9 · 适应</span>
+      </div>
     </div>
   </section>
 </template>
@@ -137,15 +139,16 @@ defineExpose({ toggle, pause, seek })
 .project-preview-inline { display: flex; flex-direction: column; flex: 1; width: 100%; min-height: 0; color: #263b4d; }
 .canvas-surface { position: relative; display: flex; flex: 1; min-height: 0; padding: 10px 12px; background: radial-gradient(ellipse at center, #e2e7ed, #eff2f6 80%); }
 .project-canvas-host { width: 100%; height: 100%; overflow: hidden; }
-.preview-controls { display: flex; align-items: center; gap: 14px; flex-shrink: 0; height: 48px; padding: 0 14px; background: #fff; border-top: 1px solid #e5eaf0; }
+.preview-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); grid-template-rows: 18px 30px; align-content: center; align-items: center; column-gap: 14px; flex-shrink: 0; height: var(--preview-controls-height, 64px); padding: 0 14px; background: #fff; border-top: 1px solid #e5eaf0; }
 button { cursor: pointer; font: inherit; }
-.canvas-play { display: inline-flex; align-items: center; justify-content: center; gap: 5px; height: 30px; padding: 0 11px; border: 0; border-radius: 7px; background: #e9f7fa; color: #148da8; font-size: 11px; flex-shrink: 0; }
+.canvas-play { grid-column: 2; grid-row: 2; justify-self: center; display: grid; place-items: center; width: 32px; height: 30px; padding: 0; border: 0; border-radius: 7px; background: #e9f7fa; color: #148da8; }
 .canvas-play:hover:not(:disabled) { background: #d7eff5; }
 .canvas-play .editor-icon { width: 15px; height: 15px; }
 button:disabled { opacity: .45; cursor: default; }
-.canvas-time { flex-shrink: 0; font-size: 11px; color: #344b60; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.canvas-time { grid-column: 1; grid-row: 2; justify-self: start; font-size: 11px; color: #344b60; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .canvas-time > span { color: #93a0ae; margin-left: 3px; }
-.canvas-seek { flex: 1; min-width: 40px; height: 18px; margin: 0 4px; appearance: none; cursor: pointer; background: linear-gradient(to right, #19a5bd 0 var(--seek-progress), #e2e8ef var(--seek-progress) 100%) center / 100% 4px no-repeat; }
+.canvas-seek { grid-column: 1 / -1; grid-row: 1; width: 100%; min-width: 0; height: 18px; margin: 0; appearance: none; cursor: pointer; background: linear-gradient(to right, #19a5bd 0 var(--seek-progress), #e2e8ef var(--seek-progress) 100%) center / 100% 4px no-repeat; }
+.preview-control-meta { grid-column: 3; grid-row: 2; justify-self: end; display: flex; align-items: center; gap: 12px; }
 .canvas-seek::-webkit-slider-thumb { appearance: none; width: 10px; height: 10px; border: 2px solid #fff; border-radius: 50%; background: #19a5bd; box-shadow: 0 0 0 1px #19a5bd; }
 .canvas-seek::-moz-range-thumb { width: 7px; height: 7px; border: 2px solid #fff; border-radius: 50%; background: #19a5bd; box-shadow: 0 0 0 1px #19a5bd; }
 .canvas-seek:disabled { opacity: .4; cursor: default; }

@@ -66,6 +66,9 @@ it('自动使用唯一预览，不保留原生节点和模式切换入口', asyn
   expect(preview().props('snapshot').clips).toHaveLength(2)
   expect(page!.find('video, audio, .open-canvas-preview, .close-preview').exists()).toBe(false)
   expect(page!.get('.inspector-start').attributes('disabled')).toBeUndefined()
+  expect(page!.find('.panel-footer, .preview-heading, .timeline-footer').exists()).toBe(false)
+  expect(page!.find('[title="将当前位置设为起点"], [title="将当前位置设为终点"], .property-panel').exists()).toBe(false)
+  expect(page!.text()).not.toContain('只改变当前片段原声')
 })
 it('跨素材按成片时间分割，历史更新快照并保留位置', async () => {
   await open()
@@ -92,6 +95,17 @@ it('暂停修改字幕可保存，播放锁内容，Space只控制WebAV', async 
   expect(page!.get('.subtitle-content').attributes('disabled')).toBeUndefined()
   await page!.get('.save-button').trigger('click'); await flushPromises()
   expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.subtitles![0]!.text).toBe('唯一预览的字幕')
+})
+
+it('切换工程清空历史，不把前一个工程的字幕恢复到新工程', async () => {
+  await open(); await action('添加字幕')
+  expect(page!.get('[title="撤销编辑"]').attributes('disabled')).toBeUndefined()
+  vi.mocked(getEditorProject).mockResolvedValueOnce({ ...project(), id: 'q', name: '新工程' })
+  routing.route!.params = { projectId: 'q' }
+  await flushPromises()
+  expect(preview().props('snapshot').subtitles).toEqual([])
+  expect(page!.get('[title="撤销编辑"]').attributes('disabled')).toBeDefined()
+  expect(page!.get('[title="重做编辑"]').attributes('disabled')).toBeDefined()
 })
 it('区间使用WebAV临时快照，不提交内容或历史，返回恢复正式工程', async () => {
   await open(); await action('预览所选区间')
