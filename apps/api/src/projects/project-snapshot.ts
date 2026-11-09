@@ -17,6 +17,7 @@ export type ProjectSnapshot = {
   selectedClipId: string | null;
   subtitles?: {
     id: string; text: string; start: number; end: number; fontSize: number; color: string;
+    position?: { x: number; y: number };
   }[];
   // 一条音乐独立定位、裁剪；缺少范围的旧JSON仍表示从0秒播放完整素材。
   backgroundAudio?: ProjectAudio | null;
@@ -111,7 +112,16 @@ export function parseProjectInput(value: unknown) {
         typeof t.fontSize !== 'number' || !Number.isInteger(t.fontSize) || t.fontSize < 12 || t.fontSize > 72 ||
         typeof t.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(t.color)) return fail();
       subtitleIds.add(t.id);
-      return { id: t.id, text: t.text.trim(), start: t.start, end: t.end, fontSize: t.fontSize, color: t.color };
+      let position: { x: number; y: number } | undefined;
+      if (t.position !== undefined) {
+        if (!t.position || typeof t.position !== 'object') return fail();
+        const p = t.position as Record<string, unknown>;
+        if (typeof p.x !== 'number' || !Number.isFinite(p.x) || p.x < 0 || p.x > 1 ||
+            typeof p.y !== 'number' || !Number.isFinite(p.y) || p.y < 0 || p.y > 1) return fail();
+        position = { x: p.x, y: p.y };
+      }
+      return { id: t.id, text: t.text.trim(), start: t.start, end: t.end, fontSize: t.fontSize, color: t.color,
+        ...(position ? { position } : {}) };
     });
   }
   // 新数组与旧单对象共用媒体参数校验；新协议额外要求片段ID和明确范围。

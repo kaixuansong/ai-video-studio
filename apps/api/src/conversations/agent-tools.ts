@@ -1,5 +1,8 @@
 import { parseAgentDecision, type AgentDecision } from './agent-decision.js';
 import type { VideoResultReview } from './video-result-summary.js';
+import { TASK_UPDATE_SCHEMA, type TaskBrief } from './task-brief.js';
+import type { ContextUsage } from './context-budget.js';
+import type { VideoSearch, SourceVideoContext } from './video-search.js';
 
 // 这是方舟Chat API的工具请求，不是我们添加到content中的自定义字段。
 export type AgentToolCall = {
@@ -30,7 +33,7 @@ export const VIDEO_UNDERSTANDING_TOOL: AgentToolDefinition = {
     name: 'understand_video',
     description: '用户问题需要真实视频画面或原声作为依据时读取视频，例如评价生成结果、定位追球动作、转写实际讲话；仅修改文字方案或创作新视频不需要调用。只读、不剪辑、不生成。一轮最多一次。',
     parameters: { type: 'object', additionalProperties: false, properties: {
-      taskId: { type: 'string', description: 'videoSources中与用户目标对应的taskId。明确选择来源时只能用该来源；多条且指代不清先提问，不默认最新。' },
+      taskId: { type: 'string', description: 'videoSources或本轮find_video真实候选中与用户目标对应的taskId。明确选择来源时只能用该来源；多条且指代不清先提问，不默认最新。' },
       mode: { type: 'string', enum: ['describe', 'transcribe'], description: '画面、动作或声音内容分析用describe；实际讲话转写用transcribe。' },
       question: { type: 'string', description: '针对本次用户目标的具体分析问题，1～500字。' },
     }, required: ['taskId', 'mode', 'question'] },
@@ -63,7 +66,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     type: 'function',
     function: {
       name: 'generate_video',
-      description: '用户明确要求执行、关键条件足够时，提交一个5秒视频；有首帧图片时自动图生视频，否则文生视频。仅先看方案/暂不生成时禁止使用；图片和比例由应用固定。',
+      description: '根据完整多轮对话，用户已有制作视频的目标且关键条件足够时，提交一个5秒视频；补充消息不必重复说生成，非关键创作偏好可自行安排。有首帧图片时自动图生视频，否则文生视频。用户明确先看方案/暂不生成/等确认时禁止使用；图片和比例由应用固定。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: { prompt: promptField, message: messageField, goalTurnId: goalField },
@@ -75,7 +78,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     type: 'function',
     function: {
       name: 'prepare_video',
-      description: '保存待确认的视频方案，不生成视频。用户要求先看方案/等确认或继续修改预览方案时使用。',
+      description: '保存待确认的视频方案，不生成视频。用户要求先看方案/等确认或继续修改预览方案时使用；不要仅因助手此前建议先给方案，或用户未指定风格，就默认走此工具。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: { prompt: promptField, message: messageField, goalTurnId: goalField },
@@ -87,7 +90,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     type: 'function',
     function: {
       name: 'clarify_video',
-      description: '视频目标缺少关键条件时记录追问，并保留用户想执行还是只预览的目标。只提问，不生成。普通闲聊不用调用。',
+      description: '仅当关键目标、来源或执行范围不清，无法正确推进时追问，例如未说明产品是什么或多条视频指代不明。风格、背景、光线、运镜等可默认的偏好不单独阻塞；不重复问应用已给的比例，不为已明确的视频制作目标再次询问是否生成。保留原执行/预览意图，只问当前阻塞问题，不生成。普通闲聊不用调用。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {
@@ -101,10 +104,14 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
 ];
 
 // 新请求统一使用真实生图工具；prepare_image只兼容历史记录。
-export const CREATION_TOOLS: AgentToolDefinition[] = AGENT_TOOLS.map(tool =>
-  tool.function.name === 'prepare_image'
-    ? { ...tool, function: { ...tool.function, name: 'generate_image', description: '确实需要新图或修改首帧时，使用本次额度生成一张图；无原图文生图，有原图图生图。只改动作或运镜不生图；生成后等待采用，最多一次。' } }
-    : tool);
+export const CREATION_TOOLS: AgentToolDefinition[] = AGENT_TOOLS.map(tool => {
+  const parameters = tool.function.parameters as { properties: Record<string, unknown>; required: string[] };
+  return { ...tool, function: { ...tool.function,
+    ...(tool.function.name === 'prepare_image' ? { name: 'generate_image', description: '确实需要新图或修改首帧时，使用本次额度生成一张图；无原图文生图，有原图图生图。只改动作或运镜不生图；生成后等待采用，最多一次。' } : {}),
+    parameters: { ...parameters, properties: { ...parameters.properties, taskUpdate: TASK_UPDATE_SCHEMA },
+      required: [...parameters.required, 'taskUpdate'] },
+  } };
+});
 
 export type ToolResult = {
   status: 'awaiting_user_input' | 'awaiting_approval' | 'submitted' | 'submission_uncertain' | 'not_executed';
@@ -122,6 +129,10 @@ export type ToolFeedback = {
 // 不存任务状态副本，真实结果由 GenerationTask / Asset 查询后组成 ToolResult。
 export type AgentToolRecord = {
   version: 1;
+  taskBrief?: TaskBrief;
+  contextUsage?: ContextUsage;
+  videoSearch?: VideoSearch;
+  sourceVideoContext?: SourceVideoContext;
   decision: AgentDecision;
   call: AgentToolCall;
   content: string;
@@ -129,13 +140,14 @@ export type AgentToolRecord = {
   terminalFeedback: (ToolFeedback & { taskId: string; review?: VideoResultReview }) | null;
 };
 
-export function toolDecision(call: AgentToolCall): AgentDecision {
+export function toolDecision(call: AgentToolCall, hasTaskUpdate = false): AgentDecision {
   if (!call.id?.trim() || call.id.length > 200 || call.type !== 'function') throw new Error('工具调用ID或类型无效');
   const args: unknown = JSON.parse(call.function.arguments);
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('工具参数必须为对象');
   const data = args as Record<string, unknown>;
   const name = call.function.name === 'generate_image' ? 'prepare_image' : call.function.name;
-  const keys = name === 'clarify_video' ? ['message', 'goalTurnId', 'intent'] : ['message', 'goalTurnId', 'prompt', ...(name === 'prepare_image' ? ['imagePrompt'] : [])];
+  const keys = [...(name === 'clarify_video' ? ['message', 'goalTurnId', 'intent'] : ['message', 'goalTurnId', 'prompt', ...(name === 'prepare_image' ? ['imagePrompt'] : [])]),
+    ...(hasTaskUpdate ? ['taskUpdate'] : [])];
   if (!['generate_video', 'prepare_video', 'clarify_video', 'prepare_image'].includes(name) ||
       Object.keys(data).length !== keys.length || keys.some(key => !(key in data))) {
     throw new Error('未知工具或参数');
@@ -160,7 +172,8 @@ export function readToolRecord(value: unknown): AgentToolRecord | null {
   try {
     if (record.version !== 1) return null;
     parseAgentDecision(record.decision);
-    toolDecision(record.call);
+    // 新记录的原生参数含任务更新；回读只校验动作，不重新合并记忆或执行工具。
+    toolDecision(record.call, record.taskBrief !== undefined);
     // 兼容旧 JSON 中多余的 result，但不将它作为任务事实。
     // 保留原对象用于后续数据库 equals 条件更新；读取时不能先删键，否则旧记录抢占失败。
     return record;

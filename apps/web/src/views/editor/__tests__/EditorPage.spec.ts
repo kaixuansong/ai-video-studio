@@ -12,8 +12,8 @@ import { readAssetMetadata, readAssetDuration } from '../assetMetadata'
 vi.mock('../LazyProjectPreview.vue', async () => {
   const { defineComponent, onMounted, h } = await import('vue')
   return { default: defineComponent({
-    props: ['snapshot', 'start', 'autoplay', 'temporary', 'resources', 'subtitles'],
-    emits: ['time', 'status', 'retry', 'stop-range', 'finish-range'],
+    props: ['snapshot', 'start', 'autoplay', 'temporary', 'resources', 'subtitles', 'editableSubtitles', 'selectedSubtitleId', 'subtitleEditingDisabled'],
+    emits: ['time', 'status', 'retry', 'stop-range', 'finish-range', 'select-subtitle', 'subtitle-position-draft', 'move-subtitle'],
     setup(props, { emit, expose }) {
       let playing = false
       const status = () => emit('status', { ready: true, playing, seeking: false, preparing: false })
@@ -61,6 +61,39 @@ async function open() { page = mount(EditorPage); await flushPromises() }
 function preview() { return page!.findComponent(LazyProjectPreview) }
 async function action(title: string) { await page!.get(`[title="${title}"]`).trigger('click'); await flushPromises() }
 
+function pointer(target: EventTarget, type: string, x: number) {
+  const event = new Event(type, { bubbles: true, cancelable: true })
+  Object.assign(event, { pointerId: 1, button: 0, isPrimary: true, clientX: x, clientY: 100 })
+  target.dispatchEvent(event)
+}
+function preparePointer(element: Element) {
+  Object.assign(element, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() })
+  vi.spyOn(page!.get('.timeline-body').element, 'getBoundingClientRect').mockReturnValue({ width: 1000, left: 0 } as DOMRect)
+}
+
+it('裁剪拖动不显示额外提示行，原范围提交和撤销保持', async () => {
+  await open()
+  const handle = page!.get('.trim-handle-start').element
+  preparePointer(handle)
+  pointer(handle, 'pointerdown', 100); await flushPromises()
+  pointer(handle, 'pointermove', 200); await page!.vm.$nextTick()
+  expect(page!.find('.timeline-feedback').exists()).toBe(false)
+  pointer(handle, 'pointerup', 200); await flushPromises()
+  expect(preview().props('snapshot').clips[0]!.sourceStart).toBeCloseTo(1.5)
+  await action('撤销编辑'); expect(preview().props('snapshot').clips[0]!.sourceStart).toBe(1)
+})
+it('排序入口直接捕获指针，松手一次提交且仍能撤销', async () => {
+  await open()
+  const clip = page!.get('.video-clip').element
+  preparePointer(clip)
+  pointer(clip, 'pointerdown', 100)
+  pointer(window, 'pointermove', 900); await page!.vm.$nextTick()
+  expect(page!.find('.timeline-feedback').exists()).toBe(false)
+  pointer(window, 'pointerup', 900); await flushPromises()
+  expect(preview().props('snapshot').clips.map(clip => clip.id)).toEqual(['b1', 'a1'])
+  await action('撤销编辑'); expect(preview().props('snapshot').clips.map(clip => clip.id)).toEqual(['a1', 'b1'])
+})
+
 it('自动使用唯一预览，不保留原生节点和模式切换入口', async () => {
   await open()
   expect(preview().props('snapshot').clips).toHaveLength(2)
@@ -95,6 +128,28 @@ it('暂停修改字幕可保存，播放锁内容，Space只控制WebAV', async 
   expect(page!.get('.subtitle-content').attributes('disabled')).toBeUndefined()
   await page!.get('.save-button').trigger('click'); await flushPromises()
   expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot.subtitles![0]!.text).toBe('唯一预览的字幕')
+})
+
+it('画面位置草稿不写工程，松手一次历史，撤销重做和保存恢复保留字幕位置', async () => {
+  await open(); await action('添加字幕')
+  const id = preview().props('snapshot').subtitles![0]!.id
+  const position = { x: .2, y: .3 }
+  preview().vm.$emit('select-subtitle', id)
+  preview().vm.$emit('subtitle-position-draft', { id, position }); await page!.vm.$nextTick()
+  expect(preview().props('subtitles')![0]!.position).toEqual(position)
+  expect(preview().props('snapshot').subtitles![0]!.position).toBeUndefined()
+  preview().vm.$emit('subtitle-position-draft', null)
+  preview().vm.$emit('move-subtitle', id, position); await flushPromises()
+  expect(preview().props('snapshot').subtitles![0]!.position).toEqual(position)
+  await action('撤销编辑'); expect(preview().props('snapshot').subtitles![0]!.position).toBeUndefined()
+  await action('重做编辑'); expect(preview().props('snapshot').subtitles![0]!.position).toEqual(position)
+  await page!.get('.save-button').trigger('click'); await flushPromises()
+  const calls = vi.mocked(saveEditorProject).mock.calls
+  const saved = calls[calls.length - 1]![0].snapshot
+  expect(saved.subtitles![0]!.position).toEqual(position)
+  vi.mocked(getEditorProject).mockResolvedValueOnce({ ...project(), id: 'q', snapshot: saved })
+  routing.route!.params = { projectId: 'q' }; await flushPromises()
+  expect(preview().props('snapshot').subtitles![0]!.position).toEqual(position)
 })
 
 it('切换工程清空历史，不把前一个工程的字幕恢复到新工程', async () => {

@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowR
 import { useRouter, useRoute } from 'vue-router'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import { getAssetFileUrl, uploadEditorVideo, uploadEditorAudio, type AssetSummary } from '@/shared/api/assets'
-import { getEditorProject, getEditorProjectList, getSnapshotAssets, getSnapshotAudioClips, audioClipSchema, audioClipEnd, hasAudioOverlap, subtitleSchema, type Subtitle, type EditorProject, type ProjectSnapshot, type ProjectAsset, type AudioClip } from '@/shared/api/editorProjects'
+import { getEditorProject, getEditorProjectList, getSnapshotAssets, getSnapshotAudioClips, audioClipSchema, audioClipEnd, hasAudioOverlap, subtitleSchema, type Subtitle, type SubtitlePosition, type EditorProject, type ProjectSnapshot, type ProjectAsset, type AudioClip } from '@/shared/api/editorProjects'
 import { readAssetDuration, readAssetMetadata } from './assetMetadata'
 import { isValidTrimRange, type SubtitleInput, type ProjectTrimResult, type ProjectSubtitleResult, type ProjectCreationSnapshot } from '@/shared/api/editorAgent'
 import { useEditorAgent } from './useEditorAgent'
@@ -46,6 +46,7 @@ const previewAspectRatio = ref(16 / 9)
 const assetPreview = shallowRef<{ asset: ProjectAsset; playhead: number } | null>(null)
 // 对象选择只控制属性面板，不属于作品内容，也不额外制造一条撤销。
 const selectedSubtitleId = ref<string | null>(null)
+const subtitlePositionDraft = ref<{ id: string; position: SubtitlePosition } | null>(null)
 const subtitleError = ref('')
 const selectedAudioId = ref<string | null>(null)
 const timelineZoom = ref(0)
@@ -205,7 +206,7 @@ async function uploadVideo(event: Event) {
   const input = event.currentTarget as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || isUploading.value || isSaving.value || isLoading.value || isTimelineInteracting.value ||
+  if (!file || isSaving.value || isLoading.value || isTimelineInteracting.value ||
     (initialAssetId.value && !videoError.value)) return
   if (editorState.value.assets.length >= 10) { projectError.value = '当前项目最多加入10份视频素材'; return }
   if (editorState.value.clips.length >= 200) { projectError.value = '当前时间线最多200个片段'; return }
@@ -660,14 +661,11 @@ const subtitleDrag = reactive(useSubtitleDrag({
   },
 }))
 // 草稿供轨道、属性和预览共用；正式工程在松手前保持不变。
-const displayedSubtitles = computed(() => editorState.value.subtitles.map(t =>
-  t.id === subtitleDrag.draft?.id ? { ...t, start: subtitleDrag.draft.start, end: subtitleDrag.draft.end } : t,
-))
-const displayedSubtitle = computed(() => {
-  const subtitle = selectedSubtitle.value
-  const draft = subtitleDrag.draft
-  return subtitle && draft?.id === subtitle.id ? { ...subtitle, start: draft.start, end: draft.end } : subtitle
-})
+const displayedSubtitles = computed(() => editorState.value.subtitles.map(t => ({ ...t,
+  ...(t.id === subtitleDrag.draft?.id ? { start: subtitleDrag.draft.start, end: subtitleDrag.draft.end } : {}),
+  ...(t.id === subtitlePositionDraft.value?.id ? { position: subtitlePositionDraft.value.position } : {}),
+})))
+const displayedSubtitle = computed(() => displayedSubtitles.value.find(t => t.id === selectedSubtitleId.value) ?? null)
 const audioDrag = reactive(useAudioDrag({
   canStart: (): boolean => !isLoading.value && !isTimelineInteracting.value,
   getTimeline: () => timelineElement.value,
@@ -690,12 +688,12 @@ const displayedAudio = computed(() => displayedAudioClips.value.find(a => a.id =
 
 // 准备和播放锁定内容，失败不锁编辑：用户仍可修正/删除素材并保存工程。
 const isEditingBusy = computed(() => !!exportSnapshot.value || assetPickerOpen.value || !!trimDrag.value ||
-  clipReorder.isPending || subtitleDrag.isPending || audioDrag.isPending || isUploading.value || isAddingAsset.value)
+  clipReorder.isPending || subtitleDrag.isPending || !!subtitlePositionDraft.value || audioDrag.isPending || isUploading.value || isAddingAsset.value)
 const isContentBusy = computed(() => isEditingBusy.value || scrubTime.value !== null ||
   (canvasPreviewStatus.value.preparing && canvasPreview.value?.kind !== 'trim') || canvasPreviewStatus.value.playing)
 const layout = reactive(useEditorLayout(() => !isContentBusy.value))
 const isTimelineInteracting = computed(() => isContentBusy.value || layout.isResizing)
-const canSaveProject = computed(() => !isUploading.value && !isLoading.value && !isTimelineInteracting.value &&
+const canSaveProject = computed(() => !isLoading.value && !isTimelineInteracting.value &&
   (!assetId.value || isMediaReady.value))
 const canTogglePlayback = computed(() => !assetPreview.value && canvasPreviewStatus.value.ready &&
   !canvasPreviewStatus.value.seeking && !isEditingBusy.value && scrubTime.value === null && !layout.isResizing)
@@ -1235,6 +1233,17 @@ function selectSubtitle(subtitle: Subtitle) {
   subtitleError.value = ''
 }
 
+function beginSubtitlePosition(id: string) {
+  const focused = document.activeElement
+  if (focused instanceof HTMLInputElement || focused instanceof HTMLTextAreaElement) focused.blur()
+  selectSubtitle(editorState.value.subtitles.find(t => t.id === id)!)
+}
+function commitSubtitlePosition(id: string, position: SubtitlePosition) {
+  const next = copyEditorState(editorState.value)
+  next.subtitles = next.subtitles.map(t => t.id === id ? { ...t, position: { ...position } } : t)
+  commitEditorChange(next) // 松手才提交一次；沿用原保存、版本和撤销/重做。
+}
+
 function handleSubtitleClick(subtitle: Subtitle) {
   if (!subtitleDrag.consumeClick()) selectSubtitle(subtitle)
 }
@@ -1447,9 +1456,7 @@ function moveClipTo(clipId: string, targetIndex: number) {
   }
 
   const nextState = copyEditorState(editorState.value)
-  const clip = nextState.clips[index]
-
-  if (!clip) return
+  const clip = nextState.clips[index]! // 上面已验证索引，复制快照不会改变片段数量。
 
   nextState.clips.splice(index, 1)
   nextState.clips.splice(targetIndex, 0, clip)
@@ -1515,20 +1522,14 @@ function resetTrim() {
 }
 
 function startTrimDrag(event: PointerEvent, edge: 'start' | 'end') {
-  const handle = event.currentTarget//获取当前的button，会区分左还是右
+  const handle = event.currentTarget as HTMLElement
   const width = timelineElement.value?.getBoundingClientRect().width ?? 0
   // 只接受主指针的左键；第二根手指不能接管正在进行的拖动。
   if (!isMediaReady.value || isTimelineInteracting.value ||
-    event.button !== 0 || !event.isPrimary || width <= 0 ||
-    !(handle instanceof HTMLElement)) return
+    event.button !== 0 || !event.isPrimary || width <= 0) return
 
-  try {
-    // 指针捕获：即使鼠标移出手柄，后续move/up仍交给这个手柄处理。
-    handle.setPointerCapture(event.pointerId)
-  } catch {
-    trimError.value = '未能开始拖动，请重新按住手柄'
-    return
-  }
+  // 指针捕获：即使鼠标移出手柄，后续move/up仍交给这个手柄处理。
+  handle.setPointerCapture(event.pointerId)
 
   assetPreview.value = null
   stopRangePreview()
@@ -2030,6 +2031,9 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
           <LazyProjectPreview v-if="canvasPreview" v-show="!assetPreview" :key="canvasPreview.number" ref="canvasPreviewPlayer"
             :snapshot="canvasPreview.snapshot" :start="canvasPreview.start" :autoplay="canvasPreview.autoplay" :resources="previewResources"
             :subtitles="canvasPreview.kind === 'project' ? displayedSubtitles : canvasPreview.snapshot.subtitles"
+            :editable-subtitles="canvasPreview.kind === 'project' ? displayedSubtitles : []"
+            :selected-subtitle-id="selectedSubtitleId" :subtitle-editing-disabled="isLoading || isTimelineInteracting || !!assetPreview"
+            @select-subtitle="beginSubtitlePosition" @subtitle-position-draft="subtitlePositionDraft = $event" @move-subtitle="commitSubtitlePosition"
             :silent-preparing="holdingPreviewFrame"
             @time="handlePreviewTime" @status="handlePreviewStatus" @retry="showProjectPreview()"
             @finish-range="stopRangePreview" :temporary="canvasPreview.kind === 'selection' || canvasPreview.kind === 'agent'" @stop-range="stopRangePreview" />
@@ -2213,17 +2217,10 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             :value="timelineZoom" :disabled="isTimelineInteracting" @input="zoomTimeline" /><span>＋</span>
         </div>
       </div>
-      <!-- 切源加载期间依旧可以停止；错误不能被 isMediaReady 条件隐藏。 -->
-      <div v-if="trimError || clipReorder.error" class="timeline-feedback">
-        <p v-if="trimError" class="trim-error">{{ trimError }}</p>
-        <p v-if="clipReorder.error" class="trim-error">{{ clipReorder.error }}</p>
+      <!-- 只保留真实操作错误；拖动时不插入提示行，避免时间刻度上下跳。 -->
+      <div v-if="trimError" class="timeline-feedback">
+        <p class="trim-error">{{ trimError }}</p>
       </div>
-      <div v-if="isPreviewing && previewSource === 'agent'" class="timeline-feedback">
-        正在预览 AI 建议区间，正式裁剪范围未改变。
-      </div>
-      <div v-if="trimDrag" class="timeline-feedback">正在预览调整，松手确认，按 Esc 取消。</div>
-      <div v-if="subtitleDrag.draft" class="timeline-feedback">正在调整字幕时间<span v-if="subtitleDrag.snapTime !== null"> · 已对齐 {{ subtitleDrag.snapTime.toFixed(2) }} 秒</span>，松手确认，按 Esc 取消。</div>
-      <div v-if="audioDrag.draft" class="timeline-feedback">正在调整音频，松手确认，按 Esc 取消。</div>
       <div v-if="projectDuration > 0 && !isLoading" ref="timelineScroll" class="timeline-scroll">
       <div
         ref="timelineElement"
@@ -2829,9 +2826,6 @@ textarea:focus-visible {
   visibility: visible;
 }
 .timeline-feedback {
-  display: flex;
-  align-items: center;
-  gap: 12px;
   color: #8c9aaa;
   font-size: 10px;
   padding: 5px 0;

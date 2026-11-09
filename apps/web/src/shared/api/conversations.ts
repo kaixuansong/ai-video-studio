@@ -54,6 +54,7 @@ export type ConversationTask = {
 }
 // 用户的一次提交
 export type ConversationTurn = AgentResultFields & ReferenceImageFields & {
+  isImageReply?: boolean // 参考图回复使用简短回执展示，不是新的创作运行。
   run?: CreationRun | null
   id: string
   firstFrameAssetId?: string | null

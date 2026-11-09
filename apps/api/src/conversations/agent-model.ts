@@ -13,6 +13,7 @@ export async function requestAgentModel(
   onTextDelta?: (text: string) => void,
   // 按当前页面能力提供工具。编辑器不能看到创建页的付费生成工具。
   toolDefinitions: readonly AgentToolDefinition[] = AGENT_TOOLS,
+  maxOutputTokens?: number,
 ): Promise<{ content: string; call: AgentToolCall | null }> {
   if (JSON.stringify(messages).length > 100_000) throw new BadGatewayException('模型上下文过长，请开启新对话');
   let response: Response;
@@ -26,6 +27,7 @@ export async function requestAgentModel(
         // 结果总结阶段禁止继续请求工具，避免自动追加付费任务。
         tool_choice: allowTools ? 'auto' : 'none',
         thinking: { type: 'disabled' },
+        ...(maxOutputTokens !== undefined ? { max_tokens: maxOutputTokens } : {}),
       }),
       // 与浏览器的连接分离；关闭页面不会撤销后端已经获准的提交。
       signal: AbortSignal.timeout(120_000),

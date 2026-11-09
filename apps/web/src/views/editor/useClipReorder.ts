@@ -1,6 +1,6 @@
 // 为什么单独建这个文件？因为它只负责“鼠标怎么拖、目标在哪、什么时候结束”，
 // 不负责修改正式片段或维护撤销。这样不会把第二套指针监听全部塞进页面。
-import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { computed, onBeforeUnmount, shallowRef } from 'vue'
 import type { ProjectClip } from './projectTimeline'
 
 type Options = {
@@ -32,7 +32,6 @@ type ReorderDrag = {
 
 export function useClipReorder(options: Options) {
   const drag = shallowRef<ReorderDrag | null>(null)
-  const error = ref('')
 
   // 包括“已经按下，但还没超过拖动阈值”的阶段。
   const isPending = computed(() => drag.value !== null)
@@ -53,15 +52,12 @@ export function useClipReorder(options: Options) {
     )
 
     const next = remaining[item.targetIndex]
-    const last = remaining[remaining.length - 1]
-    const duration = item.axisDuration
-
-    if (!last || duration <= 0) return null
+    const last = remaining[remaining.length - 1]!
 
     // 插到下一片段前；没有下一片段，就插到最后。
     const position = next ? next.projectStart : last.projectEnd
 
-    return position / duration * 100
+    return position / item.axisDuration * 100
   })
 
   function start(event: PointerEvent, clipId: string) {
@@ -69,8 +65,7 @@ export function useClipReorder(options: Options) {
       drag.value ||
       !options.canStart() ||
       event.button !== 0 ||
-      !event.isPrimary ||
-      !(event.currentTarget instanceof HTMLElement)
+      !event.isPrimary
     ) {
       return
     }
@@ -80,19 +75,13 @@ export function useClipReorder(options: Options) {
 
     const layout = options.getClips().map(clip => ({ ...clip }))
     const fromIndex = layout.findIndex(clip => clip.id === clipId)
+    const axisDuration = options.getDuration()
 
-    if (width <= 0 || layout.length < 2 || fromIndex < 0) return
+    if (width <= 0 || axisDuration <= 0 || layout.length < 2 || fromIndex < 0) return
 
-    const element = event.currentTarget
-    error.value = ''
-
-    try {
-      // 鼠标移出片段后，仍能继续接收这个指针的事件。
-      element.setPointerCapture(event.pointerId)
-    } catch {
-      error.value = '未能开始排序，请重新按住片段'
-      return
-    }
+    const element = event.currentTarget as HTMLElement
+    // 来自片段的pointerdown事件，和其他拖动入口一样直接捕获当前指针。
+    element.setPointerCapture(event.pointerId)
 
     // 先选中并暂停，再进入排序状态。
     options.prepare(clipId)
@@ -103,7 +92,7 @@ export function useClipReorder(options: Options) {
       element,
       startX: event.clientX,
       width,
-      axisDuration: options.getDuration(),
+      axisDuration,
       revision: options.getRevision(),
       fromIndex,
       targetIndex: fromIndex,
@@ -185,8 +174,7 @@ export function useClipReorder(options: Options) {
 
     if (
       item?.active &&
-      item.targetIndex !== item.fromIndex &&
-      options.getRevision() === item.revision
+      item.targetIndex !== item.fromIndex
     ) {
       options.commit(item.clipId, item.targetIndex)
     }
@@ -207,7 +195,6 @@ export function useClipReorder(options: Options) {
 
   function cancel() {
     const item = drag.value
-    error.value = ''
 
     // 先清状态和监听，再释放捕获。
     // 否则释放时产生的lostpointercapture可能重复处理。
@@ -242,6 +229,5 @@ export function useClipReorder(options: Options) {
     isPending,
     draggedClipId,
     markerPercent,
-    error,
   }
 }

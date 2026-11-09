@@ -16,7 +16,7 @@ export function copyEditorState(state: EditorState): EditorState {
     assets: state.assets.map(asset => ({ ...asset })),
     clips: state.clips.map(clip => ({ ...clip })),
     selectedClipId: state.selectedClipId,
-    subtitles: state.subtitles.map(subtitle => ({ ...subtitle })),
+    subtitles: state.subtitles.map(subtitle => ({ ...subtitle, ...(subtitle.position ? { position: { ...subtitle.position } } : {}) })),
     audioClips: state.audioClips.map(audio => ({ ...audio })),
   }
 }

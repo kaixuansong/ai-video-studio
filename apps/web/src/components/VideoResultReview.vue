@@ -7,10 +7,15 @@ defineProps<{ review: VideoResultReview }>()
   <section class="video-result-review">
     <strong>{{ review.state === 'processing' ? '正在核对生成画面' : review.state === 'completed' ? '已读取实际视频 · 核对依据' : review.state === 'failed' ? '画面核对未完成' : '本次未核对画面' }}</strong>
     <p v-if="review.state === 'processing'">正在读取本次生成的视频，不会自动再次生成。</p>
+    <p v-else-if="review.state === 'skipped'">尚未核对实际画面，请预览确认效果。</p>
+    <p v-else-if="review.state === 'failed'">暂时无法核对画面，请预览确认效果。</p>
     <details v-if="review.content"><summary>查看实际观察</summary><p>{{ review.content }}</p></details>
-    <p v-if="review.error">{{ review.error }}</p>
-    <p v-if="review.reason">{{ review.reason }}</p>
-    <small>视频生成状态与画面核对独立。观察和符合性判断均可能有误，请结合视频确认；不会自动重新生成。</small>
+    <details v-if="review.error || review.reason">
+      <summary>查看核对详情</summary>
+      <p v-if="review.error">{{ review.error }}</p>
+      <p v-if="review.reason">{{ review.reason }}</p>
+    </details>
+    <small v-if="review.state === 'completed'">画面判断仅供参考，请结合预览确认。</small>
   </section>
 </template>
 

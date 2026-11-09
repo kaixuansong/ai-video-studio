@@ -111,6 +111,14 @@ describe('独立编辑项目', () => {
     expect(parseProjectInput({ ...input(), snapshot: { ...input().snapshot, backgroundAudio: music() } }).snapshot.backgroundAudio).toEqual(music());
   });
   const subtitle = () => ({ id: 's1', text: '你好', start: 0, end: 3, fontSize: 36, color: '#ffffff' });
+  it('保存字幕归一化位置，旧字幕保持兼容，拒绝无效位置', () => {
+    const body = { ...input(), snapshot: { ...input().snapshot, subtitles: [{ ...subtitle(), position: { x: .2, y: .3 } }] } };
+    expect(parseProjectInput(body).snapshot.subtitles![0]!.position).toEqual({ x: .2, y: .3 });
+    for (const position of [{ x: -1, y: 0 }, { x: 0, y: 1.1 }, { x: Infinity, y: 0 }]) {
+      expect(() => parseProjectInput({ ...body, snapshot: { ...body.snapshot, subtitles: [{ ...subtitle(), position }] } })).toThrow('无效');
+    }
+    expect(parseProjectInput({ ...body, snapshot: { ...body.snapshot, subtitles: [subtitle()] } }).snapshot.subtitles![0]).not.toHaveProperty('position');
+  });
   it('原项目JSON接口保存并返回字幕，无需新增表或媒体处理任务', async () => {
     const body = { ...input(), snapshot: { ...input().snapshot, subtitles: [subtitle()] } };
     await service.create(body);

@@ -17,6 +17,7 @@ import {
 
 
 export type ConversationMessage = ReferenceImageFields & {
+  isImageReply?: boolean
   run?: CreationRun | null
   turnId: string
   taskId: string | null
@@ -89,6 +90,7 @@ export const useCreationHistoryStore = defineStore(
 
         return {
           turnId: turn.id,
+          isImageReply: turn.isImageReply ?? false,
           run: turn.run ?? null,
           taskId: latestTask?.id || null,
           content: turn.prompt,

@@ -4,8 +4,11 @@ import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
-import type { AgentChatMessage, AgentToolCall } from '../conversations/agent-tools.js';
+import type { AgentChatMessage, AgentToolCall, AgentToolRecord } from '../conversations/agent-tools.js';
+import { parseSearchKeywords, rankVideoSources, type SearchableVideo, type VideoSearch, type SourceVideoContext } from '../conversations/video-search.js';
 
+// 修改读图指令、抽帧策略或转写规则时递增，避免复用旧读取策略的结果。
+const OBSERVATION_VERSION = 1;
 export type VideoObservation = {
   state: 'processing' | 'completed' | 'failed';
   call: AgentToolCall;
@@ -15,6 +18,10 @@ export type VideoObservation = {
   assetId?: string;
   content?: string;
   error?: string;
+  model?: string;
+  observationVersion?: number;
+  observedAt?: string;
+  reusedFromTurnId?: string;
 };
 export type ImageObservation = Omit<VideoObservation, 'taskId' | 'mode' | 'assetId'> & { assetId: string };
 export function readImageObservation(record: unknown): ImageObservation | null {
@@ -39,13 +46,19 @@ export class VideoUnderstandingService {
   private readonly running = new Set<string>();
 
   // 图片来源只接受已经保存在本轮的参考图，不让模型提交任意URL或资产ID。
-  async executeImageTool(conversationId: string, turnId: string, previous: unknown, call: AgentToolCall, assetId: string | null) {
+  async executeImageTool(conversationId: string, turnId: string, previous: unknown, call: AgentToolCall, assetId: string | null,
+    beforeRead?: () => Promise<void>) {
     const args = JSON.parse(call.function.arguments);
     if (call.type !== 'function' || !call.id.trim() || call.id.length > 200 || call.function.name !== 'understand_image' ||
         !args || Object.keys(args).join(',') !== 'question' || typeof args.question !== 'string' ||
         !args.question.trim() || args.question.length > 500 || !assetId) throw new BadRequestException('图片理解工具参数或当前参考图无效');
     if (readImageObservation(previous)) throw new ConflictException('本轮图片已读取过，不会自动重试');
+    const asset = await this.prisma.asset.findUnique({ where: { id: assetId } });
+    if (!asset || asset.type !== 'image') throw new NotFoundException('当前参考图片不存在');
     const observation: ImageObservation = { state: 'processing', call, assetId, question: args.question.trim() };
+    const cached = await this.findReusableObservation(conversationId, turnId, assetId, 'image', 'describe', observation.question);
+    // 只有真正需要重新读媒体时才预留理解调用；命中仍写本轮独立的工具回执。
+    if (!cached) await beforeRead?.();
     const record = { ...(previous && typeof previous === 'object' ? previous : {}), imageObservation: observation };
     const claimed = await this.prisma.creationTurn.updateMany({
       where: { id: turnId, conversationId, agentDecision: { equals: previous == null ? Prisma.DbNull : previous as Prisma.InputJsonValue } },
@@ -53,10 +66,8 @@ export class VideoUnderstandingService {
     });
     if (!claimed.count) throw new ConflictException('本轮状态已变化，请读取最新回复');
     try {
-      const asset = await this.prisma.asset.findUnique({ where: { id: assetId } });
-      if (!asset || asset.type !== 'image') throw new NotFoundException('当前参考图片不存在');
-      const result = await this.analyzeMedia(asset, { mode: 'describe', question: observation.question }, 'image');
-      observation.state = 'completed'; observation.content = result.content;
+      const result = cached ?? await this.analyzeMedia(asset, { mode: 'describe', question: observation.question }, 'image');
+      Object.assign(observation, result, { state: 'completed' });
     } catch (reason) {
       observation.state = 'failed'; observation.error = reason instanceof Error ? reason.message : '图片理解失败';
     }
@@ -78,8 +89,67 @@ export class VideoUnderstandingService {
     return tasks.map(task => ({ taskId: task.id, sourceTurnId: task.turnId, assetId: task.asset!.id, name: task.asset!.name }));
   }
 
+  async findVideos(conversationId: string, call: AgentToolCall): Promise<VideoSearch> {
+    const keywords = parseSearchKeywords(call);
+    const videos = await this.loadSearchableVideos(conversationId);
+    return { call, keywords, totalVideos: videos.length, observedVideos: videos.filter(video => video.observations.length).length,
+      matches: rankVideoSources(videos, keywords) };
+  }
+
+  async getSourceVideoContext(conversationId: string, taskId: string): Promise<SourceVideoContext> {
+    const [video] = await this.loadSearchableVideos(conversationId, taskId);
+    if (!video) return { taskId, source: null, observations: [] };
+    return { taskId, source: { sourceTurnId: video.sourceTurnId, assetId: video.assetId, name: video.name },
+      observations: video.observations.slice(0, 2) };
+  }
+
+  private async loadSearchableVideos(conversationId: string, taskId?: string): Promise<SearchableVideo[]> {
+    // 搜索覆盖本对话成功视频，不受给规划模型预览的前20条身份列表限制。
+    const tasks = await this.prisma.generationTask.findMany({
+      where: { turn: { conversationId }, status: 'succeeded', kind: 'video', asset: { type: 'video' }, ...(taskId ? { id: taskId } : {}) },
+      orderBy: { createdAt: 'desc' }, select: { id: true, turnId: true, asset: { select: { id: true, name: true } } },
+    });
+    if (!tasks.length) return [];
+    const turns = await this.prisma.creationTurn.findMany({
+      where: { conversationId, OR: [
+        { agentDecision: { path: '$.videoObservation.state', equals: 'completed' } },
+        { agentDecision: { path: '$.terminalFeedback.review.state', equals: 'completed' } },
+      ] },
+      orderBy: { createdAt: 'desc' }, select: { id: true, agentDecision: true },
+    });
+    const observations = new Map<string, SearchableVideo['observations']>();
+    const seen = new Set<string>();
+    const taskAssets = new Map(tasks.map(task => [task.id, task.asset!.id]));
+    for (const turn of turns) {
+      const observation = readVideoObservation(turn.agentDecision);
+      const review = (turn.agentDecision as AgentToolRecord | null)?.terminalFeedback?.review;
+      const candidates: (SearchableVideo['observations'][number] & { assetId: string })[] = [];
+      // OR查询可能只命中其中一种记录，分别检查成功状态，再建立资产关联。
+      if (observation?.state === 'completed' && observation.assetId) candidates.push({
+        assetId: observation.assetId, turnId: observation.reusedFromTurnId ?? turn.id,
+        mode: observation.mode, content: observation.content!,
+        ...(observation.question ? { question: observation.question } : {}),
+        ...(observation.observedAt ? { observedAt: observation.observedAt } : {}),
+      });
+      if (review?.state === 'completed' && review.assetId && taskAssets.get(review.taskId) === review.assetId) candidates.push({
+        assetId: review.assetId, turnId: turn.id, mode: 'describe', content: review.content!, source: 'result_review',
+        ...(review.question ? { question: review.question } : {}),
+      });
+      for (const { assetId, ...entry } of candidates) {
+        const key = `${assetId}:${entry.turnId}:${entry.source ?? 'observation'}`;
+        if (seen.has(key)) continue; // 复用回执不作为多份独立观察给素材加权。
+        seen.add(key);
+        const entries = observations.get(assetId) ?? [];
+        entries.push(entry);
+        observations.set(assetId, entries);
+      }
+    }
+    return tasks.map(task => ({ taskId: task.id, sourceTurnId: task.turnId!,
+      assetId: task.asset!.id, name: task.asset!.name, observations: observations.get(task.asset!.id) ?? [] }));
+  }
+
   async executeTool(conversationId: string, turnId: string, previous: unknown, call: AgentToolCall,
-    sources: { taskId: string }[], selectedTaskId?: string) {
+    sources: { taskId: string }[], selectedTaskId?: string, beforeRead?: () => Promise<void>) {
     // 原生工具参数在执行入口校验一次；读取范围由本对话的实际成功资产限定。
     let args: { taskId: string; mode: 'describe' | 'transcribe'; question: string };
     try {
@@ -94,7 +164,10 @@ export class VideoUnderstandingService {
       throw new BadRequestException('只能理解本对话中符合当前来源选择的成功视频');
     }
     if (readVideoObservation(previous)) throw new ConflictException('本轮视频理解已请求过，不会自动重试');
-    const observation: VideoObservation = { state: 'processing', call, ...args };
+    const asset = await this.loadVideoAsset(args.taskId);
+    const observation: VideoObservation = { state: 'processing', call, ...args, question: args.question.trim(), assetId: asset.id };
+    const cached = await this.findReusableObservation(conversationId, turnId, asset.id, 'video', args.mode, observation.question);
+    if (!cached) await beforeRead?.();
     const record = { ...(previous && typeof previous === 'object' ? previous : {}), videoObservation: observation };
     // 先保存占用再请求。断流或进程中断后，重读历史也不能再花一次视频理解费用。
     const claimed = await this.prisma.creationTurn.updateMany({
@@ -103,8 +176,8 @@ export class VideoUnderstandingService {
     });
     if (!claimed.count) throw new ConflictException('本轮状态已变化，请读取最新回复');
     try {
-      const result = await this.analyze(args.taskId, args);
-      observation.state = 'completed'; observation.assetId = result.assetId; observation.content = result.content;
+      const result = cached ?? await this.analyzeMedia(asset, { mode: args.mode, question: observation.question });
+      Object.assign(observation, result, { state: 'completed' });
     } catch (reason) {
       observation.state = 'failed'; observation.error = reason instanceof Error ? reason.message : '视频理解失败';
     }
@@ -117,11 +190,36 @@ export class VideoUnderstandingService {
   }
 
   async analyze(taskId: string, { mode, question }: { mode: 'describe' | 'transcribe'; question: string }) {
+    const asset = await this.loadVideoAsset(taskId);
+    return { taskId, ...await this.analyzeMedia(asset, { mode, question }) };
+  }
+
+  private async loadVideoAsset(taskId: string) {
     const task = await this.prisma.generationTask.findUnique({ where: { id: taskId }, include: { asset: true } });
     if (!task || task.status !== 'succeeded' || task.kind !== 'video' || task.asset?.type !== 'video') {
       throw new NotFoundException('这条任务还没有可分析的成功视频资产');
     }
-    return { taskId, ...await this.analyzeMedia(task.asset, { mode, question }) };
+    return task.asset;
+  }
+
+  private async findReusableObservation(conversationId: string, turnId: string, assetId: string,
+    kind: 'image' | 'video', mode: 'describe' | 'transcribe', question: string) {
+    const model = this.config.get<string>('ARK_VIDEO_UNDERSTANDING_MODEL');
+    if (!model) return null;
+    const field = kind === 'image' ? 'imageObservation' : 'videoObservation';
+    const key = { state: 'completed', assetId, question, model, observationVersion: OBSERVATION_VERSION,
+      ...(kind === 'video' ? { mode } : {}) };
+    const saved = await this.prisma.creationTurn.findFirst({
+      where: { conversationId, id: { not: turnId }, AND: Object.entries(key).map(([name, value]) => ({
+        agentDecision: { path: `$.${field}.${name}`, equals: value },
+      })) },
+      orderBy: { createdAt: 'desc' }, select: { id: true, agentDecision: true },
+    });
+    if (!saved) return null;
+    const observation = (kind === 'image' ? readImageObservation(saved.agentDecision) : readVideoObservation(saved.agentDecision))!;
+    // 只复制观察内容和来源，不复制旧call/taskId；新请求必须匹配自己的tool_call_id。
+    return { content: observation.content!, model, observationVersion: OBSERVATION_VERSION,
+      observedAt: observation.observedAt!, reusedFromTurnId: observation.reusedFromTurnId ?? saved.id };
   }
 
   // 编辑器上传素材没有生成任务；以已经过编辑上下文归属校验的assetId读取真实媒体。
@@ -186,7 +284,8 @@ export class VideoUnderstandingService {
       if (choice?.finish_reason !== 'stop' || typeof content !== 'string' || !content.trim() || content.length > 8000) {
         throw new BadGatewayException(`${label}理解没有返回完整有效的正文；本次不会自动重试`);
       }
-      return { assetId: asset.id, model, mode, question: question.trim(), content: content.trim() };
+      return { assetId: asset.id, model, mode, question: question.trim(), content: content.trim(),
+        observationVersion: OBSERVATION_VERSION, observedAt: new Date().toISOString() };
     } finally {
       this.running.delete(asset.id);
     }

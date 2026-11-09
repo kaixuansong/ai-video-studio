@@ -69,38 +69,38 @@
                 :result-review="message.resultReview"
                 :image-observation="message.imageObservation"
                 :draft="message.runTextDraft" :stream-error="message.runStreamError" :image-prompt="message.imagePrompt"
+                @reference-video="referenceSearchVideo(message, $event)"
                 @stop="refreshAutonomousRun(message, 'stop')" @refresh="refreshAutonomousRun(message)"
                 @confirm-image="refreshAutonomousRun(message, { confirmImageAssetId: $event })" @modify-image="reviseAutonomousImage(message)" @reply-image="replyToReferenceImage(message)" />
-              <CreationProgressCard v-else-if="message.mode === 'agent'" :message="message" />
+              <CreationProgressCard v-else-if="message.mode === 'agent' && !message.isImageReply" :message="message" />
               <!-- 规划与视频结果分别展示；有视频后也保留规划记录。 -->
-              <div v-if="message.mode === 'agent' && !message.run" class="agent-plan">
-                <div class="agent-plan-title">Agent 规划沟通</div>
+              <div v-if="message.mode === 'agent' && !message.run" class="agent-plan" :class="{ 'image-reply': message.isImageReply }">
+                <div class="agent-plan-title">{{ message.isImageReply ? '参考图回复' : 'Agent 规划沟通' }}</div>
                 <ImageObservation v-if="message.imageObservation" :observation="message.imageObservation" />
 
                 <p v-if="message.isReplying" class="agent-note">
                   {{
-                    message.replyDraft
+                    message.isImageReply
+                      ? "正在处理参考图回复……"
+                      : message.replyDraft
                       ? "正在接收方案草稿，完成校验后才开放操作……"
                       : "正在理解需求并整理方案……"
                   }}
                 </p>
 
                 <!-- delta只更新草稿；收到done后用正式结果替换，不重复追加全文。 -->
-                <div
+                <MarkdownText
                   v-if="message.assistantContent !== null || message.replyDraft"
                   class="agent-reply-content"
                   :class="{ 'is-streaming': message.isReplying }"
-                >
-                  {{ message.assistantContent ?? message.replyDraft }}
-                </div>
+                  :content="message.assistantContent ?? message.replyDraft"
+                />
 
                 <!-- 工具终态说明与原创作方案分开；说明失败不影响已生成的视频。 -->
                 <p v-if="message.isSummarizingResult" class="agent-note">
                   Agent 正在交付结果，必要时核对本次视频画面……
                 </p>
-                <div v-if="message.resultSummary" class="agent-reply-content">
-                  {{ message.resultSummary }}
-                </div>
+                <MarkdownText v-if="message.resultSummary && (!message.resultReview || message.resultReview.state === 'completed')" class="agent-reply-content" :content="message.resultSummary" />
                 <VideoResultReview v-if="message.resultReview" :review="message.resultReview" />
                 <p v-if="message.resultSummaryError" class="agent-error">
                   {{ message.resultSummaryError }}
@@ -187,7 +187,7 @@
                 </button>
 
                 <p
-                  v-if="message.assistantContent !== null"
+                  v-if="message.assistantContent !== null && !message.isImageReply"
                   class="agent-note agent-followup-hint"
                 >
                   {{
@@ -406,9 +406,10 @@ import CreationProgressCard from '@/components/CreationProgressCard.vue';
 import AutonomousRunCard from '@/components/AutonomousRunCard.vue';
 import VideoResultReview from '@/components/VideoResultReview.vue';
 import ImageObservation from '@/components/ImageObservation.vue';
+import MarkdownText from '@/components/MarkdownText.vue';
 import type { ImageObservation as ImageObservationData } from '@/shared/api/imageObservation';
 import type { VideoResultReview as ResultReview } from '@/shared/api/videoResultReview';
-import { requestCreationRun, observeCreationRunText, type CreationRun, type CreationRunAction, type RunTextDraft } from '@/shared/api/creationRuns';
+import { requestCreationRun, observeCreationRunText, type CreationRun, type CreationRunAction, type RunTextDraft, type VideoSearchMatch } from '@/shared/api/creationRuns';
 import { uploadCreationImage, getAssetFileUrl } from '@/shared/api/assets';
 import { useCreationDraftStore } from '@/stores/creationDraft';
 import { useRouter, useRoute, onBeforeRouteUpdate } from 'vue-router';
@@ -1002,14 +1003,31 @@ async function handleReferenceImage(message: userMessage, method: 'GET' | 'POST'
 
 function continueFromVideo(message: userMessage) {
   if (isPageBusy.value || message.status !== 'succeeded' || !message.taskId) return
+  const index = userMessages.value.indexOf(message)
+  selectVideoReference(message, message.taskId, `第 ${index + 1} 轮 · ${message.content.slice(0, 28)}`)
+}
+
+function referenceSearchVideo(message: userMessage, match: VideoSearchMatch) {
+  if (isPageBusy.value) return
+  const source = userMessages.value.find(item => item.turnId === match.sourceTurnId)
+  if (!source) {
+    message.runError = '来源已不在当前对话，请重新查找素材。'
+    return
+  }
+  message.runError = ''
+  // 同一轮可能重生成过：引用命中的taskId，不能悄悄换成该轮最后一个任务。
+  selectVideoReference(source, match.taskId, match.name)
+}
+
+// 视频结果卡与搜索候选共用选择逻辑；这里只准备输入，不发送请求。
+function selectVideoReference(source: userMessage, taskId: string, label: string) {
   imageRevisionDraft.value = null
   imageReplyDismissed.value = true
-  const index = userMessages.value.indexOf(message)
-  videoReferenceDraft.value = { taskId: message.taskId, label: `第 ${index + 1} 轮 · ${message.content.slice(0, 28)}` }
+  videoReferenceDraft.value = { taskId, label }
   // 继承来源实际使用的首帧，不把视频URL当作图片，也不用最后一轮的图。
-  firstFrameOverride.value = message.referenceImage?.status === 'succeeded'
-    ? message.referenceImage.assetId : message.firstFrameAssetId ?? null
-  composer.value?.beginVideoReference(message.ratio)
+  firstFrameOverride.value = source.referenceImage?.status === 'succeeded'
+    ? source.referenceImage.assetId : source.firstFrameAssetId ?? null
+  composer.value?.beginVideoReference(source.ratio)
 }
 
 function selectReferenceImage(message: userMessage) {
@@ -1551,6 +1569,10 @@ watch([() => route.query.turnId, userMessages], async ([id]) => {
   border-radius: 16px;
   box-shadow: 0 2px 6px rgb(31 51 73 / 2%);
 }
+.agent-plan.image-reply {
+  padding: 16px 18px;
+  box-shadow: none;
+}
 .agent-plan-title {
   display: flex;
   align-items: center;
@@ -1568,12 +1590,12 @@ watch([() => route.query.turnId, userMessages], async ([id]) => {
   border-radius: 2px;
 }
 .agent-reply-content {
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-size: 14px;
   line-height: 1.9;
   color: #40516a;
 }
+.agent-reply-content:not(.markdown-text) { white-space: pre-wrap; }
 .agent-reply-content.is-streaming::after {
   content: '▍';
   margin-left: 2px;

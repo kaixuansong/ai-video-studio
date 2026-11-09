@@ -2,6 +2,8 @@ import { readStoredDecision, type AgentDecision } from './agent-decision.js';
 import { readToolRecord, type AgentChatMessage, type ToolResult } from './agent-tools.js';
 import { readVideoObservation, readImageObservation, videoObservationMessages } from '../video-tasks/video-understanding.service.js';
 import { resultReviewMessages } from './video-result-summary.js';
+import type { HistoryGroup } from './context-budget.js';
+import { readVideoSearch, videoSearchMessages } from './video-search.js';
 
 // 只消费调用方刚查询的事实；不查数据库、不调用模型或执行工具。
 type ContextTurn = {
@@ -19,8 +21,23 @@ type ContextTurn = {
 
 // 两种运行模式共用观察回放，读取中的记录不是已完成的工具结果。
 export function buildObservationMessages(record: unknown): AgentChatMessage[] {
-  return [readVideoObservation(record), readImageObservation(record)]
-    .flatMap(observation => observation && observation.state !== 'processing' ? videoObservationMessages(observation) : []);
+  const search = readVideoSearch(record);
+  return [...(search ? videoSearchMessages(search) : []), ...[readVideoObservation(record), readImageObservation(record)]
+    .flatMap(observation => observation && observation.state !== 'processing' ? videoObservationMessages(observation) : [])];
+}
+
+// 新创作历史按完整轮次分组，保留工具请求和回执的配对；当前轮另作必要上下文，避免重复发送。
+export function buildCreationHistory<T extends { id: string; assistantContent: string | null; agentDecision: unknown }>(
+  newestFirst: T[], currentTurnId: string,
+): HistoryGroup[] {
+  return newestFirst.filter(item => item.id !== currentTurnId).reverse().map(item => {
+    const { agentDecision, assistantContent, ...context } = item;
+    const messages: AgentChatMessage[] = [{ role: 'user', content: JSON.stringify(context) },
+      ...buildObservationMessages(agentDecision),
+      ...resultReviewMessages(readToolRecord(agentDecision)?.terminalFeedback?.review)];
+    if (assistantContent) messages.push({ role: 'assistant', content: assistantContent });
+    return { turnId: item.id, messages };
+  });
 }
 
 function toolResultFor(turn: ContextTurn, decision: AgentDecision): ToolResult {

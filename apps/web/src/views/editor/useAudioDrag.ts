@@ -25,7 +25,7 @@ export function useAudioDrag(options: Options) {
     const width = options.getTimeline()?.getBoundingClientRect().width ?? 0
     const axis = options.getDuration()
     if (!scrollContainer || width <= 0 || axis <= 0) return
-    const viewport = scrollContainer // 入口确认后，内部手势闭包直接使用确定存在的滚动容器。
+    const viewport = scrollContainer // 固定已校验的容器，供后续事件闭包使用。
     const original = options.prepare(id)
     const initialScroll = viewport.scrollLeft
     let pointerX = event.clientX, pointerY = event.clientY
@@ -38,7 +38,7 @@ export function useAudioDrag(options: Options) {
     const nextStart = sorted[index + 1]?.start ?? Infinity
     const length = original.sourceEnd - original.sourceStart
     const { pointerId, clientX } = event
-    const minimum = Math.min(0.1, original.sourceEnd - original.sourceStart)
+    const minimum = Math.min(0.1, length)
     element.setPointerCapture(pointerId)
     isPending.value = true
     ignoreClick = false
@@ -66,7 +66,7 @@ export function useAudioDrag(options: Options) {
     }
     function edgeSpeed() {
       // 只在可见时间线的左右40px区域滚动；离开垂直范围立即停止。
-      // 草稿提示可能改变可见区位置，边缘按当前视口测量；时间换算比例仍固定。
+      // 边缘按当前可见窗口测量；像素与时间的换算比例仍固定。
       const view = viewport.getBoundingClientRect()
       if (!ignoreClick || viewport.clientWidth <= 0 || pointerY < view.top || pointerY > view.bottom) return 0
       const edge = Math.min(40, view.width / 2)

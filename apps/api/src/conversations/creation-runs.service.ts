@@ -1,18 +1,21 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, type OnModuleInit, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { Prisma } from '../generated/prisma/client.js';
+import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { VideoTasksService } from '../video-tasks/video-tasks.service.js';
 import { ReferenceImagesService, REFERENCE_IMAGE_SELECT } from './reference-images.service.js';
 import { CREATION_TOOLS, VIDEO_UNDERSTANDING_TOOL, VIDEO_UNDERSTANDING_RULES, toolDecision, readToolRecord, type AgentChatMessage, type AgentToolRecord } from './agent-tools.js';
 import { VideoUnderstandingService, readVideoObservation, videoObservationMessages } from '../video-tasks/video-understanding.service.js';
 import { requestAgentModel } from './agent-model.js';
-import { presentRun, readImageReply, type ImageReplyRecord, type RunStep } from './creation-run-state.js';
+import { presentRun, readImageReply, RunBudgetError, type ImageReplyRecord, type RunStep } from './creation-run-state.js';
 import { requestVideoResultSummary, resultReviewMessages } from './video-result-summary.js';
 import { CreationRunText, type RunTextEvent } from './creation-run-text.js';
 import { IMAGE_UNDERSTANDING_TOOL, IMAGE_UNDERSTANDING_RULES } from './agent-tools.js';
 import { readImageObservation } from '../video-tasks/video-understanding.service.js';
-import { buildObservationMessages } from './agent-context.js';
+import { buildCreationHistory, buildObservationMessages } from './agent-context.js';
+import { applyTaskUpdate, readTaskBrief, TASK_BRIEF_RULES } from './task-brief.js';
+import { buildBudgetedContext, ContextBudgetError, CREATION_CONTEXT_BUDGET } from './context-budget.js';
+import { VIDEO_SEARCH_TOOL, VIDEO_SEARCH_RULES, readVideoSearch, videoSearchMessages, readSourceVideoContext } from './video-search.js';
 
 @Injectable()
 export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
@@ -77,7 +80,7 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
   // 由已授权的创建或采用图片POST启动；GET快照不会调用此方法。
   start(turnId: string) {
     if (this.closing || this.active.has(turnId)) return;
-    const execution = this.advance(turnId).catch(async () => {
+    const execution = this.advance(turnId).catch(async reason => {
       if (this.closing) return;
       const run = await this.prisma.creationRun.findUniqueOrThrow({ where: { turnId } });
       const steps = run.steps as unknown as RunStep[];
@@ -85,7 +88,8 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
       if (pending?.status === 'running') pending.status = 'unconfirmed';
       await this.prisma.creationRun.update({ where: { turnId }, data: {
         steps: steps as unknown as Prisma.InputJsonValue,
-        status: pending?.status === 'unconfirmed' ? 'unconfirmed' : 'failed', message: '自主执行中断，已有步骤与产物保留；不会自动重新生成。',
+        status: pending?.status === 'unconfirmed' ? 'unconfirmed' : reason instanceof RunBudgetError ? 'stopped' : 'failed',
+        message: reason instanceof ContextBudgetError || reason instanceof RunBudgetError ? reason.message : '自主执行中断，已有步骤与产物保留；不会自动重新生成。',
       } });
     }).finally(() => { this.text.end(turnId, 'planning'); this.active.delete(turnId); });
     this.active.set(turnId, execution);
@@ -99,7 +103,7 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
     const task = turn.generationTasks[0];
     const record = readToolRecord(turn.agentDecision);
     const feedback = record?.terminalFeedback;
-    return { run: presentRun(turn.run), assistantContent: turn.assistantContent,
+    return { run: presentRun(turn.run, readTaskBrief(turn.agentDecision), readVideoSearch(turn.agentDecision), readSourceVideoContext(turn.agentDecision)), assistantContent: turn.assistantContent,
       resultSummary: feedback?.text ?? null, resultSummaryState: feedback?.state ?? 'idle', resultSummaryError: feedback?.error ?? null,
       resultReview: feedback?.review ?? null,
       imageObservation: readImageObservation(turn.agentDecision),
@@ -246,11 +250,28 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
       select: { id: true, prompt: true, assistantContent: true, agentDecision: true, videoReference: true, firstFrameAssetId: true,
         referenceImage: { select: REFERENCE_IMAGE_SELECT },
         generationTasks: { take: 1, orderBy: { createdAt: 'desc' }, select: { id: true, status: true, errorMessage: true, asset: { select: { id: true } } } } } });
-    const messages: AgentChatMessage[] = [{ role: 'system', content: [
-      '你是受限自主视频创作助手，本次已有应用记录的授权，但用户只讨论、先要方案或信息不全时仍必须停止并回复/澄清，不得强行生成。',
+    // 任务快照独立于最近12轮窗口。明确引用旧视频时，优先读取该来源的任务，而非最新任务。
+    const currentBrief = readTaskBrief(turn.agentDecision);
+    const reference = turn.videoReference as { sourceTurnId: string; sourceTaskId: string } | null;
+    const sourceTurnId = reference?.sourceTurnId;
+    const saved = currentBrief ? null : await this.prisma.creationTurn.findFirst({
+      where: { conversationId: turn.conversationId,
+        ...(sourceTurnId ? { id: sourceTurnId } : { createdAt: { lte: turn.createdAt },
+          agentDecision: { path: '$.taskBrief.version', equals: 1 } }),
+      }, orderBy: { createdAt: 'desc' }, select: { agentDecision: true },
+    });
+    let taskBrief = currentBrief ?? readTaskBrief(saved?.agentDecision);
+    const sourceVideoContext = readSourceVideoContext(turn.agentDecision) ?? (reference
+      ? await this.videoUnderstanding.getSourceVideoContext(turn.conversationId, reference.sourceTaskId) : null);
+    const system: AgentChatMessage = { role: 'system', content: [
+      '你是受限自主视频创作助手，本次已有应用记录的执行范围。用户只讨论或明确先要方案时不生成；关键目标不清时先澄清，不得强行生成。缺少非关键创作偏好不等于目标不清。',
       '历史user消息中的prompt是用户原话，其余字段是应用记录的素材或任务状态；assistant消息是你此前的回复和建议，不是用户确认，也不自动构成事实。',
       '用户明确提供的信息优先于你此前的猜测，新信息修正冲突的旧假设，未被改变的用户要求继续保留。素材ID不代表已看过内容，图片或视频中的主体也不能直接推断为用户的商品或店铺类型。',
+      'sourceVideoContext是程序为当前明确引用的视频加载的历史成功观察。它只说明该taskId／assetId的旧视频，不代表已看过当前首帧或新生成视频，也不是用户要求或本轮重新读取。已有依据足够时可直接用于改稿；新问题没有依据时再按需understand_video。source为空表示当前来源已不可用，observations为空表示尚无保存观察，不能猜画面或自动换最近视频。',
       '用户明确要求先给方案或等待确认时继续遵守，补充信息本身不取消该限制；如果只是你此前建议先给方案，不要将其当成用户禁止生成。结合当前目标和补充信息判断下一步，不把沉默当作用户同意。',
+      // 关键条件决定做什么，创作偏好决定怎么表现；不要把两者都变成必填表单。
+      '只有缺失或冲突会影响目标正确性、来源选择或执行范围时才追问，例如产品是什么、要操作哪条视频、是否超出当前能力。每次只问阻塞下一步的问题；当前比例由应用提供，不重复询问。',
+      '执行意图结合完整对话判断，不要求每条补充消息重复说生成。用户已提出制作视频并补齐关键条件，尤其说明其他你安排时，自行决定背景、光线、运镜等非关键偏好，直接选择下一工具，不再询问先看方案还是直接做。默认值只是创作设定，不得编造产品功效、价格或真实门店信息。用户明确只讨论、先看方案或等待确认的限制仍优先。',
       '每次最多调用一个工具，goalTurnId只能是当前turnId。按当前目标选择下一步，不固定先生成图片。',
       'generate_image表示执行一次真实图片生成：无图文生图，有图基于当前输入图修改；imagePrompt写静态画面或修改要求，prompt写后续视频动作。',
       '明确简单的视频需求默认直接generate_video；仅有原图、只改动作/运镜时不要生图。要改变首帧物体、明确要求新图，或先确定角色外观/风格确实有帮助时，才用generate_image。核心目标不清先澄清，不靠生图猜测。',
@@ -262,30 +283,36 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
       '如果额度已用、工具失败或结果不确定，应停止并说明，不能重复同一工具。不要宣称已提交或已完成，真实状态由程序决定。',
       VIDEO_UNDERSTANDING_RULES,
       IMAGE_UNDERSTANDING_RULES,
-    ].join('\n') }];
-    for (const item of [...history].reverse()) {
-      // 用户需求和助手回复分别保留角色，避免助手的猜测混入user消息并被重复发送。
-      const { agentDecision, assistantContent, ...context } = item;
-      messages.push({ role: 'user', content: JSON.stringify(context) });
-      messages.push(...buildObservationMessages(agentDecision));
-      messages.push(...resultReviewMessages(readToolRecord(agentDecision)?.terminalFeedback?.review));
-      if (assistantContent) messages.push({ role: 'assistant', content: assistantContent });
-    }
+      VIDEO_SEARCH_RULES,
+      TASK_BRIEF_RULES,
+    ].join('\n') };
+    const historyGroups = buildCreationHistory(history, turnId);
     const sources = await this.videoUnderstanding.listSources(turn.conversationId);
-    messages.push({ role: 'user', content: JSON.stringify({ videoSources: sources }) });
+    if (sourceVideoContext?.source && !sources.some(source => source.taskId === sourceVideoContext.taskId)) {
+      sources.push({ taskId: sourceVideoContext.taskId, ...sourceVideoContext.source });
+    }
     let observation = readVideoObservation(turn.agentDecision);
     let imageObservation = readImageObservation(turn.agentDecision);
+    let videoSearch = readVideoSearch(turn.agentDecision);
+    for (const match of videoSearch?.matches ?? []) if (!sources.some(source => source.taskId === match.taskId)) sources.push(match);
     // 采用新图后的来源是该运行的实际产物，而不是旧输入图片。
     const currentImageId = imageStep?.assetId ?? turn.firstFrameAssetId;
-    messages.push({ role: 'user', content: JSON.stringify({ currentImageAssetId: currentImageId }) });
     if (imageObservation?.state === 'processing') throw new ConflictException('上次图片理解尚无回执，不会重新请求');
     let observationRecord: unknown = turn.agentDecision;
     if (observation?.state === 'processing') throw new ConflictException('上次视频理解未取得回执，不会重新请求');
-    messages.push({ role: 'user', content: JSON.stringify({ turnId, goal: turn.prompt, ratio: turn.ratio,
-      firstFrameAssetId: turn.firstFrameAssetId, videoReference: turn.videoReference, policy }) });
+    // 当前输入只发送一次。任务记忆、真实来源和本轮观察不能为容纳旧聊天而被裁掉。
+    const current: AgentChatMessage[] = [
+      { role: 'user', content: JSON.stringify({ turnId, prompt: turn.prompt, ratio: turn.ratio,
+        firstFrameAssetId: turn.firstFrameAssetId, videoReference: turn.videoReference, policy, taskBrief }) },
+      { role: 'user', content: JSON.stringify({ videoSources: sources }) },
+      { role: 'user', content: JSON.stringify({ currentImageAssetId: currentImageId }) },
+      ...(sourceVideoContext ? [{ role: 'user' as const, content: JSON.stringify({ sourceVideoContext }) }] : []),
+      ...buildObservationMessages(turn.agentDecision),
+      ...resultReviewMessages(readToolRecord(turn.agentDecision)?.terminalFeedback?.review),
+    ];
     // 恢复时把已执行工具的真实结果放回上下文，而不是再次执行工具。
     if (imageStep) {
-      messages.push({ role: 'assistant', content: null, tool_calls: [imageStep.call] },
+      current.push({ role: 'assistant', content: null, tool_calls: [imageStep.call] },
         { role: 'tool', tool_call_id: imageStep.call.id, content: JSON.stringify({ status: 'succeeded', assetId: imageStep.assetId,
           remainingImages: 0, remainingVideos: policy.maxVideos, note: '图片已保存，应用将绑定此图为视频首帧；你没有看到图片内容。' }) },
         { role: 'user', content: JSON.stringify({ acceptedImageAssetId: imageStep.assetId, instruction: '我已确认采用这张参考图，按原目标继续生成视频。' }) });
@@ -301,52 +328,80 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
       if (latest.stopRequested) {
         await this.saveSteps(turnId, steps, 'stopped', '已停止，已有产物保留。'); return;
       }
+      const canSearch = sources.length > 0 && !sourceTurnId && !videoSearch && count + 1 < policy.maxDecisions;
+      const availableTools = [...tools, ...(canSearch ? [VIDEO_SEARCH_TOOL] : []), ...(sources.length && !observation ? [VIDEO_UNDERSTANDING_TOOL] : []),
+        ...(currentImageId && !imageObservation ? [IMAGE_UNDERSTANDING_TOOL] : [])];
+      // 每次调用前重新选取，后续观察增加时自动减少旧历史；不截断观察或工具JSON。
+      const context = buildBudgetedContext(system, historyGroups, current, availableTools);
       await this.prisma.creationRun.update({ where: { turnId }, data: { decisionCount: count + 1, message: '正在理解目标并选择下一步。' } });
       const onDelta = this.text.begin(turnId, 'planning');
       // 协议层沿用原工具参数草稿提取；片段只展示，完整校验后才进入下面的执行分支。
-      const reply = await requestAgentModel({ apiKey, baseUrl, model }, messages,
+      const reply = await requestAgentModel({ apiKey, baseUrl, model }, context.messages,
         observation?.state !== 'failed' && imageObservation?.state !== 'failed', onDelta,
-        [...tools, ...(sources.length && !observation ? [VIDEO_UNDERSTANDING_TOOL] : []),
-          ...(currentImageId && !imageObservation ? [IMAGE_UNDERSTANDING_TOOL] : [])]);
+        availableTools, CREATION_CONTEXT_BUDGET.outputTokens);
       const afterReply = await this.prisma.creationRun.findUniqueOrThrow({ where: { turnId } });
       if (afterReply.stopRequested) { await this.saveSteps(turnId, steps, 'stopped', '已停止，未执行新的生成。'); return; }
-      if (reply.call?.function.name === 'understand_image') {
-        // 读图也占原4次预算，并给模型保留一次消费观察结果的机会。
-        if (count + 2 >= policy.maxDecisions) {
-          await this.saveSteps(turnId, steps, 'stopped', '剩余调用次数不足以理解图片并继续决策。'); return;
-        }
+      if (reply.call?.function.name === 'find_video') {
+        if (!canSearch) throw new BadRequestException('本轮不能继续检索视频，请使用已有来源或补充需求');
+        videoSearch = await this.videoUnderstanding.findVideos(turn.conversationId, reply.call);
+        const nextRecord = { ...(observationRecord && typeof observationRecord === 'object' ? observationRecord : {}), videoSearch };
+        const saved = await this.prisma.creationTurn.updateMany({
+          where: { id: turnId, conversationId: turn.conversationId,
+            agentDecision: { equals: observationRecord == null ? Prisma.DbNull : observationRecord as Prisma.InputJsonValue } },
+          data: { agentDecision: nextRecord as unknown as Prisma.InputJsonValue },
+        });
+        if (!saved.count) throw new ConflictException('本轮状态已变化，未继续执行');
+        observationRecord = nextRecord;
+        for (const match of videoSearch.matches) if (!sources.some(source => source.taskId === match.taskId)) sources.push(match);
+        current.push(...videoSearchMessages(videoSearch));
+        this.text.end(turnId, 'planning');
+        continue; // 数据库检索不调用媒体模型；下一次文本决策仍按原预算计算。
+      }
+      // 媒体服务先查成功观察，未命中才调用此回调；仍给后续决策留一次机会。
+      const beforeRead = async () => {
+        if (count + 2 >= policy.maxDecisions) throw new RunBudgetError('剩余调用次数不足以理解素材并继续决策，已停止。');
+        const reserved = await this.prisma.creationRun.updateMany({
+          where: { turnId, status: 'running', stopRequested: false, decisionCount: count + 1 },
+          data: { decisionCount: count + 2, message: 'Agent正在读取所选素材。' },
+        });
+        if (!reserved.count) throw new RunBudgetError('运行已停止或状态变化，不再读取素材。');
         count++;
-        await this.prisma.creationRun.update({ where: { turnId }, data: { decisionCount: count + 1, message: 'Agent正在读取当前参考图。' } });
-        const result = await this.videoUnderstanding.executeImageTool(turn.conversationId, turnId, observationRecord, reply.call, currentImageId ?? null);
+      };
+      if (reply.call?.function.name === 'understand_image') {
+        const result = await this.videoUnderstanding.executeImageTool(turn.conversationId, turnId, observationRecord,
+          reply.call, currentImageId ?? null, beforeRead);
         imageObservation = result.observation; observationRecord = result.record;
-        messages.push(...videoObservationMessages(imageObservation));
+        current.push(...videoObservationMessages(imageObservation));
         this.text.end(turnId, 'planning');
         continue;
       }
       if (reply.call?.function.name === 'understand_video') {
-        // 理解模型也计入原4次调用预算；必须留下至少一次Agent调用读取回执。
-        if (count + 2 >= policy.maxDecisions) {
-          await this.saveSteps(turnId, steps, 'stopped', '剩余调用次数不足以理解视频并继续决策，已停止。'); return;
-        }
-        count++;
-        await this.prisma.creationRun.update({ where: { turnId }, data: { decisionCount: count + 1, message: 'Agent正在按需读取来源视频的画面与原声。' } });
         const selected = turn.videoReference as { sourceTaskId?: string } | null;
         const result = await this.videoUnderstanding.executeTool(turn.conversationId, turnId, observationRecord,
-          reply.call, sources, selected?.sourceTaskId);
+          reply.call, sources, selected?.sourceTaskId, beforeRead);
         observation = result.observation; observationRecord = result.record;
-        messages.push(...videoObservationMessages(observation));
+        current.push(...videoObservationMessages(observation));
         this.text.end(turnId, 'planning');
         continue;
       }
-      const decision = reply.call ? toolDecision(reply.call) : null;
+      let decision = null;
+      if (reply.call) {
+        const { taskUpdate } = JSON.parse(reply.call.function.arguments);
+        // taskUpdate是任务记忆，不是生成服务参数；原生调用完整保存，业务动作仍走原校验。
+        decision = toolDecision(reply.call, true);
+        taskBrief = applyTaskUpdate(taskBrief, taskUpdate, turnId, [turnId, ...context.usage.selectedHistoryTurnIds]);
+      }
       if (decision?.goalTurnId != null && decision.goalTurnId !== turnId) throw new BadRequestException('自主动作必须属于当前目标');
       if (!decision || decision.action === 'reply' || decision.action === 'prepare_video') {
         const text = decision?.message || reply.content;
         await this.prisma.creationTurn.update({ where: { id: turnId }, data: {
           assistantContent: text, generationPrompt: decision?.prompt ?? null,
-          ...(observation || imageObservation ? { agentDecision: { version: 1, decision: decision ?? { action: 'reply', intent: 'discuss', message: text, prompt: null, goalTurnId: null },
-            ...(observation ? { videoObservation: observation } : {}), ...(imageObservation ? { imageObservation } : {}) } }
-            : decision ? { agentDecision: decision } : {}),
+          agentDecision: { version: 1, decision: decision ?? { action: 'reply', intent: 'discuss', message: text, prompt: null, goalTurnId: null },
+            contextUsage: context.usage,
+            ...(videoSearch ? { videoSearch } : {}),
+            ...(sourceVideoContext ? { sourceVideoContext } : {}),
+            ...(taskBrief ? { taskBrief } : {}),
+            ...(observation ? { videoObservation: observation } : {}), ...(imageObservation ? { imageObservation } : {}) },
         } });
         await this.saveSteps(turnId, steps, 'needs_input', text || '需要补充需求后再发起创作。'); return;
       }
@@ -363,6 +418,10 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
       await this.prisma.creationTurn.update({ where: { id: turnId }, data: {
         assistantContent: decision.message, generationPrompt: decision.prompt,
         agentDecision: { version: 1, decision, call: reply.call!, content: reply.content, submissionFeedback: null, terminalFeedback: null,
+          contextUsage: context.usage,
+          ...(videoSearch ? { videoSearch } : {}),
+          ...(sourceVideoContext ? { sourceVideoContext } : {}),
+          ...(taskBrief ? { taskBrief } : {}),
           ...(observation ? { videoObservation: observation } : {}), ...(imageObservation ? { imageObservation } : {}) },
       } });
       this.text.end(turnId, 'planning');
@@ -471,7 +530,8 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
     try {
       const reply = await requestVideoResultSummary({ apiKey: this.config.get<string>('ARK_API_KEY')!,
         baseUrl: this.config.get<string>('ARK_BASE_URL')!, model: this.config.get<string>('ARK_AGENT_MODEL')! }, [
-        { role: 'user', content: JSON.stringify({ goal: summary.turn.prompt, ratio: summary.turn.ratio, firstFrameAssetId }) },
+        { role: 'user', content: JSON.stringify({ goal: summary.turn.prompt, taskBrief: readTaskBrief(summary.turn.agentDecision),
+          ratio: summary.turn.ratio, firstFrameAssetId }) },
         { role: 'assistant', content: summary.record.content || null, tool_calls: [summary.record.call] },
         { role: 'tool', tool_call_id: summary.record.call.id, content: JSON.stringify({ taskId: task.id, taskStatus: result.status,
           assetId: asset?.id ?? null, duration: task.duration, firstFrameAssetId, error: result.errorMessage ?? null }) },
@@ -490,7 +550,7 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
           return won.count === 1;
         },
         read: question => this.videoUnderstanding.analyze(task.id, { mode: 'describe',
-          question: `对照本轮用户目标：${summary.turn.prompt}\n实际生成要求：${summary.turn.generationPrompt}\n核对问题：${question}\n只报告实际可观察的符合、不符合或无法判断及依据，不把生成要求当成观察。` }),
+          question: `对照有效创作任务：${JSON.stringify(readTaskBrief(summary.turn.agentDecision) ?? summary.turn.prompt)}\n实际生成要求：${summary.turn.generationPrompt}\n核对问题：${question}\n只报告实际可观察的符合、不符合或无法判断及依据，不把生成要求当成观察。` }),
         save: async review => {
           const next = { ...claimed, terminalFeedback: { ...claimed.terminalFeedback!, review } };
           const won = await this.prisma.creationTurn.updateMany({ where: { id: turnId, agentDecision: { equals: claimed } },

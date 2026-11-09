@@ -14,8 +14,11 @@ export const subtitleSchema = z.object({
   end: z.number().finite().positive().max(200 * 3600),
   fontSize: z.number().int().min(12).max(72),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+  // 文本框左上角相对成片画面的坐标；缺省仍使用原来的底部居中布局。
+  position: z.object({ x: z.number().finite().min(0).max(1), y: z.number().finite().min(0).max(1) }).strict().optional(),
 }).strict().refine(s => s.start < s.end, { message: '字幕开始时间必须早于结束时间' })
 export type Subtitle = z.infer<typeof subtitleSchema>
+export type SubtitlePosition = NonNullable<Subtitle['position']>
 const audioFields = {
   assetId: id, name: z.string().trim().min(1).max(80),
   duration: z.number().finite().positive().max(3600), volume: z.number().finite().min(0).max(1),

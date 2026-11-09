@@ -248,9 +248,43 @@ it('文字确认只保存回复和刷新原卡片，不创建新自主运行或�
   expect(payload).not.toHaveProperty('generationConsent'); expect(payload).not.toHaveProperty('executionMode');
   expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', undefined);
   expect(createVideoTask).not.toHaveBeenCalled(); expect(requestReferenceImage).not.toHaveBeenCalled();
+  expect(page.get('.image-reply').text()).toContain('已确认采用，继续原任务');
+  expect(page.get('.image-reply .agent-plan-title').text()).toBe('参考图回复');
+  expect(page.find('.creation-progress-card').exists()).toBe(false);
+  expect(page.find('.agent-followup-hint').exists()).toBe(false);
+});
+
+it('重新读取历史仍把参考图回复展示为简短回执，不重放确认或生成', async () => {
+  const page = await openPage([savedTurn({ id: 'reply', isImageReply: true,
+    assistantContent: '已确认采用，继续原任务', action: null })]);
+  expect(page.get('.image-reply .agent-plan-title').text()).toBe('参考图回复');
+  expect(page.text()).toContain('已确认采用，继续原任务');
+  expect(page.find('.creation-progress-card').exists()).toBe(false);
+  expect(page.find('.agent-followup-hint').exists()).toBe(false);
+  expect(requestConversationReply).not.toHaveBeenCalled();
+  expect(requestCreationRun).not.toHaveBeenCalled();
+  expect(createVideoTask).not.toHaveBeenCalled();
 });
 
 describe('自主任务收尾', () => {
+  it.each([false, true])('未核对画面时用程序提示替代冗长说明，技术原因折叠，run=%j', async autonomous => {
+    const page = await openPage([savedTurn({
+      run: autonomous ? { ...autonomousRun, turnId: 'turn-1', status: 'completed', decisionCount: 4 } : null,
+      resultSummary: '**任务状态 succeeded**，assetId 为 internal-asset，不应直接展示。', resultSummaryState: 'completed',
+      resultReview: { state: 'skipped', taskId: 'task-1', reason: '本次调用预算不足，未执行画面核对。' },
+      generationTasks: [{ id: 'task-1', status: 'succeeded', ratio: '16:9', duration: 5, resolution: '720p', videoUrl: null,
+        errorMessage: null, createdAt: timestamp, asset: { id: 'asset-1' } }],
+    })]);
+    expect(page.get('.video-result-review').text()).toContain('尚未核对实际画面，请预览确认效果。');
+    expect(page.get('.video-result-review details').attributes('open')).toBeUndefined();
+    expect(page.get('.video-result-review details').text()).toContain('预算不足');
+    expect(page.text()).not.toContain('internal-asset');
+    expect(page.text()).not.toContain('**任务状态');
+    expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file');
+    expect(requestAgentResult).not.toHaveBeenCalled(); expect(requestConversationReply).not.toHaveBeenCalled();
+    expect(createVideoTask).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])('已保存的画面核对依据在普通/自主对话恢复，run=%j，刷新不重放模型', async autonomous => {
     const turn = savedTurn({
       run: autonomous ? { ...autonomousRun, turnId: 'turn-1', status: 'completed', decisionCount: 4 } : null,
@@ -361,6 +395,43 @@ describe('基于成功视频方案继续创作', () => {
     return savedTurn({ id: 'source', prompt: '旧的小狗视频', firstFrameAssetId: 'source-frame',
       generationTasks: [{ id: 'source-task', status: 'succeeded', ratio: '16:9', duration: 5, resolution: '720p', videoUrl: '/source.mp4', errorMessage: null, createdAt: timestamp, asset: { id: 'source-asset' } }] })
   }
+  it('检索候选引用精确任务而非来源轮的最后版本，选择零提交、取消清来源、发送复用原协议', async () => {
+    const source = sourceTurn()
+    source.generationTasks.push({ ...source.generationTasks[0]!, id: 'newer-task', videoUrl: '/newer.mp4', asset: { id: 'newer-asset' } })
+    const match = { taskId: 'source-task', sourceTurnId: 'source', assetId: 'source-asset', name: '找到的旧版小狗视频',
+      matchedKeywords: ['小狗'], missingKeywords: [], evidence: [{ kind: 'name' as const, text: '旧版小狗' }] }
+    const search = savedTurn({ id: 'search', firstFrameAssetId: 'unrelated-frame', run: { ...autonomousRun, turnId: 'search', status: 'needs_input',
+      videoSearch: { keywords: ['小狗'], totalVideos: 2, observedVideos: 0, matches: [match] } } })
+    const page = await openPage([source, search])
+    const input = page.findComponent({ name: 'InputComposer' })
+    await page.get('.reference-video-button').trigger('click')
+    expect(input.attributes('video-reference-label')).toBe(match.name)
+    expect(input.attributes('first-frame-url')).toBe('/api/assets/source-frame/file')
+    expect(addConversationTurn).not.toHaveBeenCalled()
+    expect(requestConversationReply).not.toHaveBeenCalled()
+    expect(createVideoTask).not.toHaveBeenCalled()
+    input.vm.$emit('removeVideoReference'); await flushPromises()
+    expect(input.attributes('video-reference-label')).toBeUndefined()
+    await page.get('.reference-video-button').trigger('click')
+    vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'continued', conversationId: 'conversation-1', prompt: '镜头近一点，先给方案', mode: 'agent', ratio: '16:9', createdAt: timestamp, updatedAt: timestamp, videoReference: snapshot })
+    vi.mocked(requestConversationReply).mockResolvedValueOnce({ turnId: 'continued', assistantContent: '请确认新方案', generationPrompt: '小狗近景玩球', action: 'prepare_video', executionState: 'idle', executionError: null, task: null })
+    input.vm.$emit('submit', { prompt: '镜头近一点，先给方案', mode: 'agent', ratio: '16:9', image: null, autonomyConsent: 'one_image_one_video_5s' })
+    await flushPromises()
+    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ sourceTaskId: 'source-task', firstFrameAssetId: 'source-frame' }))
+    expect(page.get('.saved-video-reference').text()).toContain(snapshot.prompt)
+    expect(confirmAgentGeneration).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
+  })
+
+  it('检索历史中的来源已被删除时提示重查，不默认为最近视频', async () => {
+    const page = await openPage([savedTurn({ run: { ...autonomousRun, turnId: 'turn-1', status: 'needs_input', videoSearch: {
+      keywords: ['小狗'], totalVideos: 1, observedVideos: 0, matches: [{ taskId: 'deleted-task', sourceTurnId: 'deleted-turn', assetId: 'old-asset', name: '已删除来源', matchedKeywords: ['小狗'], missingKeywords: [], evidence: [] }],
+    } } })])
+    await page.get('.reference-video-button').trigger('click')
+    expect(page.text()).toContain('来源已不在当前对话')
+    expect(page.findComponent({ name: 'InputComposer' }).attributes('video-reference-label')).toBeUndefined()
+    expect(addConversationTurn).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
+  })
+
   it('引用旧视频选择其首帧而非最新图片，只有提交后才保存来源，不自动生成', async () => {
     const page = await openPage([sourceTurn(), savedTurn({ id: 'latest', firstFrameAssetId: 'latest-frame' })])
     const input = page.findComponent({ name: 'InputComposer' })
@@ -689,8 +760,9 @@ describe('共享任务状态与页面归属', () => {
 
 describe('生成确认入口分流', () => {
   it('刷新读取普通追问：显示回复，不显示生成按钮', async () => {
-    const page = await openPage([savedTurn()])
+    const page = await openPage([savedTurn({ assistantContent: '你想拍摄**什么主体**？' })])
     expect(page.text()).toContain('你想拍摄什么主体？')
+    expect(page.get('.agent-reply-content strong').text()).toBe('什么主体')
     expect(generationButtons(page)).toHaveLength(0)
     expect(page.text()).toContain('可以在下方继续沟通')
     expect(createVideoTask).not.toHaveBeenCalled()

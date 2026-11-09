@@ -10,8 +10,35 @@ const runTextEventSchema = z.union([
 export type RunTextEvent = z.infer<typeof runTextEventSchema>
 export type RunTextDraft = { phase: 'planning' | 'summary'; text: string }
 
+const taskBriefSchema = z.object({
+  version: z.literal(1), rootTurnId: z.string().min(1), revision: z.number().int().positive(),
+  updatedByTurnId: z.string().min(1), goal: z.string().min(1).max(500), goalSourceTurnId: z.string().min(1),
+  requirements: z.array(z.object({ key: z.string().min(1).max(40), text: z.string().min(1).max(500),
+    sourceTurnId: z.string().min(1) })).max(16),
+})
+
+const videoSearchSchema = z.object({
+  keywords: z.array(z.string()), totalVideos: z.number().int().nonnegative(), observedVideos: z.number().int().nonnegative(),
+  matches: z.array(z.object({
+    taskId: z.string().min(1), sourceTurnId: z.string().min(1), assetId: z.string().min(1), name: z.string(),
+    matchedKeywords: z.array(z.string()), missingKeywords: z.array(z.string()),
+    evidence: z.array(z.object({ kind: z.enum(['name', 'describe', 'transcribe', 'result_review']), text: z.string(),
+      observationTurnId: z.string().optional(), observedAt: z.string().optional() })),
+  })).max(5),
+})
+
+const sourceVideoContextSchema = z.object({
+  taskId: z.string().min(1),
+  source: z.object({ sourceTurnId: z.string().min(1), assetId: z.string().min(1), name: z.string() }).nullable(),
+  observations: z.array(z.object({ turnId: z.string().min(1), mode: z.enum(['describe', 'transcribe']), content: z.string(),
+    question: z.string().optional(), observedAt: z.string().optional(), source: z.literal('result_review').optional() })).max(2),
+})
+
 export const creationRunSchema = z.object({
   turnId: z.string().min(1),
+  taskBrief: taskBriefSchema.nullable().optional(), // 旧历史没有任务记忆，不触发模型补算。
+  videoSearch: videoSearchSchema.nullable().optional(),
+  sourceVideoContext: sourceVideoContextSchema.nullable().optional(),
   status: z.enum(['queued', 'running', 'awaiting_image_approval', 'waiting_video', 'needs_input', 'completed', 'failed', 'stopped', 'unconfirmed']),
   policy: z.object({ maxImages: z.literal(1), maxVideos: z.literal(1), maxDecisions: z.literal(4), duration: z.literal(5) }),
   decisionCount: z.number().int().min(0).max(4), stopRequested: z.boolean(), message: z.string().nullable(),
@@ -20,6 +47,7 @@ export const creationRunSchema = z.object({
     status: z.enum(['running', 'succeeded', 'failed', 'unconfirmed']), assetId: z.string().optional(), approvedAt: z.string().optional(), taskId: z.string().optional(), error: z.string().optional() })),
 })
 export type CreationRun = z.infer<typeof creationRunSchema>
+export type VideoSearchMatch = NonNullable<CreationRun['videoSearch']>['matches'][number]
 
 const snapshotSchema = z.object({
   run: creationRunSchema, assistantContent: z.string().nullable(), generationPrompt: z.string().nullable(),

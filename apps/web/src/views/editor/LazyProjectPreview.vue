@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref, shallowRef, type Component } from 'vue'
-import type { ProjectSnapshot, Subtitle } from '@/shared/api/editorProjects'
+import type { ProjectSnapshot, Subtitle, SubtitlePosition } from '@/shared/api/editorProjects'
 import type { PreviewResources } from './previewResources'
 
-defineProps<{ snapshot: ProjectSnapshot; start: number; autoplay?: boolean; temporary?: boolean; resources?: PreviewResources; subtitles?: Subtitle[]; silentPreparing?: boolean }>()
-const emit = defineEmits<{ retry: []; 'stop-range': []; 'finish-range': []; time: [value: number]; status: [value: { ready: boolean; playing: boolean; seeking: boolean; preparing: boolean }] }>()
+defineProps<{ snapshot: ProjectSnapshot; start: number; autoplay?: boolean; temporary?: boolean; resources?: PreviewResources; subtitles?: Subtitle[]; silentPreparing?: boolean;
+  editableSubtitles?: Subtitle[]; selectedSubtitleId?: string | null; subtitleEditingDisabled?: boolean }>()
+const emit = defineEmits<{ retry: []; 'stop-range': []; 'finish-range': []; time: [value: number]; status: [value: { ready: boolean; playing: boolean; seeking: boolean; preparing: boolean }];
+  'select-subtitle': [id: string]; 'subtitle-position-draft': [value: { id: string; position: SubtitlePosition } | null];
+  'move-subtitle': [id: string, position: SubtitlePosition] }>()
 const component = shallowRef<Component | null>(null)
 const failed = ref(false)
 const player = shallowRef<{ toggle: () => void; pause: () => void; seek: (time: number) => Promise<void> } | null>(null)
@@ -22,6 +25,9 @@ onMounted(async () => {
 
 <template>
   <component v-if="component" ref="player" :is="component" :snapshot="snapshot" :start="start" :autoplay="autoplay" :temporary="temporary" :resources="resources" :subtitles="subtitles" :silent-preparing="silentPreparing"
+    :editable-subtitles="editableSubtitles" :selected-subtitle-id="selectedSubtitleId" :subtitle-editing-disabled="subtitleEditingDisabled"
+    @select-subtitle="$emit('select-subtitle', $event)" @subtitle-position-draft="$emit('subtitle-position-draft', $event)"
+    @move-subtitle="(id: string, position: SubtitlePosition) => $emit('move-subtitle', id, position)"
     @retry="$emit('retry')" @stop-range="$emit('stop-range')" @finish-range="$emit('finish-range')" @time="$emit('time', $event)" @status="$emit('status', $event)" />
   <div v-else class="preview-load-state">
     <template v-if="!silentPreparing || failed">

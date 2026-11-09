@@ -213,6 +213,20 @@ describe('Agent按需理解视频', () => {
   });
 });
 
+it('历史接口保留参考图回复类型，不向页面暴露内部决策记录', async () => {
+  const db = { conversation: { findUnique: vi.fn().mockResolvedValue({
+    id: 'conversation-1', turns: [
+      { ...newTurn('reply'), agentDecision: { kind: 'image_reply', state: 'completed', targetTurnId: 'original' }, run: null },
+      { ...newTurn('ordinary'), run: null },
+    ],
+  }) } };
+  const instance = new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService,
+    {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
+  const history = await instance.findOne('conversation-1');
+  expect(history.turns.map(turn => turn.isImageReply)).toEqual([true, false]);
+  expect(history.turns[0]).not.toHaveProperty('agentDecision');
+});
+
 describe('首帧图片随用户轮次持久化', () => {
   function inputService(image: { type: string } | null = { type: 'image' }) {
     const db = {

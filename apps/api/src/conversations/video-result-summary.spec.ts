@@ -26,6 +26,8 @@ it('结果核对先保存占用和真实观察，工具ID配对，最终说明�
   expect(hooks.read).toHaveBeenCalledOnce(); expect(hooks.reserve).toHaveBeenCalledTimes(2);
   const final = vi.mocked(requestAgentModel).mock.calls[1]!;
   expect(final[2]).toBe(false);
+  expect(final[1][0]!.content).toContain('使用1～3句简短中文纯文本');
+  expect(final[1][0]!.content).toContain('不输出turnId、taskId、assetId');
   expect(final[1].find(item => item.role === 'tool')).toMatchObject({ tool_call_id: 'review-call', content: expect.stringContaining('网球') });
   expect(final[4]!.map(tool => tool.function.name)).toEqual(['understand_video']);
 });

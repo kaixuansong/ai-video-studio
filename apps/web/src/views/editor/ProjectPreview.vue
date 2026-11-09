@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { ProjectSnapshot, Subtitle } from '@/shared/api/editorProjects'
+import type { ProjectSnapshot, Subtitle, SubtitlePosition } from '@/shared/api/editorProjects'
 import { createProjectPreview } from './createProjectPreview'
 import PreviewViewport from './PreviewViewport.vue'
 import type { PreviewResources } from './previewResources'
 import EditorIcon from './EditorIcon.vue'
+import SubtitlePositionOverlay from './SubtitlePositionOverlay.vue'
+import { PREVIEW_SIZE } from './createPreviewStage'
 
-const props = defineProps<{ snapshot: ProjectSnapshot; start: number; autoplay?: boolean; temporary?: boolean; resources?: PreviewResources; subtitles?: Subtitle[]; silentPreparing?: boolean }>()
-const emit = defineEmits<{ retry: []; 'stop-range': []; 'finish-range': []; time: [value: number]; status: [value: { ready: boolean; playing: boolean; seeking: boolean; preparing: boolean }] }>()
+const props = defineProps<{ snapshot: ProjectSnapshot; start: number; autoplay?: boolean; temporary?: boolean; resources?: PreviewResources; subtitles?: Subtitle[]; silentPreparing?: boolean;
+  editableSubtitles?: Subtitle[]; selectedSubtitleId?: string | null; subtitleEditingDisabled?: boolean }>()
+const emit = defineEmits<{ retry: []; 'stop-range': []; 'finish-range': []; time: [value: number]; status: [value: { ready: boolean; playing: boolean; seeking: boolean; preparing: boolean }];
+  'select-subtitle': [id: string]; 'subtitle-position-draft': [value: { id: string; position: SubtitlePosition } | null];
+  'move-subtitle': [id: string, position: SubtitlePosition] }>()
 const host = ref<HTMLElement | null>(null)
 const time = ref(props.start), duration = ref(0)
 const preparing = ref(true), playing = ref(false), seeking = ref(false), error = ref('')
@@ -109,7 +114,15 @@ defineExpose({ toggle, pause, seek })
   <section class="project-preview-inline">
     <!-- 画面占满剩余高度；状态只叠在画面上，不再挤出一排说明。 -->
     <div class="canvas-surface">
-      <PreviewViewport :ratio="16 / 9"><div ref="host" class="project-canvas-host"></div></PreviewViewport>
+      <PreviewViewport :ratio="16 / 9">
+        <div ref="host" class="project-canvas-host"></div>
+        <!-- 片尾保留的是最后一个有效帧，命中框也使用相同时间，才能继续选中画面里的字幕。 -->
+        <SubtitlePositionOverlay v-if="editableSubtitles?.length" :subtitles="editableSubtitles" :time="Math.min(time, Math.max(0, duration - .000001))"
+          :width="PREVIEW_SIZE.width" :height="PREVIEW_SIZE.height" :selected-id="selectedSubtitleId"
+          :disabled="subtitleEditingDisabled || preparing || !!error || playing"
+          @select="$emit('select-subtitle', $event)" @draft="$emit('subtitle-position-draft', $event)"
+          @commit="(id, position) => $emit('move-subtitle', id, position)" />
+      </PreviewViewport>
       <div v-if="temporary" class="preview-range-bar">
         <span>区间预览 · 未提交</span>
         <button type="button" class="stop-range-preview" @click="$emit('stop-range')">返回成片</button>
