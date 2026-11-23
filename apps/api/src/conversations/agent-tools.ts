@@ -2,7 +2,7 @@ import { parseAgentDecision, type AgentDecision } from './agent-decision.js';
 import type { VideoResultReview } from './video-result-summary.js';
 import { TASK_UPDATE_SCHEMA, type TaskBrief } from './task-brief.js';
 import type { ContextUsage } from './context-budget.js';
-import type { VideoSearch, SourceVideoContext } from './video-search.js';
+import type { SourceVideoContext } from './source-video-context.js';
 
 // 这是方舟Chat API的工具请求，不是我们添加到content中的自定义字段。
 export type AgentToolCall = {
@@ -33,7 +33,7 @@ export const VIDEO_UNDERSTANDING_TOOL: AgentToolDefinition = {
     name: 'understand_video',
     description: '用户问题需要真实视频画面或原声作为依据时读取视频，例如评价生成结果、定位追球动作、转写实际讲话；仅修改文字方案或创作新视频不需要调用。只读、不剪辑、不生成。一轮最多一次。',
     parameters: { type: 'object', additionalProperties: false, properties: {
-      taskId: { type: 'string', description: 'videoSources或本轮find_video真实候选中与用户目标对应的taskId。明确选择来源时只能用该来源；多条且指代不清先提问，不默认最新。' },
+      taskId: { type: 'string', description: 'videoSources中与用户目标对应的taskId。明确选择来源时只能用该来源；多条且指代不清先提问，不默认最新。' },
       mode: { type: 'string', enum: ['describe', 'transcribe'], description: '画面、动作或声音内容分析用describe；实际讲话转写用transcribe。' },
       question: { type: 'string', description: '针对本次用户目标的具体分析问题，1～500字。' },
     }, required: ['taskId', 'mode', 'question'] },
@@ -131,7 +131,6 @@ export type AgentToolRecord = {
   version: 1;
   taskBrief?: TaskBrief;
   contextUsage?: ContextUsage;
-  videoSearch?: VideoSearch;
   sourceVideoContext?: SourceVideoContext;
   decision: AgentDecision;
   call: AgentToolCall;

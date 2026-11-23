@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import type { CreationRun, RunTextDraft, VideoSearchMatch } from '@/shared/api/creationRuns'
+import type { CreationRun, RunTextDraft } from '@/shared/api/creationRuns'
 import { getAssetFileUrl } from '@/shared/api/assets'
 import type { ReferenceImage, AgentResultState } from '@/shared/api/conversations'
 import type { VideoResultReview as ResultReview } from '@/shared/api/videoResultReview'
@@ -13,7 +13,7 @@ const props = defineProps<{ run: CreationRun; image?: ReferenceImage | null; pro
   resultReview?: ResultReview | null;
   imageObservation?: ImageObservationData | null;
   draft?: RunTextDraft | null; streamError?: string; imagePrompt?: string | null }>()
-defineEmits<{ stop: []; refresh: []; confirmImage: [assetId: string]; modifyImage: []; replyImage: []; referenceVideo: [source: VideoSearchMatch] }>()
+defineEmits<{ stop: []; refresh: []; confirmImage: [assetId: string]; modifyImage: []; replyImage: [] }>()
 // 正在读流式方案的用户，完成后直接看到正式内容；冷读历史仍保持折叠。
 const streamedPlan = ref(false)
 watch(() => props.draft?.phase, phase => { if (phase === 'planning') streamedPlan.value = true }, { immediate: true })
@@ -45,17 +45,6 @@ const labels: Record<CreationRun['status'], string> = {
         </article>
       </template>
     </details>
-    <details v-if="run.videoSearch" class="video-search">
-      <summary>素材检索 · {{ run.videoSearch.matches.length }} 个候选</summary>
-      <small>本对话 {{ run.videoSearch.totalVideos }} 条成功视频，{{ run.videoSearch.observedVideos }} 条有已保存观察；按关键词匹配，不代表内容已确认。</small>
-      <p v-if="!run.videoSearch.matches.length">未找到匹配，可换更短的关键词；没有观察的素材目前只能按名称查找。</p>
-      <article v-for="item in run.videoSearch.matches" :key="item.taskId">
-        <a :href="getAssetFileUrl(item.assetId)" target="_blank" rel="noopener">{{ item.name }}</a>
-        <button type="button" class="reference-video-button" :disabled="busy || canModify === false" @click="$emit('referenceVideo', item)">引用此方案</button>
-        <small>命中：{{ item.matchedKeywords.join('、') }}<template v-if="item.missingKeywords.length"> · 未命中：{{ item.missingKeywords.join('、') }}</template></small>
-        <p v-for="(evidence, index) in item.evidence" :key="index">{{ evidence.kind === 'name' ? '名称' : evidence.kind === 'result_review' ? '生成后画面核对' : evidence.kind === 'transcribe' ? '转写观察' : '画面／声音观察' }}：{{ evidence.text }}</p>
-      </article>
-    </details>
     <div v-if="draft?.phase === 'planning'" class="run-draft">
       <strong>正在整理方案 · 临时草稿</strong>
       <MarkdownText :content="draft.text || '正在等待模型文字…'" /><span class="stream-cursor"></span>
@@ -85,7 +74,7 @@ const labels: Record<CreationRun['status'], string> = {
     <p v-if="streamError" class="run-policy">{{ streamError }}</p>
     <div class="run-actions">
       <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
-        :disabled="busy || run.stopRequested" @click="$emit('confirmImage', image.assetId)">{{ busy ? '正在继续…' : '用这张参考图继续生成5秒视频' }}</button>
+        :disabled="busy || canModify === false || run.stopRequested" @click="$emit('confirmImage', image.assetId)">{{ busy ? '正在继续…' : '用这张参考图继续生成5秒视频' }}</button>
       <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
         class="modify-image-button" :disabled="busy || canModify === false || run.stopRequested" @click="$emit('modifyImage')">修改这张图</button>
       <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
@@ -120,14 +109,9 @@ img { display: block; max-width: 100%; max-height: 280px; object-fit: contain; b
 @keyframes blink { 50% { opacity: 0; } }
 details { margin-top: 12px; color: #73879a; line-height: 1.8; white-space: pre-wrap; }
 summary { cursor: pointer; font-size: 12px; }
-.video-search small { display: block; color: #8799aa; font-size: 11px; }
 .source-video-context { white-space: normal; }
 .source-video-context small { display: block; color: #8799aa; font-size: 11px; }
 .source-video-context article { margin-top: 10px; }
-.video-search article { padding: 9px 0; border-bottom: 1px solid #edf2f5; }
-.video-search a { color: #1583a6; }
-.reference-video-button { margin-left: 10px; padding: 3px 8px; font-size: 11px; }
-.video-search p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 button { padding: 7px 10px; border: 1px solid #c8e5f0; border-radius: 7px; background: #f2fbff; color: #1583a6; cursor: pointer; }
 button:disabled { opacity: .5; cursor: not-allowed; }
 </style>

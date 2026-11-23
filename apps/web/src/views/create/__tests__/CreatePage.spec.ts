@@ -12,7 +12,7 @@ import {
   type ConversationReply,
   type ConversationTurn,
 } from '@/shared/api/conversations'
-import { createVideoTask, getVideoTask, cancelVideoTask, type GetVideoTaskResponse } from '@/shared/api/videoTasks'
+import { createVideoTask, getVideoTask, cancelVideoTask, observeVideoTasks, type GetVideoTaskResponse } from '@/shared/api/videoTasks'
 import { reactive } from 'vue'
 import { useVideoTasksStore } from '@/stores/videoTasks'
 import { useCreationHistoryStore } from '@/stores/creationHistory'
@@ -38,6 +38,7 @@ vi.mock('@/shared/api/conversations', () => ({
 }))
 vi.mock('@/shared/api/videoTasks', () => ({
   createVideoTask: vi.fn<typeof createVideoTask>(), getVideoTask: vi.fn<typeof getVideoTask>(), cancelVideoTask: vi.fn<typeof cancelVideoTask>(),
+  observeVideoTasks: vi.fn<typeof observeVideoTasks>(),
 }))
 const navigation = vi.hoisted(() => ({ route: null as { query: { conversationId?: string; turnId?: string } } | null,
   push: vi.fn<(to: { query?: { conversationId?: string; turnId?: string } }) => Promise<void>>() }))
@@ -78,6 +79,7 @@ function generationButtons(page: VueWrapper) {
 beforeEach(() => {
   vi.resetAllMocks()
   vi.mocked(observeCreationRunText).mockImplementation(() => new Promise(() => {}))
+  vi.mocked(observeVideoTasks).mockReturnValue(() => {})
   setActivePinia(createPinia())
   navigation.route = reactive({ query: {} })
   navigation.push.mockImplementation(async (to: { query?: { conversationId?: string; turnId?: string } }) => { navigation.route!.query = to.query ?? {} })
@@ -156,33 +158,113 @@ it('直接重新生成提交失败保留旧视频，阻止连续重发，只查�
   expect(page.text()).toContain('尚未查到本次提交的新任务')
   expect(createVideoTask).toHaveBeenCalledOnce()
 })
+it.each(['queued', 'running', 'waiting_video'] as const)('同一对话串行：%s时禁止发送下一轮，进入等待补充后解锁', async status => {
+  const run = { ...autonomousRun, turnId: 'turn-1', status }
+  const page = await openPage([savedTurn({ run })])
+  const input = page.findComponent({ name: 'InputComposer' })
+  expect(input.attributes('submit-blocked')).toBe('true')
+  input.vm.$emit('submit', { prompt: '第二轮', mode: 'agent', ratio: '16:9', image: null, autonomyConsent: 'one_image_one_video_5s' })
+  await flushPromises()
+  expect(addConversationTurn).not.toHaveBeenCalled()
+  expect(page.text()).toContain('当前创作进行中')
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'needs_input' },
+    assistantContent: '请补充主体', generationPrompt: null, referenceImage: null, task: null })
+  vi.mocked(observeCreationRunText).mock.calls[0]![2].onEvent({ id: '3-0', type: 'end', turnId: 'turn-1', phase: 'planning' })
+  await flushPromises()
+  expect(input.attributes('submit-blocked')).toBe('false')
+})
+
+it('同一对话串行不锁导航，切换到其它对话后可以发送', async () => {
+  const page = await openPage([savedTurn({ run: { ...autonomousRun, turnId: 'turn-1', status: 'running' } })])
+  vi.mocked(getConversationDetail).mockResolvedValueOnce({ id: 'conversation-b', title: 'B', createdAt: timestamp, updatedAt: timestamp,
+    turns: [savedTurn({ id: 'turn-b', prompt: '这是B的需求' })] })
+  await page.findComponent({ name: 'CreationHistoryPanel' }).vm.$emit('select-chat', 'conversation-b')
+  await flushPromises()
+  expect(useCreationHistoryStore().activeConversationId).toBe('conversation-b')
+  expect(page.text()).toContain('这是B的需求')
+  expect(page.findComponent({ name: 'InputComposer' }).attributes('submit-blocked')).toBe('false')
+})
+
 it('自主流式草稿实时追加，结束后读取正式方案，关闭连接不执行生成', async () => {
   const run = { ...autonomousRun, turnId: 'turn-1', status: 'running' as const }
   const page = await openPage([savedTurn({ run })])
   const options = vi.mocked(observeCreationRunText).mock.calls[0]![2]
-  options.onEvent({ type: 'draft', turnId: 'turn-1', phase: 'planning', text: '小狗' })
-  options.onEvent({ type: 'delta', turnId: 'turn-1', phase: 'planning', text: '追球' })
+  options.onEvent({ id: '2-0', type: 'snapshot', turnId: 'turn-1', draft: { phase: 'planning', text: '小狗' } })
+  options.onEvent({ id: '3-0', type: 'delta', turnId: 'turn-1', phase: 'planning', text: '追球' })
   await flushPromises()
   expect(page.get('.run-draft').text()).toContain('小狗追球')
   expect(page.get('.run-draft').text()).toContain('临时草稿')
   expect(createVideoTask).not.toHaveBeenCalled(); expect(requestConversationReply).not.toHaveBeenCalled()
   vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'needs_input', message: '请确认正式方案' },
     assistantContent: '请确认正式方案', generationPrompt: '小狗追球的正式要求', imagePrompt: null, referenceImage: null, task: null })
-  options.onEvent({ type: 'end', turnId: 'turn-1', phase: 'planning' }); await flushPromises()
+  options.onEvent({ id: '4-0', type: 'end', turnId: 'turn-1', phase: 'planning' }); await flushPromises()
   expect(page.find('.run-draft').exists()).toBe(false)
   expect(page.text()).toContain('小狗追球的正式要求'); expect(options.signal.aborted).toBe(true)
   expect(page.get('.autonomous-run-card details').attributes('open')).toBeDefined()
-  options.onEvent({ type: 'delta', turnId: 'turn-1', phase: 'planning', text: '迟到片段' }); await flushPromises()
+  options.onEvent({ id: '5-0', type: 'delta', turnId: 'turn-1', phase: 'planning', text: '迟到片段' }); await flushPromises()
   expect(page.text()).not.toContain('迟到片段')
-  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', undefined)
+  expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', options.signal)
 })
 
-it('自主文字流断开退回原进度查询，不重连模型，离页释放订阅', async () => {
+it('同一对话串行：另一轮执行时旧参考图不能通过确认按钮启动', async () => {
+  const page = await openPage([
+    savedTurn({ run: { ...autonomousRun, turnId: 'turn-1', status: 'awaiting_image_approval' },
+      referenceImage: { turnId: 'turn-1', status: 'succeeded', assetId: 'old-image', errorMessage: null } }),
+    savedTurn({ id: 'turn-2', run: { ...autonomousRun, status: 'running' } }),
+  ])
+  const button = page.findAll('button').find(item => item.text().includes('用这张参考图继续生成'))!
+  expect(button.attributes('disabled')).toBeDefined()
+  await button.trigger('click')
+  expect(requestCreationRun).not.toHaveBeenCalled()
+  expect(observeCreationRunText).toHaveBeenCalledTimes(1)
+  expect(vi.mocked(observeCreationRunText).mock.calls[0]![1]).toBe('turn-2')
+})
+
+it('单轮订阅：同一轮状态变化不重连，切对话和离页清理连接及查询', async () => {
   vi.useFakeTimers()
-  vi.mocked(observeCreationRunText).mockRejectedValueOnce(new Error('断开'))
+  const run = { ...autonomousRun, turnId: 'turn-1', status: 'queued' as const }
+  const page = await openPage([savedTurn({ run })])
+  const first = vi.mocked(observeCreationRunText).mock.calls[0]![2]
+  vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'running' },
+    assistantContent: null, generationPrompt: null, referenceImage: null, task: null })
+  await vi.advanceTimersByTimeAsync(3000)
+  await flushPromises()
+  expect(observeCreationRunText).toHaveBeenCalledTimes(1)
+  expect(first.signal.aborted).toBe(false)
+
+  vi.mocked(getConversationDetail).mockResolvedValueOnce({ id: 'conversation-b', title: 'B',
+    createdAt: timestamp, updatedAt: timestamp,
+    turns: [savedTurn({ id: 'turn-b', run: { ...run, turnId: 'turn-b' } })] })
+  page.findComponent({ name: 'CreationHistoryPanel' }).vm.$emit('select-chat', 'conversation-b')
+  await flushPromises()
+  const second = vi.mocked(observeCreationRunText).mock.calls[1]![2]
+  expect(first.signal.aborted).toBe(true)
+  expect(second.signal.aborted).toBe(false)
+  expect(observeCreationRunText).toHaveBeenCalledTimes(2)
+  first.onEvent({ id: '1-0', type: 'delta', turnId: 'turn-1', phase: 'planning', text: '旧对话的迟到文字' })
+  second.onEvent({ id: '2-0', type: 'draft', turnId: 'turn-b', phase: 'planning', text: 'B的文字' })
+  await flushPromises()
+  expect(page.get('.run-draft').text()).toContain('B的文字')
+  expect(page.text()).not.toContain('旧对话的迟到文字')
+
+  page.unmount()
+  wrapper = undefined
+  expect(second.signal.aborted).toBe(true)
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(requestCreationRun).toHaveBeenCalledTimes(1)
+  expect(createVideoTask).not.toHaveBeenCalled()
+})
+
+it('自主文字流断开保留草稿并显示重连提示，进度查询仍可得到最终结果，离页释放订阅', async () => {
+  vi.useFakeTimers()
   const run = { ...autonomousRun, turnId: 'turn-1', status: 'running' as const }
   const page = await openPage([savedTurn({ run })])
+  const options = vi.mocked(observeCreationRunText).mock.calls[0]![2]
+  options.onEvent({ id: '1-0', type: 'snapshot', turnId: 'turn-1', draft: { phase: 'planning', text: '已收到的文字' } })
+  options.onConnectionError?.('实时文字连接已断开，正在重连')
+  await flushPromises()
   expect(page.text()).toContain('实时文字连接已断开')
+  expect(page.get('.run-draft').text()).toContain('已收到的文字')
   vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'completed' }, assistantContent: null, generationPrompt: null,
     referenceImage: null, task: { taskId: 'task-1', status: 'succeeded', assetId: 'asset-1', duration: 5 }, resultSummaryState: 'completed', resultSummary: '已保存' })
   await vi.advanceTimersByTimeAsync(3000); await flushPromises()
@@ -395,43 +477,6 @@ describe('基于成功视频方案继续创作', () => {
     return savedTurn({ id: 'source', prompt: '旧的小狗视频', firstFrameAssetId: 'source-frame',
       generationTasks: [{ id: 'source-task', status: 'succeeded', ratio: '16:9', duration: 5, resolution: '720p', videoUrl: '/source.mp4', errorMessage: null, createdAt: timestamp, asset: { id: 'source-asset' } }] })
   }
-  it('检索候选引用精确任务而非来源轮的最后版本，选择零提交、取消清来源、发送复用原协议', async () => {
-    const source = sourceTurn()
-    source.generationTasks.push({ ...source.generationTasks[0]!, id: 'newer-task', videoUrl: '/newer.mp4', asset: { id: 'newer-asset' } })
-    const match = { taskId: 'source-task', sourceTurnId: 'source', assetId: 'source-asset', name: '找到的旧版小狗视频',
-      matchedKeywords: ['小狗'], missingKeywords: [], evidence: [{ kind: 'name' as const, text: '旧版小狗' }] }
-    const search = savedTurn({ id: 'search', firstFrameAssetId: 'unrelated-frame', run: { ...autonomousRun, turnId: 'search', status: 'needs_input',
-      videoSearch: { keywords: ['小狗'], totalVideos: 2, observedVideos: 0, matches: [match] } } })
-    const page = await openPage([source, search])
-    const input = page.findComponent({ name: 'InputComposer' })
-    await page.get('.reference-video-button').trigger('click')
-    expect(input.attributes('video-reference-label')).toBe(match.name)
-    expect(input.attributes('first-frame-url')).toBe('/api/assets/source-frame/file')
-    expect(addConversationTurn).not.toHaveBeenCalled()
-    expect(requestConversationReply).not.toHaveBeenCalled()
-    expect(createVideoTask).not.toHaveBeenCalled()
-    input.vm.$emit('removeVideoReference'); await flushPromises()
-    expect(input.attributes('video-reference-label')).toBeUndefined()
-    await page.get('.reference-video-button').trigger('click')
-    vi.mocked(addConversationTurn).mockResolvedValueOnce({ id: 'continued', conversationId: 'conversation-1', prompt: '镜头近一点，先给方案', mode: 'agent', ratio: '16:9', createdAt: timestamp, updatedAt: timestamp, videoReference: snapshot })
-    vi.mocked(requestConversationReply).mockResolvedValueOnce({ turnId: 'continued', assistantContent: '请确认新方案', generationPrompt: '小狗近景玩球', action: 'prepare_video', executionState: 'idle', executionError: null, task: null })
-    input.vm.$emit('submit', { prompt: '镜头近一点，先给方案', mode: 'agent', ratio: '16:9', image: null, autonomyConsent: 'one_image_one_video_5s' })
-    await flushPromises()
-    expect(addConversationTurn).toHaveBeenCalledWith('conversation-1', expect.objectContaining({ sourceTaskId: 'source-task', firstFrameAssetId: 'source-frame' }))
-    expect(page.get('.saved-video-reference').text()).toContain(snapshot.prompt)
-    expect(confirmAgentGeneration).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
-  })
-
-  it('检索历史中的来源已被删除时提示重查，不默认为最近视频', async () => {
-    const page = await openPage([savedTurn({ run: { ...autonomousRun, turnId: 'turn-1', status: 'needs_input', videoSearch: {
-      keywords: ['小狗'], totalVideos: 1, observedVideos: 0, matches: [{ taskId: 'deleted-task', sourceTurnId: 'deleted-turn', assetId: 'old-asset', name: '已删除来源', matchedKeywords: ['小狗'], missingKeywords: [], evidence: [] }],
-    } } })])
-    await page.get('.reference-video-button').trigger('click')
-    expect(page.text()).toContain('来源已不在当前对话')
-    expect(page.findComponent({ name: 'InputComposer' }).attributes('video-reference-label')).toBeUndefined()
-    expect(addConversationTurn).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
-  })
-
   it('引用旧视频选择其首帧而非最新图片，只有提交后才保存来源，不自动生成', async () => {
     const page = await openPage([sourceTurn(), savedTurn({ id: 'latest', firstFrameAssetId: 'latest-frame' })])
     const input = page.findComponent({ name: 'InputComposer' })
@@ -669,20 +714,23 @@ describe('共享任务状态与页面归属', () => {
     expect(getVideoTask).not.toHaveBeenCalled()
     expect(alert).not.toHaveBeenCalled()
   })
-  it('离开页面后仍查询；返回历史消费已完成状态，不重复GET或自动调用模型总结', async () => {
+  it('离开页面后全局SSE仍接收完成；返回历史消费结果，不重复GET或调用模型总结', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       vi.mocked(getVideoTask).mockResolvedValueOnce({ taskId: 'task-1', status: 'running', videoUrl: null, assetId: null, duration: 5, errorMessage: null })
       const page = await openPage([generatingTurn()])
       page.unmount(); wrapper = undefined
-      await vi.advanceTimersByTimeAsync(3000); await flushPromises()
+      const calls = vi.mocked(observeVideoTasks).mock.calls
+      calls[calls.length - 1]![1].onTask({ taskId: 'task-1', status: 'succeeded',
+        videoUrl: null, assetId: 'asset-1', duration: 5, errorMessage: null })
+      await flushPromises()
       expect(useVideoTasksStore().tasks['task-1']!.status).toBe('succeeded')
-      expect(getVideoTask).toHaveBeenCalledTimes(2)
+      expect(getVideoTask).toHaveBeenCalledOnce()
       expect(requestAgentResult).not.toHaveBeenCalled()
       const restored = await openPage([generatingTurn()]) // 数据库夹具仍running，不能倒退应用中已观察到的终态。
       expect(restored.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
       expect(restored.text()).toContain('让 Agent 交付结果（按需核对画面）')
-      expect(getVideoTask).toHaveBeenCalledTimes(2)
+      expect(getVideoTask).toHaveBeenCalledOnce()
       expect(requestAgentResult).not.toHaveBeenCalled(); expect(createVideoTask).not.toHaveBeenCalled()
     } finally { useVideoTasksStore().stopAll(); vi.useRealTimers() }
   })
@@ -697,22 +745,27 @@ describe('共享任务状态与页面归属', () => {
     expect(page.text()).toContain('这是B的需求')
     expect(page.text()).not.toContain('视频任务：')
     expect(useCreationHistoryStore().activeConversationId).toBe('conversation-b')
-    await useVideoTasksStore().refresh('task-1'); await flushPromises()
+    const calls = vi.mocked(observeVideoTasks).mock.calls
+    calls[calls.length - 1]![1].onTask({ taskId: 'task-1', status: 'succeeded',
+      videoUrl: null, assetId: 'asset-1', duration: 5, errorMessage: null })
+    await flushPromises()
+    expect(useVideoTasksStore().completedConversations.has('conversation-1')).toBe(true)
+    expect(useVideoTasksStore().completedConversations.has('conversation-b')).toBe(false)
     expect(page.text()).not.toContain('视频任务：已完成')
     expect(page.get('#turn-turn-b').classes()).toContain('is-target-turn')
     expect(scroll).toHaveBeenCalled()
     expect(requestAgentResult).not.toHaveBeenCalled()
   })
-  it('查询失败显示暂停而不是生成失败，在原消息中重新查询，不重新生成', async () => {
+  it('查询失败显示进度提示而不是生成失败，在原消息中重新查询，不重新生成', async () => {
     vi.mocked(getVideoTask).mockRejectedValueOnce(new Error('offline'))
     const page = await openPage([generatingTurn()])
-    expect(page.text()).toContain('任务查询已暂停：offline')
+    expect(page.text()).toContain('任务进度提示：offline')
     expect(page.text()).toContain('视频任务：生成中')
     await page.findAll('button').find(button => button.text() === '重新查询')!.trigger('click')
     await flushPromises()
     expect(getVideoTask).toHaveBeenCalledTimes(2)
     expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
-    expect(page.text()).not.toContain('任务查询已暂停')
+    expect(page.text()).not.toContain('任务进度提示')
     expect(page.find('.task-center-trigger').exists()).toBe(false)
     expect(createVideoTask).not.toHaveBeenCalled()
   })

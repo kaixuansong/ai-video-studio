@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   height: vi.fn<() => Promise<number>>(),
   codec: vi.fn<() => Promise<string>>(),
   getSample: vi.fn<(time: number) => Promise<unknown>>(),
+  samples: vi.fn<(time: number) => AsyncIterable<unknown>>(),
+  samplesAtTimestamps: vi.fn<(times: number[]) => AsyncIterable<unknown>>(),
   dispose: vi.fn<() => void>(),
   decoderOptions: vi.fn<(options: unknown) => void>(),
 }))
@@ -26,6 +28,8 @@ vi.mock('mediabunny', () => ({
   VideoSampleSink: class {
     constructor(_track: unknown, options: unknown) { mocks.decoderOptions(options) }
     getSample = mocks.getSample
+    samples = mocks.samples
+    samplesAtTimestamps = mocks.samplesAtTimestamps
   },
 }))
 
@@ -38,6 +42,7 @@ beforeEach(() => {
   mocks.width.mockResolvedValue(1920)
   mocks.height.mockResolvedValue(1080)
   mocks.codec.mockResolvedValue('avc')
+  mocks.getSample.mockResolvedValue({ timestamp: 0.04 })
   mocks.track.mockResolvedValue({
     canDecode: mocks.canDecode,
     getFirstTimestamp: mocks.first,
@@ -63,11 +68,61 @@ describe('媒体读取边界', () => {
     expect(mocks.getSample).toHaveBeenLastCalledWith(5.04)
     await reader.getSample(-1)
     expect(mocks.getSample).toHaveBeenLastCalledWith(0.04)
+    expect(mocks.samples).not.toHaveBeenCalled()
     await expect(reader.getSample(Number.NaN)).rejects.toThrow('有效数字')
     reader.dispose()
     reader.dispose()
     expect(mocks.dispose).toHaveBeenCalledTimes(1)
     await expect(reader.getSample(1)).rejects.toThrow('请先读取')
+  })
+
+  it('单点查不到导出视频的帧时，回退到迭代取帧并结束迭代', async () => {
+    const frame = { timestamp: 1.033 }
+    const finish = vi.fn()
+    mocks.getSample.mockResolvedValueOnce(null)
+    mocks.samples.mockImplementationOnce(async function* () {
+      try { yield frame } finally { finish() }
+    })
+    const reader = createFrameReader('/api/assets/exported/file', vi.fn())
+    await reader.readMetadata()
+    expect(await reader.getSample(1)).toBe(frame)
+    expect(mocks.samples).toHaveBeenCalledExactlyOnceWith(1.04)
+    expect(finish).toHaveBeenCalledOnce()
+    reader.dispose()
+  })
+
+  it('批量时间点只调用一次取帧迭代，保持非零轨道起点映射', async () => {
+    mocks.samplesAtTimestamps.mockImplementationOnce(async function* () {
+      yield { timestamp: .54 }
+      yield { timestamp: 1.54 }
+    })
+    const reader = createFrameReader('/api/assets/a/file', vi.fn())
+    await reader.readMetadata()
+    const frames = []
+    for await (const frame of reader.getSamples([.5, 1.5])) frames.push(frame)
+    expect(mocks.samplesAtTimestamps).toHaveBeenCalledExactlyOnceWith([.54, 1.54])
+    expect(frames).toHaveLength(2)
+    expect(mocks.getSample).not.toHaveBeenCalled()
+    reader.dispose()
+  })
+
+  it('批量取帧遇到空值时，仅补读缺少的那一帧', async () => {
+    mocks.samplesAtTimestamps.mockImplementationOnce(async function* () {
+      yield null
+      yield { timestamp: 1.54 }
+    })
+    const finish = vi.fn()
+    mocks.samples.mockImplementationOnce(async function* () {
+      try { yield { timestamp: .55 } } finally { finish() }
+    })
+    const reader = createFrameReader('/api/assets/a/file', vi.fn())
+    await reader.readMetadata()
+    const frames = []
+    for await (const frame of reader.getSamples([.5, 1.5])) frames.push(frame)
+    expect(mocks.samples).toHaveBeenCalledExactlyOnceWith(.54)
+    expect(frames).toEqual([{ timestamp: .55 }, { timestamp: 1.54 }])
+    expect(finish).toHaveBeenCalledOnce()
+    reader.dispose()
   })
 
   it.each([

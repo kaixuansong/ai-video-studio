@@ -6,6 +6,7 @@ import { VideoTasksModule } from '../video-tasks/video-tasks.module.js'
 import { AssetsModule } from '../assets/assets.module.js'
 import { ReferenceImagesService } from './reference-images.service.js'
 import { CreationRunsService } from './creation-runs.service.js'
+import { CreationTextStreams } from './creation-text-streams.js'
 
 @Module({
     imports:[
@@ -14,6 +15,6 @@ import { CreationRunsService } from './creation-runs.service.js'
         AssetsModule
     ],
     controllers: [ConversationsController],
-    providers: [ConversationsService, ReferenceImagesService, CreationRunsService],
+    providers: [ConversationsService, ReferenceImagesService, CreationRunsService, CreationTextStreams],
 })
 export class ConversationsModule {}

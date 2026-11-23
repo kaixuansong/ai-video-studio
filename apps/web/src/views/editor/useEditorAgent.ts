@@ -23,54 +23,56 @@ import type { EditorGenerationSource } from '@/shared/api/editorGenerations'
 type PendingEdit = {
   // 这条建议属于哪个前端片段，不是视频资产ID。
   clipId: string
-  instruction: string
-  history: ClarificationTurn[]
-  snapshot: EditorSnapshot
-  proposal: Exclude<NonNullable<EditorAgentReply['proposal']>, { kind: 'generate_video' }>
-  status: 'pending' | 'applied' | 'discarded'
-  appliedRevision?: number
+  instruction: string // 产生这条建议的用户原话，应用后连同实际结果回传。
+  history: ClarificationTurn[] // 同一目标的澄清问答，不是工程撤销历史。
+  snapshot: EditorSnapshot // 请求时的素材、范围和版本，用于判断建议是否过期。
+  proposal: Exclude<NonNullable<EditorAgentReply['proposal']>, { kind: 'generate_video' }> // 已校验的本地编辑建议；新视频生成走项目创作卡片。
+  status: 'pending' | 'applied' | 'discarded' // 防止同一建议被反复应用。
+  appliedRevision?: number // 应用成功后的版本，用来识别用户后续又做了修改。
 }
 
 // 裁剪和字幕共用建议生命周期，工程数据及历史仍归EditorPage，不另建Agent执行框架。
 export function useEditorAgent(editor: {
-  getSelectedClipId: () => string | null
-  getRevision: () => number
-  getSnapshot: () => EditorSnapshot | null
-  getProjectContext: () => ProjectCreationSnapshot | null
-  isDragging: () => boolean
-  applyRange: (range: TrimRange) => boolean
-  applyProjectRange: (range: TrimRange) => ProjectTrimResult | null
-  applyProjectWithSubtitle: (range: TrimRange, subtitle: SubtitleInput) => ProjectSubtitleResult | null
-  insertSubtitle: (input: SubtitleInput) => Subtitle | null
-  insertSubtitles: (inputs: SubtitleInput[]) => Subtitle[] | null
-  previewRange: (range: TrimRange) => Promise<void>
-  stopPreview: () => void
-  onGenerationPrepared: () => void
+  getSelectedClipId: () => string | null // 当前视频片段，区分同一素材的不同引用。
+  getRevision: () => number // 页面当前编辑版本，撤销也递增。
+  getSnapshot: () => EditorSnapshot | null // 已选素材可编辑时的完整上下文。
+  getProjectContext: () => ProjectCreationSnapshot | null // 已保存项目身份，空项目也可请求创作。
+  isDragging: () => boolean // 交互未结束时，不与AI应用同时修改工程。
+  applyRange: (range: TrimRange) => boolean // 当前视频片段裁剪，接页面setTrimRange。
+  applyProjectRange: (range: TrimRange) => ProjectTrimResult | null // 按成片时间裁剪三轨。
+  applyProjectWithSubtitle: (range: TrimRange, subtitle: SubtitleInput) => ProjectSubtitleResult | null // 裁成片并添加字幕，合为一次历史。
+  insertSubtitle: (input: SubtitleInput) => Subtitle | null // 添加一条字幕并返回实际对象。
+  insertSubtitles: (inputs: SubtitleInput[]) => Subtitle[] | null // 批量字幕一次提交，返回实际对象。
+  previewRange: (range: TrimRange) => Promise<void> // 临时试听建议，不修改正式工程。
+  stopPreview: () => void // 退出临时预览。
+  onGenerationPrepared: () => void // 新生成方案已保存，通知页面刷新创作卡片。
 }) {
-  const instruction = ref('')
-  const generationSource = shallowRef<EditorGenerationSource | null>(null)
+  // 输入与澄清：只属于当前页面，不进入工程JSON或撤销栈。
+  const instruction = ref('') // 输入框当前文字，等待期间的新输入不能被旧回复清空。
+  const generationSource = shallowRef<EditorGenerationSource | null>(null) // 明确引用的旧生成方案，不默认取最新视频。
   // 输入草稿不属于工程；新建议落库后，它的首帧不会再跟随这里变化。
   const firstFrameAssetId = ref<string | null>(null)
-  const isFirstFrameBlocked = ref(false)
-  const isPlanning = ref(false)
-  const clarifications = ref<ClarificationTurn[]>([])
+  const isFirstFrameBlocked = ref(false) // 图片上传中或无效时，阻止携带未就绪首帧发送。
+  const isPlanning = ref(false) // 正在等待建议，用于按钮反馈和禁止重复提交。
+  const clarifications = ref<ClarificationTurn[]>([]) // 同一目标下已完成的问答。
   // 澄清可以属于片段，也可以属于空项目；不借用其他目标的旧问答。
   let clarificationTarget: { clipId: string | null; snapshot: EditorContext } | null = null
-  const clarificationLimitReached = computed(() => clarifications.value.length >= MAX_CLARIFICATION_TURNS)
-  const message = ref('')
-  const observation = shallowRef<EditorAgentReply['observation'] | null>(null)
-  const error = ref('')
-  const pending = shallowRef<PendingEdit | null>(null)
+  const clarificationLimitReached = computed(() => clarifications.value.length >= MAX_CLARIFICATION_TURNS) // 澄清上限提示。
+  const message = ref('') // 本次建议或追问的说明，不表示已经执行。
+  const observation = shallowRef<EditorAgentReply['observation'] | null>(null) // 本次真实媒体理解的依据，可能没有。
+  const error = ref('') // 请求建议或应用本地编辑的错误。
+  const pending = shallowRef<PendingEdit | null>(null) // 用户确认前保留的建议及应用状态。
   // 草稿独立于工程和模型原始调用，修改文字/时间不产生保存或撤销记录。
   const captionDrafts = ref<SubtitleInput[]>([])
-  const isPreviewingCaptions = ref(false)
-  const summary = ref('')
-  const summaryError = ref('')
-  const isSummarizing = ref(false)
-  let requestNumber = 0
-  let planController: AbortController | null = null
-  let summaryController: AbortController | null = null
+  const isPreviewingCaptions = ref(false) // 是否把字幕草稿临时叠到预览画面。
+  const summary = ref('') // 应用后模型对真实编辑回执的说明。
+  const summaryError = ref('') // 说明失败与编辑失败分开，不能因此回滚已成功的编辑。
+  const isSummarizing = ref(false) // 正在生成结果说明，不是正在生成视频。
+  let requestNumber = 0 // 每次清理递增，忽略旧目标的异步回包。
+  let planController: AbortController | null = null // 取消建议请求的前端等待。
+  let summaryController: AbortController | null = null // 取消结果说明的前端等待，不撤销已应用编辑。
 
+  // 请求后的工程或选择已变化时，旧建议只能查看，不能再应用。
   const isStale = computed(() => {
     const item = pending.value
     const current = editor.getSnapshot()
@@ -84,25 +86,29 @@ export function useEditorAgent(editor: {
       !sameSnapshot(item.snapshot, current)
     )
   })
+  // 字幕草稿校验集中在这里；按钮状态和错误展示共用结果。
+  const captionDraftError = computed(() => pending.value?.proposal.kind === 'add_video_captions' &&
+    !areValidCaptionDrafts(captionDrafts.value, pending.value.snapshot)
+    ? '每句需1～200字，位于所选片段的成片范围内，时长至少0.1秒，按序且不重叠；整条字幕轨最多100条。' : '')
+  // 预览和应用共用一个可用条件，点击函数不再重复检查相同的状态。
   const canUseProposal = computed(
     () =>
       pending.value?.status === 'pending' &&
       !isStale.value &&
-      (pending.value.proposal.kind !== 'add_video_captions' || areValidCaptionDrafts(captionDrafts.value, pending.value.snapshot)) &&
+      !captionDraftError.value &&
       !editor.isDragging() &&
       !isPlanning.value,
   )
-  const captionDraftError = computed(() => pending.value?.proposal.kind === 'add_video_captions' &&
-    !areValidCaptionDrafts(captionDrafts.value, pending.value.snapshot)
-    ? '每句需1～200字，位于所选片段的成片范围内，时长至少0.1秒，按序且不重叠；整条字幕轨最多100条。' : '')
+  // 只构造预览用字幕；确认时才由页面生成正式字幕ID并提交历史。
   const previewSubtitles = computed<Subtitle[]>(() => isPreviewingCaptions.value && canUseProposal.value
     ? captionDrafts.value.map((subtitle, index) => ({ ...subtitle, id: `caption-draft-${index}`, fontSize: 36, color: '#ffffff' })) : [])
-  const hasEditedAfterApply = computed(
+  const hasEditedAfterApply = computed( // 提醒结果说明对应旧版本，不代表后续编辑后的状态。
     () =>
       pending.value?.status === 'applied' &&
       editor.getRevision() !== pending.value.appliedRevision,
   )
 
+  // 取消网络等待并作废旧回包；不会撤回供应商已发生的推理费用。
   function cancelRequests() {
     requestNumber++
     planController?.abort()
@@ -113,6 +119,7 @@ export function useEditorAgent(editor: {
     isSummarizing.value = false
   }
 
+  // 切换目标或重新开始时清理本次会话；保留输入文字和首帧选择。
   function reset() {
     cancelRequests()
     pending.value = null
@@ -128,6 +135,7 @@ export function useEditorAgent(editor: {
     generationSource.value = null
   }
 
+  // “基于此方案修改”只准备输入引用，发送后才请求新建议。
   function beginGenerationRevision(source: EditorGenerationSource) {
     reset()
     // 只准备本地引用，保留用户尚未发送的文字；不请求模型、不生成、不修改工程。
@@ -135,6 +143,7 @@ export function useEditorAgent(editor: {
     firstFrameAssetId.value = source.firstFrameAssetId ?? null
   }
 
+  // 替换或移除首帧，保留来源方案，但旧建议不能再沿用。
   function setFirstFrame(id: string | null) {
     const source = generationSource.value
     reset() // 换图后旧澄清、待应用建议或迟到回执不能套用新输入。
@@ -148,6 +157,7 @@ export function useEditorAgent(editor: {
     if (clarifications.value.length) reset()
   })
 
+  // 发送当前目标和冻结快照：回复要么继续澄清，要么保存待应用编辑／新生成方案。
   async function propose() {
     const source = generationSource.value
     // 引用方案属于项目创作，不让当前选中视频把“改生成方案”误变成“裁剪原片”。
@@ -242,6 +252,7 @@ export function useEditorAgent(editor: {
     }
   }
 
+  // 仅预览片段范围或字幕草稿，不提交工程、不增加历史。
   async function preview() {
     if (!canUseProposal.value) return
     const item = pending.value!
@@ -252,15 +263,16 @@ export function useEditorAgent(editor: {
     }
   }
 
+  // 隐藏字幕草稿并恢复正式预览，草稿文本仍可继续修改。
   function stopCaptionPreview() {
     isPreviewingCaptions.value = false
     editor.stopPreview()
   }
 
+  // 确认后调用页面编辑入口，再上报真实回执；结果说明失败不重做编辑。
   async function apply() {
-    const item = pending.value
-    // 忙碌按钮只是交互反馈，执行函数内也必须重新检查，不能靠disabled保障正确性。
-    if (!item || !canUseProposal.value) return
+    if (!canUseProposal.value) return
+    const item = pending.value!
     const before = editor.getSnapshot()!
     let result: EditorResult
     if (item.proposal.kind === 'trim_video') {
@@ -289,7 +301,7 @@ export function useEditorAgent(editor: {
       const subtitle = editor.insertSubtitle(item.proposal.subtitle)
       if (!subtitle) { error.value = '未能添加字幕，请检查编辑器状态和字幕数量'; return }
       // 上报实际创建的字幕（包含程序生成的ID和默认样式），不是直接转发模型参数。
-      result = { status: 'applied', subtitle, revision: editor.getSnapshot()!.revision }
+      result = { status: 'applied', subtitle, revision: editor.getRevision() }
     }
     // 先消费建议，再等待网络，连点/重复回调不能再追加一条编辑历史。
     pending.value = { ...item, status: 'applied', appliedRevision: result.revision }
@@ -322,6 +334,7 @@ export function useEditorAgent(editor: {
     }
   }
 
+  // 放弃待应用建议；原工程没有变化，不需要补一条撤销。
   function discard() {
     if (pending.value?.status !== 'pending') return
     editor.stopPreview()

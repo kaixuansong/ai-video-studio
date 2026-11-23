@@ -50,7 +50,7 @@ describe('原视频理解', () => {
     expect(findTasks).toHaveBeenCalledTimes(2); expect(provider).not.toHaveBeenCalled();
   });
 
-  it('内容检索限定本对话成功视频，连接实际资产与成功观察、复用记录不重复加权，不读取媒体', async () => {
+  it('明确引用的来源只连接自己的成功观察，复用记录不重复，不读取媒体', async () => {
     const findTasks = vi.fn().mockResolvedValue([{ id: 'old-task', turnId: 'old-turn', asset: { id: 'a', name: '素材.mp4' } }]);
     const observation = { state: 'completed', assetId: 'a', mode: 'describe', content: '小狗追球。' };
     const findTurns = vi.fn().mockResolvedValue([
@@ -59,20 +59,20 @@ describe('原视频理解', () => {
       { id: 'other-asset', agentDecision: { videoObservation: { ...observation, assetId: 'unrelated' } } },
     ]);
     const instance = new VideoUnderstandingService({ generationTask: { findMany: findTasks }, creationTurn: { findMany: findTurns } } as unknown as PrismaService, config as unknown as ConfigService);
-    const call = { id: 'search', type: 'function' as const, function: { name: 'find_video', arguments: '{"keywords":["追球"]}' } };
-    const result = await instance.findVideos('c', call);
-    expect(findTasks.mock.calls[0]![0].where).toEqual({ turn: { conversationId: 'c' }, status: 'succeeded', kind: 'video', asset: { type: 'video' } });
-    expect(findTasks.mock.calls[0]![0].take).toBeUndefined();
+    const result = await instance.getSourceVideoContext('c', 'old-task');
+    expect(findTasks.mock.calls[0]![0].where).toEqual({ id: 'old-task', turn: { conversationId: 'c' }, status: 'succeeded', kind: 'video', asset: { type: 'video' } });
+    expect(findTasks.mock.calls[0]![0].take).toBe(1);
     expect(findTurns.mock.calls[0]![0].where).toEqual({ conversationId: 'c', OR: [
       { agentDecision: { path: '$.videoObservation.state', equals: 'completed' } },
       { agentDecision: { path: '$.terminalFeedback.review.state', equals: 'completed' } },
     ] });
-    expect(result).toMatchObject({ totalVideos: 1, observedVideos: 1, matches: [{ taskId: 'old-task', assetId: 'a',
-      evidence: [{ kind: 'describe', text: '小狗追球。', observationTurnId: 'original' }] }] });
+    expect(result).toMatchObject({ taskId: 'old-task', source: { assetId: 'a' },
+      observations: [{ mode: 'describe', content: '小狗追球。', turnId: 'original' }] });
+    expect(result.observations).toHaveLength(1);
     expect(provider).not.toHaveBeenCalled(); expect(readFile).not.toHaveBeenCalled();
   });
 
-  it('成功结果核对可用于检索，但失败观察、失败核对和错绑任务资产不能成为依据', async () => {
+  it('引用来源保留成功结果核对，但失败观察、失败核对和错绑任务资产不能成为依据', async () => {
     const findTasks = vi.fn().mockResolvedValue([{ id: 'latte-task', turnId: 'latte-turn', asset: { id: 'latte', name: '桂花拿铁' } }]);
     const review = { state: 'completed', taskId: 'latte-task', assetId: 'latte', content: '结尾手握杯柄。' };
     const findTurns = vi.fn().mockResolvedValue([
@@ -82,10 +82,8 @@ describe('原视频理解', () => {
       { id: 'wrong-asset', agentDecision: { terminalFeedback: { review: { ...review, assetId: 'unrelated', content: '杯柄：错绑资产不能用' } } } },
     ]);
     const instance = new VideoUnderstandingService({ generationTask: { findMany: findTasks }, creationTurn: { findMany: findTurns } } as unknown as PrismaService, config as unknown as ConfigService);
-    const call = { id: 'search-review', type: 'function' as const, function: { name: 'find_video', arguments: '{"keywords":["杯柄"]}' } };
-    const result = await instance.findVideos('c', call);
-    expect(result.observedVideos).toBe(1);
-    expect(result.matches[0]!.evidence).toEqual([{ kind: 'result_review', text: '结尾手握杯柄。', observationTurnId: 'valid' }]);
+    const result = await instance.getSourceVideoContext('c', 'latte-task');
+    expect(result.observations).toEqual([{ source: 'result_review', mode: 'describe', content: '结尾手握杯柄。', turnId: 'valid' }]);
     expect(provider).not.toHaveBeenCalled(); expect(readFile).not.toHaveBeenCalled();
   });
 

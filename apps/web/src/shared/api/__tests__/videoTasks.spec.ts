@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createVideoTask, getVideoTask } from '../videoTasks'
+import { createVideoTask, getVideoTask, observeVideoTasks } from '../videoTasks'
 
 afterEach(() => vi.unstubAllGlobals())
 describe('任务查询HTTP入口', () => {
@@ -24,4 +24,28 @@ describe('任务查询HTTP入口', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('查询服务暂不可用', { status: 502 })))
     await expect(getVideoTask('task-1')).rejects.toThrow('查询服务暂不可用')
   })
+})
+
+it('全局任务SSE解析状态，断流提示交给EventSource重连，释放时关闭连接', () => {
+  class Stream extends EventTarget {
+    static current: Stream
+    close = vi.fn()
+    onopen: (() => void) | null = null
+    onerror: (() => void) | null = null
+    constructor(readonly url: string) { super(); Stream.current = this }
+  }
+  vi.stubGlobal('EventSource', Stream)
+  const onTask = vi.fn(), onError = vi.fn(), onOpen = vi.fn()
+  const stop = observeVideoTasks(['a', 'b'], { onTask, onError, onOpen })
+  const stream = Stream.current
+  expect(stream.url).toBe('/api/video-tasks/events?ids=a%2Cb')
+  stream.onopen!()
+  const task = { taskId: 'a', status: 'succeeded', videoUrl: null, assetId: 'asset-a', duration: 5, errorMessage: null }
+  stream.dispatchEvent(new MessageEvent('task', { data: JSON.stringify({ type: 'task', task }) }))
+  expect(onTask).toHaveBeenCalledExactlyOnceWith(task)
+  stream.onerror!()
+  expect(onError).toHaveBeenCalledWith(expect.stringContaining('正在重连'))
+  stream.dispatchEvent(new MessageEvent('task', { data: '{broken' }))
+  expect(onError).toHaveBeenLastCalledWith(expect.stringContaining('数据不正确'))
+  stop(); expect(stream.close).toHaveBeenCalledOnce()
 })

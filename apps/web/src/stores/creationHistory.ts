@@ -1,5 +1,7 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
+import { getAssetFileUrl } from '@/shared/api/assets'
+import type { VideoTaskStatus, VideoRatio } from '@/shared/api/videoTasks'
 import type { CreationRun } from '@/shared/api/creationRuns'
 import type { VideoResultReview } from '@/shared/api/videoResultReview'
 import type { ImageObservation } from '@/shared/api/imageObservation'
@@ -27,14 +29,8 @@ export type ConversationMessage = ReferenceImageFields & {
   videoReference?: VideoReference | null
   videoUrl: string
   mode: 'agent' | 'video'
-  status:
-    | 'queued'
-    | 'running'
-    | 'cancelled'
-    | 'succeeded'
-    | 'failed'
-    | null
-  ratio: '16:9' | '9:16' | '1:1'
+  status: VideoTaskStatus | null // 视频任务状态；run.status是整轮创作状态。
+  ratio: VideoRatio
   duration: number | null
 
   isCreatingTask: boolean
@@ -80,7 +76,7 @@ export const useCreationHistoryStore = defineStore(
         conversationId,
       )
 
-      const messages = detail.turns.map((turn) => {
+      return detail.turns.map((turn) => {
         // 后端按时间从早到晚返回任务，
         // 最后一项就是这轮消息最近一次生成的任务。
         const latestTask =
@@ -92,7 +88,7 @@ export const useCreationHistoryStore = defineStore(
           turnId: turn.id,
           isImageReply: turn.isImageReply ?? false,
           run: turn.run ?? null,
-          taskId: latestTask?.id || null,
+          taskId: latestTask?.id ?? null,
           content: turn.prompt,
           assistantContent: turn.assistantContent ?? null,
           // 旧记录没有动作描述，不用普通正文兜底，防止追问被误生成。
@@ -118,11 +114,11 @@ export const useCreationHistoryStore = defineStore(
           firstFrameAssetId: turn.firstFrameAssetId ?? null,
           videoReference: turn.videoReference ?? null,
           imageUrl: turn.firstFrameAssetId
-            ? `/api/assets/${encodeURIComponent(turn.firstFrameAssetId)}/file` : '',
+            ? getAssetFileUrl(turn.firstFrameAssetId) : '',
 
           videoUrl: latestTask?.asset
-            ? `/api/assets/${encodeURIComponent(latestTask.asset.id)}/file`
-            : latestTask?.videoUrl || '',
+            ? getAssetFileUrl(latestTask.asset.id)
+            : latestTask?.videoUrl ?? '',
           mode: turn.mode,
 
           // 空任务数组只代表本地尚无记录；不能据此判定远端未创建并自动重发。
@@ -137,9 +133,6 @@ export const useCreationHistoryStore = defineStore(
           replyDraft: '',
         }
       })
-
-      // 这里只读取数据；是否切换当前对话由仍然存活的页面决定，旧回包不能抢走导航状态。
-      return messages
     }
 
     function startNewConversation() {

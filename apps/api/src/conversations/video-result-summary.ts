@@ -29,7 +29,7 @@ export function resultReviewMessages(review?: VideoResultReview): AgentChatMessa
 
 // 只允许一次只读核对：决策→实际读取→禁工具的最终说明。这里从不调用生成服务。
 export async function requestVideoResultSummary(config: ModelConfig, context: AgentChatMessage[], turnId: string, taskId: string,
-  options: ReviewOptions, onDelta?: (text: string) => void) {
+  options: ReviewOptions, onDelta?: (text: string) => void | Promise<void>) {
   const messages: AgentChatMessage[] = [
     { role: 'system', content: [
       '你负责交付指定视频任务，先区分任务成功与内容符合。succeeded且assetId存在才表示视频生成并保存；failed/cancelled只依据实际错误说明，不猜测额度或账户原因。',
@@ -72,7 +72,7 @@ export async function requestVideoResultSummary(config: ModelConfig, context: Ag
     { role: 'tool', tool_call_id: call.id, content: JSON.stringify(review) },
     { role: 'user', content: '请根据本次实际观察，用1～3句纯文本说明最关键的符合、不符合或无法判断及依据，不输出内部ID。只做交付说明，不再执行任何动作。' });
   // 两次文字流分段，避免把“准备核对”和最终结论连成一句。
-  if (reply.content) onDelta?.('\n\n');
+  if (reply.content) await onDelta?.('\n\n');
   const final = await requestAgentModel(config, messages, false, onDelta, [VIDEO_UNDERSTANDING_TOOL]);
   return { ...final, review };
 }

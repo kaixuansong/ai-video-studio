@@ -187,7 +187,7 @@ describe('已保存任务与方舟进度查询分离', () => {
     await expect(service.get('task-1')).resolves.toMatchObject({ status, assetId: null });
     expect(fetchMock).toHaveBeenCalledWith(
       'https://test.invalid/contents/generations/tasks/old-provider-task',
-      { headers: { Authorization: 'Bearer test-only' } },
+      { headers: { Authorization: 'Bearer test-only' }, signal: expect.any(AbortSignal) },
     );
     expect(updateTask).toHaveBeenCalledWith({
       where: { id: 'task-1' },

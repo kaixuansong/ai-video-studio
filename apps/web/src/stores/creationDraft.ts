@@ -1,29 +1,30 @@
-import { ref } from "vue";
-import { defineStore } from "pinia";
+import { ref } from 'vue'
+import { defineStore } from 'pinia'
+import type { VideoRatio } from '@/shared/api/videoTasks'
 
-type VideoRatio='16:9'|'9:16'|'1:1'
-export type CreationDraft={
+// 输入框提交、首页转交和创作页恢复共用同一份数据。
+export type CreationDraft = {
   autonomyConsent?: 'one_image_one_video_5s'
-    prompt:string
-    mode: 'agent' | 'video'
-    image: File | null
-    ratio: VideoRatio
+  imageReply?: true
+  replyImageTurnId?: string
+  prompt: string
+  mode: 'agent' | 'video'
+  image: File | null
+  ratio: VideoRatio
 }
-export const useCreationDraftStore=defineStore(
-    'creation-draft',
-    ()=>{
-        const draft=ref<CreationDraft|null>(null)
-        function saveDraft(data:CreationDraft){
-            draft.value=data
-        }
-        function takeDraft(){
-            const data=draft.value
-            draft.value=null
-            return data
-        }
-        return{
-            saveDraft,
-            takeDraft
-        }
-    }
-)
+
+export const useCreationDraftStore = defineStore('creation-draft', () => {
+  const draft = ref<CreationDraft | null>(null)
+
+  function saveDraft(data: CreationDraft) {
+    draft.value = data
+  }
+
+  function takeDraft() {
+    const data = draft.value
+    draft.value = null
+    return data
+  }
+
+  return { saveDraft, takeDraft }
+})

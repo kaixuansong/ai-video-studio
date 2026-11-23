@@ -1,7 +1,9 @@
 import { Controller,Get ,Body,Post,Param,Delete,HttpCode,HttpStatus } from "@nestjs/common";
 import { ConversationsService } from "./conversations.service.js";
 import type { CreateConversationInput } from './conversations.service.js'
-import { Headers, Res, HttpException } from '@nestjs/common';
+import { Headers, Res, HttpException, BadRequestException } from '@nestjs/common';
+import { once } from 'node:events';
+import type { RunTextEvent } from './creation-run-text.js';
 import type { Response } from 'express';
 import { ReferenceImagesService } from './reference-images.service.js';
 import { CreationRunsService } from './creation-runs.service.js';
@@ -17,22 +19,59 @@ export class ConversationsController{
     }
 
     @Get(':conversationId/turns/:turnId/run/events')
-    async streamRunText(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string, @Res() response: Response) {
+    async streamRunText(@Param('conversationId') conversationId: string, @Param('turnId') turnId: string,
+      @Headers('last-event-id') lastEventId: string | undefined, @Res() response: Response) {
       // 入口检查归属。连接只读取文字，不启动/恢复任何模型或生成任务。
       await this.creationRuns.snapshot(conversationId, turnId);
       if (response.destroyed) return;
+      if (lastEventId !== undefined && !/^\d+-\d+$/.test(lastEventId)) {
+        throw new BadRequestException('文字事件游标无效');
+      }
+      // 新页面先恢复内容和同一高水位游标；当前页重连则只补游标后的事件。
+      const needsSnapshot = lastEventId === undefined || !await this.creationRuns.canResumeText(turnId, lastEventId);
+      const snapshot = needsSnapshot ? { ...await this.creationRuns.textSnapshot(turnId), expired: lastEventId !== undefined } : null;
+      if (response.destroyed) return;
+      let cursor = snapshot?.id ?? lastEventId!;
+      const connection = new AbortController();
+      response.once('close', () => connection.abort());
       response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       response.setHeader('Cache-Control', 'no-cache, no-transform');
       response.setHeader('X-Accel-Buffering', 'no');
       response.flushHeaders();
-      const stop = this.creationRuns.observeText(turnId, event => {
-        if (!response.destroyed && !response.writableEnded) response.write(`event: text\ndata: ${JSON.stringify(event)}\n\n`);
-      });
+      const reader = this.creationRuns.openTextReader(turnId, connection.signal);
+      const send = async (event: RunTextEvent) => {
+        // 慢连接等待 drain，不无限往响应缓冲区堆积补发数据。
+        if (!response.write(`id: ${event.id}\nevent: text\ndata: ${JSON.stringify(event)}\n\n`)) {
+          await once(response, 'drain', { signal: connection.signal });
+        }
+      };
       // 注释心跳不会进入业务事件；关闭页面只清订阅和心跳，不取消后台工作。
       const heartbeat = setInterval(() => {
         if (!response.destroyed && !response.writableEnded) response.write(': keepalive\n\n');
       }, 15_000);
-      response.once('close', () => { clearInterval(heartbeat); stop(); });
+      try {
+        if (snapshot) await send(snapshot);
+        while (!connection.signal.aborted) {
+          const events = await reader.readAfter(cursor);
+          for (const event of events) {
+            if (connection.signal.aborted) break;
+            await send(event);
+            cursor = event.id;
+          }
+          // BLOCK超时且游标已过期时，用同一份快照重置内容和游标，读取已保存结果。
+          if (!events.length && !connection.signal.aborted && !await this.creationRuns.canResumeText(turnId, cursor)) {
+            const restored = { ...await this.creationRuns.textSnapshot(turnId), expired: true };
+            await send(restored);
+            cursor = restored.id;
+          }
+        }
+      } catch {
+        // 异常只断开接收端，由客户端带游标重连，不启动任何生成。
+        if (!connection.signal.aborted) response.destroy();
+      } finally {
+        clearInterval(heartbeat);
+        reader.close();
+      }
     }
 
     @Post(':conversationId/turns/:turnId/run/stop')

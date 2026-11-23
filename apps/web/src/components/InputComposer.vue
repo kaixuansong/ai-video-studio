@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
+import type { CreationDraft } from '@/stores/creationDraft'
+import type { VideoRatio } from '@/shared/api/videoTasks'
 // 只加载输入框实际使用的组件样式，不在应用入口引入整套主题。
 import 'element-plus/es/components/dropdown/style/css'
 import 'element-plus/es/components/dropdown-menu/style/css'
 import 'element-plus/es/components/dropdown-item/style/css'
 const props = defineProps<{
   disabled?: boolean
+  submitBlocked?: boolean // 后台创作未结束时保留草稿输入，只禁止发送下一轮。
   compact?: boolean // 创建页用紧凑布局；首页仍保留原来的大输入框。
   firstFrameUrl?: string // 已保存的本对话首帧；新选文件优先于它。
   firstFrameSource?: string // 父页面根据资产ID找到的参考图来源，不在输入框复制图片状态。
@@ -30,11 +33,10 @@ const imageError = ref('')
 const imageReady = ref(false)
 const canSubmit = computed(
     // 文本必填；选了图片就必须可读取且尺寸合法，不能带着错误退回纯文本生成。
-    () => !props.disabled && Boolean(prompt.value.trim()) && (isImageReply.value ||
+    () => !props.disabled && !props.submitBlocked && Boolean(prompt.value.trim()) && (isImageReply.value ||
         (!imageError.value && (!selectedImage.value || imageReady.value)))
 )
 
-type VideoRatio='16:9'| '9:16' | '1:1'
 const videoRatio=ref<VideoRatio>('16:9')
 
 function removeImage() {
@@ -86,7 +88,7 @@ function checkImageSize(event: Event) {
 }
 
 // 上传或轮次保存失败时让用户修正后再发；不会自动重试视频生成。
-function restoreInput(data: { prompt: string; image: File | null; mode: 'agent' | 'video'; ratio: VideoRatio }) {
+function restoreInput(data: CreationDraft) {
     prompt.value = data.prompt
     creationMode.value = data.mode
     videoRatio.value = data.ratio
@@ -142,17 +144,7 @@ const emit=defineEmits<{
     removeVideoReference: []
     removeImageRevision: []
     dismissImageReply: []
-    submit:[
-        data:{
-            prompt:string
-            mode:'agent'|'video'
-            image:File | null
-            ratio:VideoRatio
-            autonomyConsent?: 'one_image_one_video_5s'
-            imageReply?: true
-            replyImageTurnId?: string
-        }
-    ]
+    submit: [data: CreationDraft]
 }>()
 
 function submitCreation(){
@@ -301,7 +293,7 @@ onBeforeUnmount(removeImage)
         <button
           class="start-button"
           type="button"
-          :title="isImageReply ? '回复待确认参考图' : '发送'"
+          :title="submitBlocked ? '请等待当前创作结束' : isImageReply ? '回复待确认参考图' : '发送'"
           :disabled="!canSubmit"
           @click="submitCreation"
         >

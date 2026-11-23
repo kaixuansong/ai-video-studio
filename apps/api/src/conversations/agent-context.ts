@@ -3,7 +3,6 @@ import { readToolRecord, type AgentChatMessage, type ToolResult } from './agent-
 import { readVideoObservation, readImageObservation, videoObservationMessages } from '../video-tasks/video-understanding.service.js';
 import { resultReviewMessages } from './video-result-summary.js';
 import type { HistoryGroup } from './context-budget.js';
-import { readVideoSearch, videoSearchMessages } from './video-search.js';
 
 // 只消费调用方刚查询的事实；不查数据库、不调用模型或执行工具。
 type ContextTurn = {
@@ -21,9 +20,8 @@ type ContextTurn = {
 
 // 两种运行模式共用观察回放，读取中的记录不是已完成的工具结果。
 export function buildObservationMessages(record: unknown): AgentChatMessage[] {
-  const search = readVideoSearch(record);
-  return [...(search ? videoSearchMessages(search) : []), ...[readVideoObservation(record), readImageObservation(record)]
-    .flatMap(observation => observation && observation.state !== 'processing' ? videoObservationMessages(observation) : [])];
+  return [readVideoObservation(record), readImageObservation(record)]
+    .flatMap(observation => observation && observation.state !== 'processing' ? videoObservationMessages(observation) : []);
 }
 
 // 新创作历史按完整轮次分组，保留工具请求和回执的配对；当前轮另作必要上下文，避免重复发送。

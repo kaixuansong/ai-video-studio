@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { Prisma } from '../generated/prisma/client.js';
 import type { AgentChatMessage, AgentToolCall, AgentToolRecord } from '../conversations/agent-tools.js';
-import { parseSearchKeywords, rankVideoSources, type SearchableVideo, type VideoSearch, type SourceVideoContext } from '../conversations/video-search.js';
+import type { SourceVideoContext, SourceVideoObservation } from '../conversations/source-video-context.js';
 
 // 修改读图指令、抽帧策略或转写规则时递增，避免复用旧读取策略的结果。
 const OBSERVATION_VERSION = 1;
@@ -89,27 +89,13 @@ export class VideoUnderstandingService {
     return tasks.map(task => ({ taskId: task.id, sourceTurnId: task.turnId, assetId: task.asset!.id, name: task.asset!.name }));
   }
 
-  async findVideos(conversationId: string, call: AgentToolCall): Promise<VideoSearch> {
-    const keywords = parseSearchKeywords(call);
-    const videos = await this.loadSearchableVideos(conversationId);
-    return { call, keywords, totalVideos: videos.length, observedVideos: videos.filter(video => video.observations.length).length,
-      matches: rankVideoSources(videos, keywords) };
-  }
-
   async getSourceVideoContext(conversationId: string, taskId: string): Promise<SourceVideoContext> {
-    const [video] = await this.loadSearchableVideos(conversationId, taskId);
-    if (!video) return { taskId, source: null, observations: [] };
-    return { taskId, source: { sourceTurnId: video.sourceTurnId, assetId: video.assetId, name: video.name },
-      observations: video.observations.slice(0, 2) };
-  }
-
-  private async loadSearchableVideos(conversationId: string, taskId?: string): Promise<SearchableVideo[]> {
-    // 搜索覆盖本对话成功视频，不受给规划模型预览的前20条身份列表限制。
-    const tasks = await this.prisma.generationTask.findMany({
-      where: { turn: { conversationId }, status: 'succeeded', kind: 'video', asset: { type: 'video' }, ...(taskId ? { id: taskId } : {}) },
-      orderBy: { createdAt: 'desc' }, select: { id: true, turnId: true, asset: { select: { id: true, name: true } } },
+    // 只读取用户明确选择的来源，不扫描或匹配其它视频。
+    const [task] = await this.prisma.generationTask.findMany({
+      where: { id: taskId, turn: { conversationId }, status: 'succeeded', kind: 'video', asset: { type: 'video' } },
+      take: 1, select: { id: true, turnId: true, asset: { select: { id: true, name: true } } },
     });
-    if (!tasks.length) return [];
+    if (!task) return { taskId, source: null, observations: [] };
     const turns = await this.prisma.creationTurn.findMany({
       where: { conversationId, OR: [
         { agentDecision: { path: '$.videoObservation.state', equals: 'completed' } },
@@ -117,35 +103,32 @@ export class VideoUnderstandingService {
       ] },
       orderBy: { createdAt: 'desc' }, select: { id: true, agentDecision: true },
     });
-    const observations = new Map<string, SearchableVideo['observations']>();
+    const observations: SourceVideoObservation[] = [];
     const seen = new Set<string>();
-    const taskAssets = new Map(tasks.map(task => [task.id, task.asset!.id]));
     for (const turn of turns) {
       const observation = readVideoObservation(turn.agentDecision);
       const review = (turn.agentDecision as AgentToolRecord | null)?.terminalFeedback?.review;
-      const candidates: (SearchableVideo['observations'][number] & { assetId: string })[] = [];
+      const candidates: SourceVideoObservation[] = [];
       // OR查询可能只命中其中一种记录，分别检查成功状态，再建立资产关联。
-      if (observation?.state === 'completed' && observation.assetId) candidates.push({
-        assetId: observation.assetId, turnId: observation.reusedFromTurnId ?? turn.id,
+      if (observation?.state === 'completed' && observation.assetId === task.asset!.id) candidates.push({
+        turnId: observation.reusedFromTurnId ?? turn.id,
         mode: observation.mode, content: observation.content!,
         ...(observation.question ? { question: observation.question } : {}),
         ...(observation.observedAt ? { observedAt: observation.observedAt } : {}),
       });
-      if (review?.state === 'completed' && review.assetId && taskAssets.get(review.taskId) === review.assetId) candidates.push({
-        assetId: review.assetId, turnId: turn.id, mode: 'describe', content: review.content!, source: 'result_review',
+      if (review?.state === 'completed' && review.taskId === taskId && review.assetId === task.asset!.id) candidates.push({
+        turnId: turn.id, mode: 'describe', content: review.content!, source: 'result_review',
         ...(review.question ? { question: review.question } : {}),
       });
-      for (const { assetId, ...entry } of candidates) {
-        const key = `${assetId}:${entry.turnId}:${entry.source ?? 'observation'}`;
-        if (seen.has(key)) continue; // 复用回执不作为多份独立观察给素材加权。
+      for (const entry of candidates) {
+        const key = `${entry.turnId}:${entry.source ?? 'observation'}`;
+        if (seen.has(key)) continue; // 复用回执只保留最初的一份观察。
         seen.add(key);
-        const entries = observations.get(assetId) ?? [];
-        entries.push(entry);
-        observations.set(assetId, entries);
+        observations.push(entry);
       }
     }
-    return tasks.map(task => ({ taskId: task.id, sourceTurnId: task.turnId!,
-      assetId: task.asset!.id, name: task.asset!.name, observations: observations.get(task.asset!.id) ?? [] }));
+    return { taskId, source: { sourceTurnId: task.turnId!, assetId: task.asset!.id, name: task.asset!.name },
+      observations: observations.slice(0, 2) };
   }
 
   async executeTool(conversationId: string, turnId: string, previous: unknown, call: AgentToolCall,

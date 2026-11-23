@@ -139,9 +139,24 @@ model CreationRun {
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   turn          CreationTurn @relation(fields: [turnId], references: [id], onDelete: Cascade)
+  textEvents    CreationTextEvent[]
 
   @@index([status])
   @@map("creation_runs")
+}
+
+// 旧版文字日志表：已迁往Redis Streams，不再读写；保留已有数据，不执行破坏性删表。
+model CreationTextEvent {
+  id        Int      @id @default(autoincrement())
+  turnId    String
+  type      String
+  phase     String
+  text      String?  @db.LongText
+  createdAt DateTime @default(now())
+  run       CreationRun @relation(fields: [turnId], references: [turnId], onDelete: Cascade)
+
+  @@index([turnId, id])
+  @@map("creation_text_events")
 }
 
 // 同步生图也要保存执行归属。一个方案只执行一次；改图需要新轮次，不能刷新重放。

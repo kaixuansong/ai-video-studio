@@ -39,6 +39,7 @@ function makeReader(): FrameReader {
   return {
     readMetadata: vi.fn().mockResolvedValue(info),
     getSample: vi.fn().mockImplementation(async () => sample()),
+    getSamples: vi.fn().mockImplementation(async function* () { yield sample() }),
     dispose: vi.fn(),
   }
 }

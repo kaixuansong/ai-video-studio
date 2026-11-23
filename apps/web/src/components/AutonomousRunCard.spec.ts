@@ -29,7 +29,7 @@ it('引用视频观察从只读快照恢复，区别来源缺失和无观察，�
   wrapper.unmount()
 })
 
-it('检索候选与依据从只读快照展示，不自动选素材、生成或播放', async () => {
+it('旧快照里的检索字段被忽略，不再显示候选入口，历史正文仍能展示', async () => {
   const videoSearch = { keywords: ['小狗', '追球'], totalVideos: 21, observedVideos: 2, matches: [
     { taskId: 'video-old', sourceTurnId: 'old', assetId: 'asset-old', name: '小狗.mp4',
       matchedKeywords: ['小狗'], missingKeywords: ['追球'], evidence: [{ kind: 'name', text: '小狗.mp4' }, { kind: 'result_review', text: '画面中有小狗。' }] },
@@ -40,23 +40,15 @@ it('检索候选与依据从只读快照展示，不自动选素材、生成或�
   const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(snapshot)))
   vi.stubGlobal('fetch', fetchMock)
   const result = await requestCreationRun('c', 't')
-  const wrapper = mount(AutonomousRunCard, { props: { run: result.run, canModify: true } })
-  expect(wrapper.get('.video-search').attributes('open')).toBeUndefined()
-  expect(wrapper.get('.video-search').text()).toContain('未命中：追球')
+  const wrapper = mount(AutonomousRunCard, { props: { run: result.run } })
+  expect(result.run).not.toHaveProperty('videoSearch')
+  expect(wrapper.find('.video-search').exists()).toBe(false)
+  expect(wrapper.find('.reference-video-button').exists()).toBe(false)
   expect(wrapper.get('.run-message strong').text()).toBe('小狗素材')
   expect(wrapper.get('.run-message code').text()).toBe('demo-id')
-  expect(wrapper.get('.video-search').text()).toContain('生成后画面核对：画面中有小狗。')
-  expect(wrapper.get('.video-search a').attributes('href')).toBe('/api/assets/asset-old/file')
   expect(wrapper.find('video').exists()).toBe(false)
   expect(fetchMock).toHaveBeenCalledOnce()
   expect(fetchMock.mock.calls[0]?.[1]?.method).toBe('GET')
-  await wrapper.get('.reference-video-button').trigger('click')
-  expect(wrapper.emitted('referenceVideo')).toEqual([[result.run.videoSearch!.matches[0]]])
-  expect(fetchMock).toHaveBeenCalledOnce() // 候选选择交给父页面，不在卡片执行生成。
-  await wrapper.setProps({ canModify: false })
-  expect(wrapper.get('.reference-video-button').attributes('disabled')).toBeDefined()
-  await wrapper.setProps({ run: { ...result.run, videoSearch: { ...videoSearch, matches: [] } } })
-  expect(wrapper.text()).toContain('未找到匹配')
   expect(wrapper.emitted('confirmImage')).toBeUndefined()
   wrapper.unmount()
 })

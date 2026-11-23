@@ -1,0 +1,14 @@
+# 启动：docker compose -f compose.redis.yml up -d
+# 仅绑定本机，不把无密码Redis暴露到公网。不要使用down -v清理已有数据。
+services:
+  redis:
+    image: redis:7.4-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - creation-redis:/data
+    restart: unless-stopped
+
+volumes:
+  creation-redis:

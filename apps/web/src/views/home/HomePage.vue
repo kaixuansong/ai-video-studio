@@ -2,21 +2,13 @@
 import { useRouter } from 'vue-router'
 import AppSidebar from '@/components/AppSidebar.vue'
 import InputComposer from '@/components/InputComposer.vue'
-import { useCreationDraftStore } from '@/stores/creationDraft'
+import { useCreationDraftStore, type CreationDraft } from '@/stores/creationDraft'
 
 
 const router = useRouter()
 const creationDraftStore=useCreationDraftStore()
 
-type ComposerSubmitData={
-  autonomyConsent?: 'one_image_one_video_5s'
-  prompt:string
-  mode:'agent'|'video'
-  image:File|null
-  ratio: '16:9' | '9:16' | '1:1'
-}
-
-function startCreation(data:ComposerSubmitData) {
+function startCreation(data: CreationDraft) {
  creationDraftStore.saveDraft(data)
   void router.push('/create')
 }

@@ -231,13 +231,35 @@ describe('首帧图片随用户轮次持久化', () => {
   function inputService(image: { type: string } | null = { type: 'image' }) {
     const db = {
       asset: { findUnique: vi.fn().mockResolvedValue(image) },
-      conversation: { create: vi.fn().mockResolvedValue({ id: 'conversation-1', turns: [{ id: 'turn-1' }] }), findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn() },
+      conversation: { create: vi.fn().mockResolvedValue({ id: 'conversation-1', turns: [{ id: 'turn-1' }] }), findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1', turns: [] }), update: vi.fn() },
       creationTurn: { create: vi.fn().mockResolvedValue({ id: 'turn-1' }) },
     };
     const runner = { start: vi.fn() };
     return { db, runner, instance: new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, runner as unknown as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService) };
   }
   const input = { autonomyConsent: 'one_image_one_video_5s', prompt: '让图片动起来', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'image-a' } as const;
+  it('同一对话串行：数据库中有未结束轮次时拒绝新增，不启动模型或生成', async () => {
+    const { db, instance, runner } = inputService();
+    db.conversation.findUnique.mockResolvedValueOnce({ id: 'conversation-1', turns: [{ id: 'busy-turn' }] });
+    await expect(instance.addTurn('conversation-1', input)).rejects.toThrow('等待本轮结束');
+    expect(db.creationTurn.create).not.toHaveBeenCalled(); expect(runner.start).not.toHaveBeenCalled();
+    const filter = db.conversation.findUnique.mock.calls[0]![0].select.turns.where.OR;
+    expect(filter).toContainEqual({ run: { is: { status: { in: ['queued', 'running', 'waiting_video'] } } } });
+    expect(filter).toContainEqual({ generationTasks: { some: { status: { in: ['queued', 'running'] } } } });
+    expect(filter).toContainEqual({ agentDecision: { path: '$.terminalFeedback.state', equals: 'processing' } });
+  });
+  it('同一对话检查和保存期间也串行，不同对话可提交；失败后释放占用', async () => {
+    const { db, instance } = inputService();
+    let finish!: (value: { type: string }) => void;
+    db.asset.findUnique.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const first = instance.addTurn('conversation-1', input);
+    await expect(instance.addTurn('conversation-1', input)).rejects.toThrow('等待本轮结束');
+    await expect(instance.addTurn('conversation-2', input)).resolves.toMatchObject({ id: 'turn-1' });
+    finish({ type: 'image' }); await first;
+    db.conversation.findUnique.mockResolvedValueOnce(null);
+    await expect(instance.addTurn('conversation-1', input)).rejects.toThrow('对话不存在');
+    await expect(instance.addTurn('conversation-1', input)).resolves.toMatchObject({ id: 'turn-1' });
+  });
   it('文字确认消息不创建运行或新生成许可，不能偷带换图/新授权', async () => {
     const { db, instance, runner } = inputService();
     await instance.addTurn('conversation-1', { prompt: '就用这张图生成', mode: 'agent', ratio: '16:9', imageReply: true, replyImageTurnId: 'original' });
@@ -293,7 +315,7 @@ describe('自主参考图反馈迭代', () => {
     const runner = { start: vi.fn() };
     const db = {
       asset: { findUnique: vi.fn().mockResolvedValue({ type: 'image' }) },
-      conversation: { findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn() },
+      conversation: { findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1', turns: [] }), update: vi.fn() },
       creationTurn: {
         findFirst: vi.fn(async (_query: unknown): Promise<typeof source | null> => structuredClone(source)),
         create: vi.fn(async ({ data }) => { const saved = { id: 'new-turn', ...data }; persisted.push(saved); return saved; }),
@@ -346,7 +368,7 @@ describe('引用成功视频的方案快照', () => {
   function fixture() {
     const db = {
       asset: { findUnique: vi.fn().mockResolvedValue({ type: 'image' }) },
-      conversation: { findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1' }), update: vi.fn(), create: vi.fn() },
+      conversation: { findUnique: vi.fn().mockResolvedValue({ id: 'conversation-1', turns: [] }), update: vi.fn(), create: vi.fn() },
       generationTask: { findFirst: vi.fn().mockResolvedValue({ id: 'source-a', prompt: snapshot.prompt, ratio: '16:9',
         turn: { id: 'old-a', firstFrameAssetId: 'uploaded-frame', referenceImage: { status: 'succeeded', assetId: 'ai-frame' } } }) },
       creationTurn: { create: vi.fn(async ({ data }) => ({ id: 'new-turn', ...data })) },

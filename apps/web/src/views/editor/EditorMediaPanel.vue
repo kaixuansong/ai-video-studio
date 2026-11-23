@@ -54,7 +54,7 @@ const emit = defineEmits<{
     <button
       type="button"
       class="choose-library-video"
-      title="复用已有视频，当前项目最多10份素材、200个片段"
+      title="复用已有视频，当前项目最多10份视频素材"
       :disabled="!controls.chooseAsset"
       @click="emit('choose-asset')"
     >
@@ -83,11 +83,11 @@ const emit = defineEmits<{
           <button
             type="button"
             class="asset-add"
-            title="再次加入时间线"
+            title="加入时间线"
             :disabled="!controls.addAsset"
             @click="emit('add-asset', asset.id)"
           >
-            <EditorIcon name="plus" /><span class="tool-caption">再次加入时间线</span>
+            <EditorIcon name="plus" /><span class="tool-caption">加入时间线</span>
           </button>
         </div>
         <button
@@ -115,7 +115,7 @@ const emit = defineEmits<{
     </ul>
     <div v-if="!assets.length" class="library-empty">
       <span><EditorIcon name="film" /></span><strong>从一份素材开始</strong>
-      <p>上传视频或从资产库选择，在时间线中继续剪辑</p>
+      <p>导入视频后，点击素材上的「＋」加入时间线</p>
     </div>
     <section class="music-library">
       <div class="library-heading"><strong>背景音乐</strong><span>一首音乐 · 可分割</span></div>

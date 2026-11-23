@@ -5,6 +5,19 @@ import InputComposer from '../InputComposer.vue'
 let wrapper: VueWrapper
 afterEach(() => { wrapper.unmount(); vi.unstubAllGlobals() })
 
+it('当前轮未结束时只禁用发送，允许写草稿，解锁后发送原文', async () => {
+  wrapper = mount(InputComposer, { props: { submitBlocked: true } })
+  await wrapper.get('textarea').setValue('下一轮的创作需求')
+  expect(wrapper.get('textarea').attributes('disabled')).toBeUndefined()
+  expect(wrapper.get('.start-button').attributes('disabled')).toBeDefined()
+  await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+  expect(wrapper.emitted('submit')).toBeUndefined()
+  expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('下一轮的创作需求')
+  await wrapper.setProps({ submitBlocked: false })
+  await wrapper.get('.start-button').trigger('click')
+  expect(wrapper.emitted('submit')![0]![0]).toMatchObject({ prompt: '下一轮的创作需求' })
+})
+
 it('文字确认回复沿用原任务，不索取新自主授权或携带新生成权限', async () => {
   wrapper = mount(InputComposer, { props: { imageReplyOptions: [{ turnId: 'original', label: '第 1 轮 · 小狗' }] } })
   expect(wrapper.get('.image-reply-input').text()).toContain('第 1 轮 · 小狗')

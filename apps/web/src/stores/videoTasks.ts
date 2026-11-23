@@ -1,6 +1,6 @@
-import { computed, onScopeDispose, ref } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { getVideoTask, type VideoTaskStatus } from '@/shared/api/videoTasks'
+import { getVideoTask, observeVideoTasks, type GetVideoTaskResponse, type VideoTaskStatus } from '@/shared/api/videoTasks'
 import { getAssetFileUrl } from '@/shared/api/assets'
 
 type TaskSource = {
@@ -19,23 +19,91 @@ export type TrackedVideoTask = TaskSource & {
   isChecking: boolean
   unread: boolean
 }
-type QueryJob = { timer: number | null; request: Promise<void> | null }
+type QueryJob = { request: Promise<void> | null }
+type PendingRun = { conversationId: string; turnId: string; prompt: string }
 export const isActiveVideoTask = (status: VideoTaskStatus) => status === 'queued' || status === 'running'
 
-// 属于当前应用会话，不属于某个对话组件。Store只查已有任务，不创建、取消或调用模型。
+// 属于当前应用会话，不属于某个对话组件。首次/手动读取走GET，后续进度由全局SSE更新。
 export const useVideoTasksStore = defineStore('video-tasks', () => {
   const tasks = ref<Record<string, TrackedVideoTask>>({})
-  const jobs = new Map<string, QueryJob>() // 定时器/Promise是运行态，不放进工程或持久化JSON。
-  const list = computed(() => Object.values(tasks.value).reverse())
+  const jobs = new Map<string, QueryJob>()
+  const observing = ref(true)
+  const pendingRuns = ref<Record<string, PendingRun>>({})
+  let stopEvents: (() => void) | undefined
+  const list = computed(() => Object.values(tasks.value))
   // 同一对话可生成多次；任一新结果完成，就给该对话一个标记，不展示独立任务列表。
   const completedConversations = computed(() => new Set(
     list.value.filter(task => task.status === 'succeeded' && task.unread).map(task => task.conversationId),
   ))
 
+  function applyResult(task: TrackedVideoTask, result: GetVideoTaskResponse) {
+    task.status = result.status
+    task.videoUrl = result.assetId ? getAssetFileUrl(result.assetId) : result.videoUrl ?? ''
+    task.duration = result.duration
+    task.assetId = result.assetId
+    task.errorMessage = result.errorMessage ?? ''
+    task.queryError = ''
+    if (!isActiveVideoTask(result.status)) task.unread = result.status === 'succeeded'
+  }
+
+  watch(() => observing.value ? JSON.stringify([
+    list.value.filter(task => isActiveVideoTask(task.status)).map(task => task.taskId).sort(),
+    Object.keys(pendingRuns.value).sort(),
+  ]) : '[[],[]]', key => {
+    stopEvents?.()
+    stopEvents = undefined
+    const [ids, turnIds] = JSON.parse(key) as [string[], string[]]
+    if (!ids.length && !turnIds.length) return
+    const subscribed = new Set(ids)
+    stopEvents = observeVideoTasks(ids, {
+      onTask(result) {
+        const task = tasks.value[result.taskId]
+        // 旧连接迟到事件、已删除或已取消任务不能重新写入。
+        if (!observing.value || !subscribed.has(result.taskId) || !task || !isActiveVideoTask(task.status)) return
+        applyResult(task, result)
+        if (!isActiveVideoTask(result.status)) {
+          stopJob(task.taskId)
+          task.isChecking = false
+        }
+      },
+      onRun(turnId, result, active) {
+        const source = pendingRuns.value[turnId]
+        if (!observing.value || !source) return
+        if (result) {
+          const task = tasks.value[result.taskId]
+          if (!task) {
+            tasks.value[result.taskId] = { ...source, taskId: result.taskId, status: result.status,
+              videoUrl: '', duration: result.duration, errorMessage: '', queryError: '', isChecking: false, unread: false }
+            applyResult(tasks.value[result.taskId]!, result)
+          } else if (isActiveVideoTask(task.status)) {
+            applyResult(task, result)
+          }
+        }
+        if (result || !active) delete pendingRuns.value[turnId]
+      },
+      onError(message, taskId) {
+        for (const id of subscribed) {
+          const task = tasks.value[id]
+          if (task && isActiveVideoTask(task.status) && (!taskId || id === taskId)) task.queryError = message
+        }
+      },
+      onOpen() {
+        for (const id of subscribed) {
+          const task = tasks.value[id]
+          if (task) task.queryError = ''
+        }
+      },
+    }, turnIds)
+  })
+
+  function trackRun(source: PendingRun) {
+    if (list.value.some(task => task.turnId === source.turnId)) return
+    observing.value = true
+    pendingRuns.value[source.turnId] = source
+  }
+
   function stopJob(id: string) {
-    const job = jobs.get(id)
-    if (job && job.timer !== null) window.clearTimeout(job.timer)
-    jobs.delete(id) // 已发出的GET可能晚回来；失去这个job身份后不能再写状态或安排查询。
+    jobs.delete(id) // 已发出的GET可能晚回来；失去这个job身份后不能再写状态。
   }
 
   function query(task: TrackedVideoTask, job: QueryJob): Promise<void> {
@@ -47,21 +115,11 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
         const result = await getVideoTask(task.taskId)
         if (jobs.get(task.taskId) !== job) return
         if (result.taskId !== task.taskId) throw new Error('任务查询响应与请求不一致')
-        task.status = result.status
-        task.videoUrl = result.assetId ? getAssetFileUrl(result.assetId) : result.videoUrl ?? ''
-        task.duration = result.duration
-        task.assetId = result.assetId
-        task.errorMessage = result.errorMessage ?? ''
-        if (isActiveVideoTask(task.status)) {
-          // 本次GET结束后才等3秒，不用setInterval，慢请求不会互相叠加。
-          job.timer = window.setTimeout(() => { job.timer = null; void query(task, job) }, 3000)
-        } else {
-          task.unread = task.status === 'succeeded'
-        }
+        applyResult(task, result)
       } catch (error) {
         if (jobs.get(task.taskId) === job)
           task.queryError = error instanceof Error ? error.message : '任务查询失败，请重新查询'
-        // 查询失败不代表生成失败。暂停等待用户重查，不自动生成或无限重试。
+        // 查询失败不代表生成失败；SSE仍可恢复状态，也可手动重查。
       } finally {
         if (jobs.get(task.taskId) === job) {
           task.isChecking = false
@@ -74,6 +132,8 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
   }
 
   function track(source: TaskSource): Promise<void> {
+    observing.value = true
+    delete pendingRuns.value[source.turnId]
     let task = tasks.value[source.taskId]
     if (task) {
       // 重新读取历史可以拿到更新的终态；不能被旧GET或旧running快照倒退覆盖。
@@ -85,7 +145,7 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
     }
     tasks.value[source.taskId] = { ...source, errorMessage: '', queryError: '', isChecking: false, unread: false }
     task = tasks.value[source.taskId]!
-    const job: QueryJob = { timer: null, request: null }
+    const job: QueryJob = { request: null }
     jobs.set(source.taskId, job)
     return query(task, job)
   }
@@ -96,7 +156,7 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
     const current = jobs.get(id)
     if (current?.request) return current.request
     stopJob(id)
-    const job: QueryJob = { timer: null, request: null }
+    const job: QueryJob = { request: null }
     jobs.set(id, job)
     return query(task, job)
   }
@@ -107,6 +167,7 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
     if (task) Object.assign(task, { status: 'cancelled', isChecking: false, queryError: '', unread: false })
   }
   function forgetTurn(conversationId: string, turnId: string) {
+    delete pendingRuns.value[turnId]
     for (const task of list.value) {
       if (task.conversationId === conversationId && task.turnId === turnId) {
         stopJob(task.taskId)
@@ -121,9 +182,12 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
     }
   }
   function stopAll() {
+    observing.value = false
+    stopEvents?.()
+    stopEvents = undefined
     for (const id of jobs.keys()) stopJob(id)
     for (const task of list.value) task.isChecking = false
   }
   onScopeDispose(stopAll)
-  return { tasks, completedConversations, track, refresh, acceptCancellation, forgetTurn, markConversationRead, stopAll }
+  return { tasks, completedConversations, track, trackRun, refresh, acceptCancellation, forgetTurn, markConversationRead, stopAll }
 })

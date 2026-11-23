@@ -10,7 +10,7 @@ export async function requestAgentModel(
   config: ModelConfig,
   messages: AgentChatMessage[],
   allowTools: boolean,
-  onTextDelta?: (text: string) => void,
+  onTextDelta?: (text: string) => void | Promise<void>,
   // 按当前页面能力提供工具。编辑器不能看到创建页的付费生成工具。
   toolDefinitions: readonly AgentToolDefinition[] = AGENT_TOOLS,
   maxOutputTokens?: number,
@@ -46,9 +46,9 @@ export async function requestAgentModel(
   let toolText = '';
   let displaySource: 'content' | 'tool' | null = null;
   // 模型既可能先说一句content再给工具，也可能只给工具；两种文字之间分段显示。
-  const sendText = (source: 'content' | 'tool', text: string) => {
+  const sendText = async (source: 'content' | 'tool', text: string) => {
     if (!text) return;
-    onTextDelta?.((displaySource && displaySource !== source ? '\n\n' : '') + text);
+    await onTextDelta?.((displaySource && displaySource !== source ? '\n\n' : '') + text);
     displaySource = source;
   };
   try {
@@ -70,7 +70,7 @@ export async function requestAgentModel(
         content += delta.content;
         if (content.length > 8000) throw new Error('回复过长');
         // content仍原样增量转发，并保留全文供结束后的校验/保存。
-        sendText('content', delta.content);
+        await sendText('content', delta.content);
       }
       if (delta?.tool_calls != null) {
         if (!allowTools || !Array.isArray(delta.tool_calls)) throw new Error('非预期工具调用');
@@ -99,7 +99,7 @@ export async function requestAgentModel(
         // 工具-only回复没有delta.content。只展示约定字段的新增文字，不发送JSON/ID。
         const draft = readToolTextDraft(call);
         if (draft.length > toolText.length && draft.startsWith(toolText)) {
-          sendText('tool', draft.slice(toolText.length));
+          await sendText('tool', draft.slice(toolText.length));
           toolText = draft;
         }
       }

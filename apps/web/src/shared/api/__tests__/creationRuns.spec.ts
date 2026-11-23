@@ -1,31 +1,86 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { observeCreationRunText } from '../creationRuns'
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 
 it('自主文字流按UTF8/SSE分块解析，前缀和新增片段分别交给页面，只发GET', async () => {
   let controller!: ReadableStreamDefaultController<Uint8Array>
   const body = new ReadableStream<Uint8Array>({ start(value) { controller = value } })
   const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
   vi.stubGlobal('fetch', fetchMock)
-  const onEvent = vi.fn(); const signal = new AbortController().signal
+  const onEvent = vi.fn(); const connection = new AbortController(); const signal = connection.signal
   const pending = observeCreationRunText('c', 't', { signal, onEvent })
-  const data = ': keepalive\n\nevent: text\ndata: ' + JSON.stringify({ type: 'draft', turnId: 't', phase: 'planning', text: '小狗' }) + '\n\n' +
-    'event: text\ndata: ' + JSON.stringify({ type: 'delta', turnId: 't', phase: 'planning', text: '追球' }) + '\n\n'
+  const data = ': keepalive\n\nid: 500-0\nevent: text\ndata: ' + JSON.stringify({ id: '500-0', type: 'snapshot', turnId: 't', draft: { phase: 'planning', text: '小狗' } }) + '\n\n' +
+    'id: 501-0\nevent: text\ndata: ' + JSON.stringify({ id: '501-0', type: 'delta', turnId: 't', phase: 'planning', text: '追球' }) + '\n\n'
   const bytes = new TextEncoder().encode(data)
   for (let index = 0; index < bytes.length; index += 7) controller.enqueue(bytes.slice(index, index + 7))
   await vi.waitFor(() => expect(onEvent).toHaveBeenCalledTimes(2))
-  expect(onEvent.mock.calls.map(([event]) => event.text)).toEqual(['小狗', '追球'])
+  expect(onEvent.mock.calls.map(([event]) => event.type === 'snapshot' ? event.draft.text : event.text)).toEqual(['小狗', '追球'])
   expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/conversations/c/turns/t/run/events', { headers: { Accept: 'text/event-stream' }, signal })
-  const closed = expect(pending).rejects.toThrow('连接已结束'); controller.close(); await closed
+  connection.abort(); await pending
 })
 
 it('其他轮次事件被拒绝，不交给页面也不重连或生成', async () => {
-  const bytes = new TextEncoder().encode('event: text\ndata: ' + JSON.stringify({ type: 'delta', turnId: 'other', phase: 'summary', text: '错误轮次' }) + '\n\n')
+  const bytes = new TextEncoder().encode('id: 1-0\nevent: text\ndata: ' + JSON.stringify({ id: '1-0', type: 'delta', turnId: 'other', phase: 'summary', text: '错误轮次' }) + '\n\n')
   const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(new ReadableStream({ start(controller) { controller.enqueue(bytes); controller.close() } }),
     { headers: { 'Content-Type': 'text/event-stream' } }))
   vi.stubGlobal('fetch', fetchMock)
-  const onEvent = vi.fn()
-  await expect(observeCreationRunText('c', 't', { signal: new AbortController().signal, onEvent })).rejects.toThrow('轮次不匹配')
+  const onEvent = vi.fn(); const connection = new AbortController()
+  await observeCreationRunText('c', 't', { signal: connection.signal, onEvent, onConnectionError: () => connection.abort() })
   expect(onEvent).not.toHaveBeenCalled(); expect(fetchMock).toHaveBeenCalledTimes(1)
+})
+
+it('当前页断流带Last-Event-ID重连，重复事件不再应用，离页取消退避等待', async () => {
+  vi.useFakeTimers()
+  let first!: ReadableStreamDefaultController<Uint8Array>
+  const connection = new AbortController()
+  const frame = (id: string, text: string) => `id: ${id}\nevent: text\ndata: ${JSON.stringify({ id, type: 'delta', turnId: 't', phase: 'planning', text })}\n\n`
+  const response = (stream: ReadableStream<Uint8Array>) => new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(response(new ReadableStream({ start(value) { first = value } })))
+    .mockResolvedValueOnce(response(new ReadableStream({ start(value) {
+      value.enqueue(new TextEncoder().encode(frame('102-9', '重复') + frame('102-10', '追球')))
+      value.close()
+    } })))
+  vi.stubGlobal('fetch', fetchMock)
+  let content = ''
+  const onConnectionError = vi.fn()
+  const pending = observeCreationRunText('c', 't', { signal: connection.signal,
+    onEvent(event) { if (event.type === 'delta') content += event.text }, onConnectionError })
+  first.enqueue(new TextEncoder().encode(frame('102-9', '小狗')))
+  await vi.waitFor(() => expect(content).toBe('小狗'))
+  first.close()
+  await vi.waitFor(() => expect(onConnectionError).toHaveBeenCalledOnce())
+  expect(content).toBe('小狗')
+  await vi.advanceTimersByTimeAsync(1000)
+  await vi.waitFor(() => expect(content).toBe('小狗追球'))
+  expect(fetchMock.mock.calls[1]![1]?.headers).toEqual({ Accept: 'text/event-stream', 'Last-Event-ID': '102-9' })
+  connection.abort(); await pending
+  await vi.advanceTimersByTimeAsync(10_000)
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})
+
+it('缓存过期快照可重置较小游标，新流继续追加而不混入旧文字', async () => {
+  const connection = new AbortController()
+  const events = [
+    { id: '100-0', type: 'snapshot', turnId: 't', draft: { phase: 'planning', text: '旧文字' } },
+    { id: '101-0', type: 'delta', turnId: 't', phase: 'planning', text: '旧增量' },
+    { id: '0-0', type: 'snapshot', turnId: 't', draft: null, expired: true },
+    { id: '1-0', type: 'draft', turnId: 't', phase: 'planning', text: '' },
+    { id: '2-0', type: 'delta', turnId: 't', phase: 'planning', text: '新文字' },
+    { id: '2-0', type: 'delta', turnId: 't', phase: 'planning', text: '重复' },
+  ]
+  const bytes = new TextEncoder().encode(events.map(event => `id: ${event.id}\nevent: text\ndata: ${JSON.stringify(event)}\n\n`).join(''))
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(bytes); controller.close()
+  } }), { headers: { 'Content-Type': 'text/event-stream' } })))
+  let content = ''
+  const onEvent = vi.fn((event: Parameters<Parameters<typeof observeCreationRunText>[2]['onEvent']>[0]) => {
+    if (event.type === 'snapshot') content = event.draft?.text ?? ''
+    else if (event.type === 'draft') content = event.text
+    else if (event.type === 'delta') content += event.text
+  })
+  await observeCreationRunText('c', 't', { signal: connection.signal, onEvent, onConnectionError: () => connection.abort() })
+  expect(content).toBe('新文字')
+  expect(onEvent).toHaveBeenCalledTimes(5)
 })

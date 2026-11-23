@@ -22,7 +22,8 @@ import { buildHistoryMessages } from './agent-context.js';
 import { IMAGE_UNDERSTANDING_TOOL, IMAGE_UNDERSTANDING_RULES } from './agent-tools.js';
 import { readImageObservation } from '../video-tasks/video-understanding.service.js';
 import { readTaskBrief } from './task-brief.js';
-import { readVideoSearch, readSourceVideoContext } from './video-search.js';
+import { readSourceVideoContext } from './source-video-context.js';
+import { BUSY_CREATION_TURN, conversationRequests } from './conversation-execution.js';
 
 export type CreateConversationInput = {
   prompt: string;
@@ -43,9 +44,9 @@ type VideoReference = {
 
 @Injectable()
 export class ConversationsService {
-  // 只记录当前进程中“哪些对话正在请求模型”。
+  // 同一对话的消息提交、文字回复共用短期占用；后台执行状态仍从数据库判断。
   // 不是历史缓存，聊天内容仍然保存在数据库。
-  private readonly replyingConversations = new Map<string, string>();
+  private readonly replyingConversations = conversationRequests;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -162,16 +163,40 @@ export class ConversationsService {
   // 在一个conversation中继续对话要单独添加对话，那么这个对话对应哪个conversation？此时需要新的
   // 接口，提供conversationId
   async addTurn(conversationId: string, input: CreateConversationInput) {
+    if (this.replyingConversations.has(conversationId)) {
+      throw new ConflictException('当前对话正在处理，请等待本轮结束后再发送');
+    }
+    // 从检查状态到保存消息期间也串行，防止两个标签页同时提交。
+    this.replyingConversations.set(conversationId, 'new-turn');
+    try {
+      return await this.createTurn(conversationId, input);
+    } finally {
+      this.replyingConversations.delete(conversationId);
+    }
+  }
+
+  private async createTurn(conversationId: string, input: CreateConversationInput) {
     const prompt = await this.validateInput(input);
     // 根据对话id查询对话，场景数据已被删除场景。
     const existingConversation = await this.prisma.conversation.findUnique({
       where: {
         id: conversationId,
       },
+      select: {
+        id: true,
+        turns: {
+          where: BUSY_CREATION_TURN,
+          take: 1,
+          select: { id: true },
+        },
+      },
     });
     // 没有找到这个对话id，说明可能被删了，停止执行
     if (!existingConversation) {
       throw new NotFoundException('对话不存在');
+    }
+    if (existingConversation.turns.length) {
+      throw new ConflictException('当前对话仍在创作或生成视频，请等待本轮结束后再发送');
     }
     if (input.imageReply) {
       // 保存为普通对话消息，不创建CreationRun，也不授予新的视频生成机会。
@@ -795,7 +820,7 @@ export class ConversationsService {
         ...turn,
         // 回复参考图只是延续原任务，历史恢复时也不能展示成一次新创作。
         isImageReply: readImageReply(agentDecision) !== null,
-        run: turn.run ? presentRun(turn.run, readTaskBrief(agentDecision), readVideoSearch(agentDecision), readSourceVideoContext(agentDecision)) : null,
+        run: turn.run ? presentRun(turn.run, readTaskBrief(agentDecision), readSourceVideoContext(agentDecision)) : null,
         ...this.resultFields(agentDecision),
         ...(turn.run ? { canSummarizeResult: false } : {}),
         imagePrompt: decision?.imagePrompt ?? null,

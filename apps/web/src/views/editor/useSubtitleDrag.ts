@@ -6,7 +6,7 @@ type Range = { start: number; end: number }
 type Options = {
   canStart: () => boolean
   getTimeline: () => HTMLElement | null
-  getDuration: () => number
+  getDuration: () => number // 时间线显示范围，含成片尾部可编辑的空白。
   // 页面提供成片时间上的目标；自身字幕不在目标中，手势模块不查工程数据。
   getSnapTargets: (id: string) => number[]
   // 选中字幕、暂停播放；返回最新正式数据，不在这里写撤销历史。
@@ -60,7 +60,7 @@ export function useSubtitleDrag(options: Options) {
       snapTime.value = null
       if (seconds !== 0) {
         if (mode === 'move') {
-          // 正常字幕不移出片尾；已有超长字幕可以向左修正，但不继续增加超出部分。
+          // 限制在显示轴内，可进入成片结尾后的空白；松手后由字幕终点延长成片。
           const delta = Math.max(-range.start, Math.min(Math.max(0, duration - range.end), seconds))
           range.start += delta
           range.end += delta

@@ -64,12 +64,11 @@
                 </p>
               </div>
 
-              <AutonomousRunCard v-if="message.run" :run="message.run" :image="message.referenceImage" :prompt="message.generationPrompt" :error="message.runError" :busy="message.runActionPending" :can-modify="!isPageBusy"
+              <AutonomousRunCard v-if="message.run" :run="message.run" :image="message.referenceImage" :prompt="message.generationPrompt" :error="message.runError" :busy="message.runActionPending" :can-modify="!isPageBusy && !isConversationExecuting"
                 :result-summary="message.resultSummary" :result-summary-state="message.resultSummaryState" :result-summary-error="message.resultSummaryError"
                 :result-review="message.resultReview"
                 :image-observation="message.imageObservation"
                 :draft="message.runTextDraft" :stream-error="message.runStreamError" :image-prompt="message.imagePrompt"
-                @reference-video="referenceSearchVideo(message, $event)"
                 @stop="refreshAutonomousRun(message, 'stop')" @refresh="refreshAutonomousRun(message)"
                 @confirm-image="refreshAutonomousRun(message, { confirmImageAssetId: $event })" @modify-image="reviseAutonomousImage(message)" @reply-image="replyToReferenceImage(message)" />
               <CreationProgressCard v-else-if="message.mode === 'agent' && !message.isImageReply" :message="message" />
@@ -259,7 +258,7 @@
                   v-if="videoTasks.tasks[message.taskId]?.queryError"
                   class="agent-error"
                 >
-                  任务查询已暂停：{{ videoTasks.tasks[message.taskId]!.queryError
+                  任务进度提示：{{ videoTasks.tasks[message.taskId]!.queryError
                   }}。
                   <button
                     type="button"
@@ -328,7 +327,7 @@
                       message.status === 'failed' && message.mode === 'video'
                     "
                     type="button"
-                    :disabled="isPageBusy || Boolean(message.requestError)"
+                    :disabled="isPageBusy || isConversationExecuting || Boolean(message.requestError)"
                     @click="retryTask(message.turnId)"
                   >
                     重新生成
@@ -342,7 +341,7 @@
                     <button
                       type="button"
                       v-if="message.mode === 'video'"
-                      :disabled="isPageBusy || Boolean(message.requestError)"
+                      :disabled="isPageBusy || isConversationExecuting || Boolean(message.requestError)"
                       @click="retryTask(message.turnId)"
                     >
                       重新生成
@@ -379,6 +378,7 @@
           ref="composer"
           compact
           :disabled="isPageBusy"
+          :submit-blocked="isConversationExecuting"
           :first-frame-url="firstFrameAssetId ? getAssetFileUrl(firstFrameAssetId) : ''"
           :first-frame-source="firstFrameSource"
           :video-reference-label="videoReferenceDraft?.label"
@@ -390,7 +390,7 @@
           @dismiss-image-reply="imageReplyDismissed = true"
           @submit="handleSubmit"
         ></InputComposer>
-        <p class="composer-shortcut">Enter 发送 · Shift + Enter 换行</p>
+        <p class="composer-shortcut">{{ isConversationExecuting ? '当前创作进行中，完成后可继续发送；也可以切换到其它对话。' : 'Enter 发送 · Shift + Enter 换行' }}</p>
       </div>
     </main>
   </div>
@@ -407,15 +407,13 @@ import AutonomousRunCard from '@/components/AutonomousRunCard.vue';
 import VideoResultReview from '@/components/VideoResultReview.vue';
 import ImageObservation from '@/components/ImageObservation.vue';
 import MarkdownText from '@/components/MarkdownText.vue';
-import type { ImageObservation as ImageObservationData } from '@/shared/api/imageObservation';
-import type { VideoResultReview as ResultReview } from '@/shared/api/videoResultReview';
-import { requestCreationRun, observeCreationRunText, type CreationRun, type CreationRunAction, type RunTextDraft, type VideoSearchMatch } from '@/shared/api/creationRuns';
+import { requestCreationRun, observeCreationRunText, type CreationRun, type CreationRunAction, type RunTextDraft } from '@/shared/api/creationRuns';
 import { uploadCreationImage, getAssetFileUrl } from '@/shared/api/assets';
-import { useCreationDraftStore } from '@/stores/creationDraft';
+import { useCreationDraftStore, type CreationDraft } from '@/stores/creationDraft';
 import { useRouter, useRoute, onBeforeRouteUpdate } from 'vue-router';
-import { useCreationHistoryStore } from '@/stores/creationHistory';
-import { createVideoTask,cancelVideoTask } from '@/shared/api/videoTasks';
-import { useVideoTasksStore } from '@/stores/videoTasks';
+import { useCreationHistoryStore, type ConversationMessage } from '@/stores/creationHistory';
+import { createVideoTask, cancelVideoTask, type VideoTaskStatus, type VideoRatio } from '@/shared/api/videoTasks';
+import { useVideoTasksStore, isActiveVideoTask } from '@/stores/videoTasks';
 import {
   createConversation,
   getConversationDetail,
@@ -425,81 +423,20 @@ import {
   confirmAgentGeneration,
   requestAgentResult,
   requestReferenceImage,
-  type ReferenceImageFields,
   type VideoReference,
   type ConversationReply,
-  type AgentAction,
-  type AgentExecutionState,
-  type AgentResultState,
 } from '@/shared/api/conversations'
 
 
-type submitData={
-  imageReply?: true
-  replyImageTurnId?: string
-  autonomyConsent?: 'one_image_one_video_5s'
-  prompt:string
-  mode:'agent'|'video'
-  image:File|null
-  ratio: VideoRatio
-}
-type userMessage=ReferenceImageFields & {
-  isImageReply?: boolean
-  run?: CreationRun | null
+// 历史读取和当前页面使用同一份消息结构；这里只补页面临时状态。
+type userMessage = ConversationMessage & {
   runError?: string
   runActionPending?: boolean
   runTextDraft?: RunTextDraft | null
   runStreamError?: string
   imageRequestError?: string
-  turnId: string
-  taskId: string | null
-  content:string
-  imageUrl:string
-  firstFrameAssetId?: string | null
-  videoReference?: VideoReference | null
-  videoUrl: string
-  mode:'agent'|'video'
-  // null：当前还没有视频任务
-  // 不给方舟的任务状态增加“等待确认”等内容
-  status: taskStatus | null
-  ratio: VideoRatio
-  duration: number | null
-
-  // 创建请求是否正在进行，不等于视频正在生成
-  isCreatingTask: boolean
   isCheckingSubmission?: boolean
-
-  // 请求失败与方舟任务失败分开
-  requestError: string
-  // 真正用于展示的模型回复。
-  assistantContent: string | null
-  // 有值表示模型提出了有效的生成提议，不代表已经确认或执行。
-  generationPrompt: string | null
-  action: AgentAction | null
-  executionState: AgentExecutionState
-  resultSummary: string | null
-  resultSummaryError: string
-  resultSummaryState: AgentResultState
-  resultReview?: ResultReview | null
-  imageObservation?: ImageObservationData | null
-  canSummarizeResult: boolean
-  isSummarizingResult: boolean
-
-  // 正在接收的文字，尚未得到保存完成确认。
-  replyDraft: string
-  // 当前浏览器是否正在等待这轮回复。
-  isReplying: boolean
-
-  // 文字回复请求失败，不等于视频生成失败。
-  replyError: string
 }
-type taskStatus =
-  | 'queued'
-  | 'running'
-  | 'cancelled'
-  | 'succeeded'
-  | 'failed'
-type VideoRatio = '16:9' | '9:16' | '1:1'
 
 const router=useRouter()
 const route=useRoute()
@@ -539,75 +476,77 @@ const isRequestingImage = ref(false)
 let pageActive = true // 历史读取可能晚于离页；只控制页面归属，不控制后台视频任务。
 const isSubmitting = ref(false)
 const isLoadingHistory = ref(true)
-let runTimer: number | undefined
-let runController: AbortController | null = null
-const runningMessages = computed(() => userMessages.value.filter(message => message.run &&
-  (['queued', 'running', 'waiting_video'].includes(message.run.status) ||
-   message.resultSummaryState === 'processing' ||
-   (message.run.status === 'stopped' && (message.status === 'queued' || message.status === 'running')))))
+// 同一对话串行执行，当前页面只需要观察一轮。
+const runningMessage = computed(() => userMessages.value.find(message => {
+  const run = message.run
+  if (!run) return false
+  const executing = ['queued', 'running', 'waiting_video'].includes(run.status)
+  const summarizing = message.resultSummaryState === 'processing'
+  // 停止Agent不会撤回已经提交的视频，仍需读取它的结果。
+  const waitingStoppedVideo = run.status === 'stopped' && message.status !== null && isActiveVideoTask(message.status)
+  return executing || summarizing || waitingStoppedVideo
+}))
+// 只锁当前对话的发送，不锁导航；追问和待采用图片属于等待用户输入。
+const isConversationExecuting = computed(() => Boolean(runningMessage.value) ||
+  userMessages.value.some(message => (message.status && isActiveVideoTask(message.status)) ||
+    message.isReplying || message.resultSummaryState === 'processing' ||
+    (message.mode === 'video' && !message.taskId)))
 
-const runTextConnections = new Map<string, { controller: AbortController; message: userMessage }>()
-watch(() => `${creationHistoryStore.activeConversationId}:${isLoadingHistory.value}:${runningMessages.value.map(message => message.turnId).join(',')}`, () => {
-  const conversationId = creationHistoryStore.activeConversationId
-  const messages = conversationId && !isLoadingHistory.value && pageActive ? runningMessages.value : []
-  const wanted = new Set(messages.map(message => `${conversationId}:${message.turnId}`))
-  for (const [key, connection] of runTextConnections) {
-    if (!wanted.has(key)) {
-      connection.controller.abort()
-      connection.message.runTextDraft = null
-      runTextConnections.delete(key)
-    }
-  }
-  for (const message of messages) {
-    const key = `${conversationId}:${message.turnId}`
-    if (runTextConnections.has(key)) continue
+watch(
+  [() => creationHistoryStore.activeConversationId, isLoadingHistory, runningMessage],
+  ([conversationId, loading, message], _previous, onCleanup) => {
+    if (!conversationId || loading || !message || !pageActive) return
+
+    // 文字订阅和进度查询都属于当前这一轮，共用取消和清理。
     const controller = new AbortController()
-    runTextConnections.set(key, { controller, message })
+    let timer: number | undefined
+    onCleanup(() => {
+      controller.abort()
+      window.clearTimeout(timer)
+      message.runTextDraft = null
+    })
+
+    if (!message.taskId) videoTasks.trackRun({ conversationId, turnId: message.turnId, prompt: message.content })
+
+    // 只查询已经启动的任务；文字断流后仍可获得最终结果。
+    const refreshProgress = async () => {
+      await refreshAutonomousRun(message, 'refresh', controller.signal)
+      if (!controller.signal.aborted) timer = window.setTimeout(refreshProgress, 3000)
+    }
+    timer = window.setTimeout(refreshProgress, 3000)
+
     message.runStreamError = ''
-    void observeCreationRunText(conversationId!, message.turnId, {
+    void observeCreationRunText(conversationId, message.turnId, {
       signal: controller.signal,
+      onConnected() { message.runStreamError = '' },
+      onConnectionError(error) { message.runStreamError = error },
       onEvent(event) {
         if (controller.signal.aborted || !pageActive || creationHistoryStore.activeConversationId !== conversationId) return
-        const current = userMessages.value.find(item => item.turnId === event.turnId)
-        if (!current) return
-        if (event.type === 'end') {
-          current.runTextDraft = null
-          void refreshAutonomousRun(current)
-        } else if (event.type === 'draft' || current.runTextDraft?.phase !== event.phase) {
-          current.runTextDraft = { phase: event.phase, text: event.text }
+        if (event.type === 'snapshot') {
+          // 新页面从同一高水位的完整草稿开始；同页断线则走游标补发。
+          message.runTextDraft = event.draft
+          if (event.expired) {
+            message.runStreamError = '实时文字缓存已过期，正在读取已保存结果；不会重新生成。'
+            void refreshAutonomousRun(message, 'refresh', controller.signal)
+          }
+        } else if (event.type === 'end') {
+          message.runTextDraft = null
+          void refreshAutonomousRun(message, 'refresh', controller.signal)
+        } else if (event.type === 'draft' || message.runTextDraft?.phase !== event.phase) {
+          message.runTextDraft = { phase: event.phase, text: event.text }
         } else {
-          current.runTextDraft!.text += event.text
+          message.runTextDraft!.text += event.text
         }
       },
     }).catch(() => {
       if (controller.signal.aborted || !pageActive || creationHistoryStore.activeConversationId !== conversationId) return
-      const current = userMessages.value.find(item => item.turnId === message.turnId)
-      if (!current) return
-      current.runTextDraft = null
-      current.runStreamError = '实时文字连接已断开，进度仍会自动刷新；不会重新请求模型或生成。'
-      // 本次页面不反复重连，沿用现有只读查询；重新打开页面会建立新订阅。
+      message.runStreamError = '实时文字连接不可用，已接收内容保留，进度仍会自动刷新。'
     })
-  }
-})
-
-// 页面只轮询快照；生成与继续决策都在服务端。切对话或离页只取消读取。
-function scheduleRunRefresh() {
-  if (!pageActive || !runningMessages.value.length) return
-  runTimer = window.setTimeout(async () => {
-    const controller = new AbortController()
-    runController = controller
-    await Promise.all(runningMessages.value.map(message => refreshAutonomousRun(message, 'refresh', controller.signal)))
-    if (runController === controller) { runController = null; scheduleRunRefresh() }
-  }, 3000)
-}
-watch(() => `${creationHistoryStore.activeConversationId}:${runningMessages.value.map(message => message.turnId).join(',')}`, () => {
-  window.clearTimeout(runTimer)
-  runController?.abort()
-  runController = null
-  scheduleRunRefresh()
-})
+  },
+)
 
 async function refreshAutonomousRun(message: userMessage, action: CreationRunAction = 'refresh', signal?: AbortSignal) {
+  if (typeof action === 'object' && (isPageBusy.value || isConversationExecuting.value)) return
   const conversationId = creationHistoryStore.activeConversationId!
   if (action !== 'refresh') message.runActionPending = true
   try {
@@ -634,7 +573,7 @@ async function refreshAutonomousRun(message: userMessage, action: CreationRunAct
       if (snapshot.task.assetId) message.videoUrl = getAssetFileUrl(snapshot.task.assetId)
       if (isNewTask) void trackVideoTask(message, conversationId)
     }
-    if (!runningMessages.value.includes(message)) message.runStreamError = ''
+    if (runningMessage.value !== message) message.runStreamError = ''
   } catch (error) {
     if (signal?.aborted || !pageActive || creationHistoryStore.activeConversationId !== conversationId) return
     message.runError = error instanceof Error ? error.message : '进度读取失败，后台执行不受影响'
@@ -651,7 +590,7 @@ const isPageBusy = computed(() => {
     isRequestingImage.value ||
     isLoadingHistory.value ||
     userMessages.value.some(
-      (message) => message.isReplying || message.isCreatingTask || message.isCheckingSubmission || message.isSummarizingResult,
+      (message) => message.isReplying || message.isCreatingTask || message.isCheckingSubmission || message.isSummarizingResult || message.runActionPending,
     ) 
   )
 })
@@ -679,7 +618,7 @@ function resumeVisibleVideoTasks() {
   }
 }
 // 状态文字函数
-function getStatusText(status:taskStatus|null){
+function getStatusText(status: VideoTaskStatus | null){
     if (status === null) return '尚未创建视频任务'
     if(status==='queued') return '排队中'
     if(status==='running') return '生成中'
@@ -720,7 +659,7 @@ async function cancelTask(turnId: string) {
 // 重新生成函数
 async function retryTask(turnId:string){
   const message=userMessages.value.find((item)=>item.turnId===turnId)
-  if(!message || message.mode !== 'video' || isPageBusy.value || message.requestError) return
+  if(!message || message.mode !== 'video' || isPageBusy.value || isConversationExecuting.value || message.requestError) return
   const conversationId = creationHistoryStore.activeConversationId!
   if(message.status === 'queued' || message.status === 'running'){//任务在进行中，直接退出
     return
@@ -785,7 +724,7 @@ function getRatioClass(ratio: VideoRatio) {
   return 'ratio-landscape'
 }
 
-// 生成响应/历史只注册已有任务；真正的GET和3秒查询循环全部属于应用Store。
+// 生成响应/历史只注册已有任务；首次GET和全局SSE连接属于应用Store。
 function trackVideoTask(message: userMessage, conversationId: string, summarizeWhenDone = false) {
   if (summarizeWhenDone) summarizeTaskIds.add(message.taskId!)
   return videoTasks.track({ taskId: message.taskId!, conversationId, turnId: message.turnId,
@@ -805,7 +744,7 @@ watch(() => userMessages.value.map(message => message.taskId ? videoTasks.tasks[
   }
 }, { deep: true })
 
-function isTerminalStatus(status: taskStatus | null) {
+function isTerminalStatus(status: VideoTaskStatus | null) {
   return status === 'succeeded' || status === 'failed' || status === 'cancelled'
 }
 
@@ -1004,30 +943,13 @@ async function handleReferenceImage(message: userMessage, method: 'GET' | 'POST'
 function continueFromVideo(message: userMessage) {
   if (isPageBusy.value || message.status !== 'succeeded' || !message.taskId) return
   const index = userMessages.value.indexOf(message)
-  selectVideoReference(message, message.taskId, `第 ${index + 1} 轮 · ${message.content.slice(0, 28)}`)
-}
-
-function referenceSearchVideo(message: userMessage, match: VideoSearchMatch) {
-  if (isPageBusy.value) return
-  const source = userMessages.value.find(item => item.turnId === match.sourceTurnId)
-  if (!source) {
-    message.runError = '来源已不在当前对话，请重新查找素材。'
-    return
-  }
-  message.runError = ''
-  // 同一轮可能重生成过：引用命中的taskId，不能悄悄换成该轮最后一个任务。
-  selectVideoReference(source, match.taskId, match.name)
-}
-
-// 视频结果卡与搜索候选共用选择逻辑；这里只准备输入，不发送请求。
-function selectVideoReference(source: userMessage, taskId: string, label: string) {
   imageRevisionDraft.value = null
   imageReplyDismissed.value = true
-  videoReferenceDraft.value = { taskId, label }
+  videoReferenceDraft.value = { taskId: message.taskId, label: `第 ${index + 1} 轮 · ${message.content.slice(0, 28)}` }
   // 继承来源实际使用的首帧，不把视频URL当作图片，也不用最后一轮的图。
-  firstFrameOverride.value = source.referenceImage?.status === 'succeeded'
-    ? source.referenceImage.assetId : source.firstFrameAssetId ?? null
-  composer.value?.beginVideoReference(source.ratio)
+  firstFrameOverride.value = message.referenceImage?.status === 'succeeded'
+    ? message.referenceImage.assetId : message.firstFrameAssetId ?? null
+  composer.value?.beginVideoReference(message.ratio)
 }
 
 function selectReferenceImage(message: userMessage) {
@@ -1069,8 +991,8 @@ function replyToReferenceImage(message: userMessage) {
 }
 
 // 提交表单
-async function handleSubmit(data: submitData) {
-  if (isPageBusy.value) return
+async function handleSubmit(data: CreationDraft) {
+  if (isPageBusy.value || isConversationExecuting.value) return
   isSubmitting.value = true
 
   let newMessage: userMessage | null = null
@@ -1350,10 +1272,6 @@ onMounted(async () => {
 
 onBeforeUnmount(()=>{
   pageActive = false
-  for (const connection of runTextConnections.values()) connection.controller.abort()
-  runTextConnections.clear()
-  window.clearTimeout(runTimer)
-  runController?.abort()
     // 释放浏览器接收连接，后端仍继续生成和保存。
   replyController?.abort()
   referenceController?.abort()

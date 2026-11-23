@@ -72,12 +72,37 @@ export function createFrameReader(source: string | File, onReadError: (error: un
     if (!sink || !metadata || disposed) throw new Error('请先读取有效视频。')
     if (!Number.isFinite(time)) throw new Error('取帧时间必须是有效数字。')
     const clampedTime = Math.max(0, Math.min(time, metadata.duration))
-    // 返回目标时刻应展示的帧，不保证帧时间戳恰好等于用户输入的小数。
-    // 选择区间终点时返回末帧；调用者用完必须 sample.close()。
-    return sink.getSample(metadata.startTimestamp + clampedTime)
+    const timestamp = metadata.startTimestamp + clampedTime
+    const sample = await sink.getSample(timestamp)
+    if (sample || disposed) return sample
+    // 有些导出的 MP4 可连续解码，但按时间点查帧会返回空；从目标位置迭代取一帧。
+    for await (const frame of sink.samples(timestamp)) return frame
+    return null // 调用者用完取得的帧必须 sample.close()。
   }
 
-  return { readMetadata, getSample, dispose }
+  // 时间线一次提交有序时间点，复用解码过程；单帧实验仍使用getSample。
+  async function* getSamples(times: number[]) {
+    if (!sink || !metadata || disposed) throw new Error('请先读取有效视频。')
+    const { startTimestamp, duration } = metadata
+    const timestamps = times.map(time => {
+      if (!Number.isFinite(time)) throw new Error('取帧时间必须是有效数字。')
+      return startTimestamp + Math.max(0, Math.min(time, duration))
+    })
+    let index = 0
+    for await (const sample of sink.samplesAtTimestamps(timestamps)) {
+      if (sample || disposed) {
+        yield sample
+      } else {
+        // 保留已有导出MP4按点查帧为空时的兼容处理。
+        let frame = null
+        for await (const next of sink.samples(timestamps[index]!)) { frame = next; break }
+        yield frame
+      }
+      index++
+    }
+  }
+
+  return { readMetadata, getSample, getSamples, dispose }
 }
 
 export type FrameReader = ReturnType<typeof createFrameReader>

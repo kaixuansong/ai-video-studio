@@ -6,6 +6,7 @@ import EditorPage from '../EditorPage.vue'
 import LazyProjectPreview from '../LazyProjectPreview.vue'
 import { getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
 import { getVideoTask } from '@/shared/api/videoTasks'
+import { uploadEditorVideo } from '@/shared/api/assets'
 import { readAssetMetadata, readAssetDuration } from '../assetMetadata'
 
 // 验证编辑器与预览的契约；真实解码由小范围Edge脚本检查。
@@ -31,6 +32,9 @@ vi.mock('../EditorGenerations.vue', () => ({ default: { props: ['projectId', 'ex
 vi.mock('../SourceVideoPreview.vue', () => ({ default: { props: ['assetId'], template: '<div class="source-stub" />' } }))
 vi.mock('../assetMetadata', () => ({ readAssetMetadata: vi.fn(), readAssetDuration: vi.fn() }))
 vi.mock('@/shared/api/videoTasks', () => ({ getVideoTask: vi.fn() }))
+vi.mock('@/shared/api/assets', async original => ({
+  ...await original<typeof import('@/shared/api/assets')>(), uploadEditorVideo: vi.fn(),
+}))
 vi.mock('@/shared/api/editorProjects', async original => ({
   ...await original<typeof import('@/shared/api/editorProjects')>(),
   getEditorProject: vi.fn(), getEditorProjectList: vi.fn(), saveEditorProject: vi.fn(),
@@ -61,6 +65,23 @@ async function open() { page = mount(EditorPage); await flushPromises() }
 function preview() { return page!.findComponent(LazyProjectPreview) }
 async function action(title: string) { await page!.get(`[title="${title}"]`).trigger('click'); await flushPromises() }
 
+it('首次导入只添加素材；点加号才创建完整片段，撤销入轨不移除素材', async () => {
+  routing.route!.params = {}
+  vi.mocked(uploadEditorVideo).mockResolvedValueOnce({ id: 'uploaded' })
+  await open()
+  const input = page!.get<HTMLInputElement>('input[accept*="video/mp4"]')
+  Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['video'], '成片.mp4', { type: 'video/mp4' })] })
+  await input.trigger('change'); await flushPromises()
+  expect(page!.findAll('.project-asset')).toHaveLength(1)
+  expect(page!.findAll('.video-clip')).toHaveLength(0)
+  await action('加入时间线')
+  expect(preview().props('snapshot').clips).toMatchObject([{ assetId: 'uploaded', sourceStart: 0, sourceEnd: 5 }])
+  await action('撤销编辑')
+  expect(page!.findAll('.video-clip')).toHaveLength(0)
+  expect(page!.findAll('.project-asset')).toHaveLength(1)
+  expect(uploadEditorVideo).toHaveBeenCalledOnce()
+})
+
 function pointer(target: EventTarget, type: string, x: number) {
   const event = new Event(type, { bubbles: true, cancelable: true })
   Object.assign(event, { pointerId: 1, button: 0, isPrimary: true, clientX: x, clientY: 100 })
@@ -79,9 +100,50 @@ it('裁剪拖动不显示额外提示行，原范围提交和撤销保持', asyn
   pointer(handle, 'pointermove', 200); await page!.vm.$nextTick()
   expect(page!.find('.timeline-feedback').exists()).toBe(false)
   pointer(handle, 'pointerup', 200); await flushPromises()
-  expect(preview().props('snapshot').clips[0]!.sourceStart).toBeCloseTo(1.5)
+  expect(preview().props('snapshot').clips[0]!.sourceStart).toBeCloseTo(1.7)
   await action('撤销编辑'); expect(preview().props('snapshot').clips[0]!.sourceStart).toBe(1)
 })
+it.each(['move', 'end'] as const)('字幕%s可拖过视频结尾，无需音频；草稿不提交，松手可撤销和重做', async mode => {
+  const saved = project()
+  saved.snapshot.subtitles = [{ id: 's1', text: '片尾字幕', start: 4, end: 5, fontSize: 36, color: '#ffffff' }]
+  vi.mocked(getEditorProject).mockResolvedValueOnce(saved)
+  await open()
+  await page!.get('.subtitle-clip').trigger('click')
+  const handle = page!.get(mode === 'move' ? '.subtitle-body' : '.subtitle-handle-end').element
+  preparePointer(handle)
+  const videoStyle = page!.get('.video-clip').attributes('style')
+  pointer(handle, 'pointerdown', 500)
+  pointer(window, 'pointermove', 700); await page!.vm.$nextTick()
+  // 1000px对应7秒显示轴（5秒成片+2秒留白），右移200px就是1.4秒。
+  expect(preview().props('subtitles')![0]).toMatchObject({ start: mode === 'move' ? 5.4 : 4, end: 6.4 })
+  expect(preview().props('snapshot').subtitles![0]).toMatchObject({ start: 4, end: 5 })
+  expect(page!.get('.video-clip').attributes('style')).toBe(videoStyle)
+  expect(saveEditorProject).not.toHaveBeenCalled()
+  pointer(window, 'pointerup', 700); await flushPromises()
+  expect(preview().props('snapshot').subtitles![0]!.end).toBeCloseTo(6.4)
+  expect(preview().props('snapshot').audioClips).toEqual([])
+  expect(preview().props('snapshot').clips).toEqual(saved.snapshot.clips)
+  await action('撤销编辑')
+  expect(preview().props('snapshot').subtitles![0]).toMatchObject({ start: 4, end: 5 })
+  await action('重做编辑')
+  expect(preview().props('snapshot').subtitles![0]!.end).toBeCloseTo(6.4)
+})
+
+it('留白不延长成片；点击和拖动播放头按显示轴换算，但不越过实际片尾', async () => {
+  await open()
+  const timeline = page!.get('.timeline-body')
+  preparePointer(timeline.element)
+  await timeline.trigger('click', { clientX: 500 })
+  expect(parseFloat(page!.get<HTMLElement>('.timeline-playhead').element.style.left)).toBeCloseTo(50)
+  pointer(timeline.element, 'pointerdown', 500)
+  pointer(window, 'pointermove', 950); await page!.vm.$nextTick()
+  expect(parseFloat(page!.get<HTMLElement>('.timeline-playhead').element.style.left)).toBeCloseTo(5 / 7 * 100)
+  pointer(window, 'pointerup', 950); await flushPromises()
+  expect(page!.get('[title="撤销编辑"]').attributes('disabled')).toBeDefined()
+  expect(preview().props('snapshot').clips).toEqual(project().snapshot.clips)
+  expect(saveEditorProject).not.toHaveBeenCalled()
+})
+
 it('排序入口直接捕获指针，松手一次提交且仍能撤销', async () => {
   await open()
   const clip = page!.get('.video-clip').element

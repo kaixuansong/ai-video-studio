@@ -46,7 +46,7 @@ onBeforeUnmount(() => controller.abort())
     @close="emit('close')"
   >
     <p class="picker-description">
-      复用已经保存的视频，不重新上传或生成。加入后会追加到时间线末尾。
+      复用已经保存的视频。加入项目后，点击素材卡片上的「＋」才会加入时间线。
     </p>
     <div v-if="loading" class="picker-state">正在读取视频资产…</div>
     <div v-else-if="listError" class="picker-state">
@@ -54,7 +54,7 @@ onBeforeUnmount(() => controller.abort())
       <button type="button" @click="loadAssets">重新加载</button>
     </div>
     <div v-else-if="availableAssets.length === 0" class="picker-state">
-      暂无可添加的视频。当前项目已有的素材，可通过素材卡片上的“＋”再次入轨。
+      暂无可添加的视频。当前项目已有的素材，可通过素材卡片上的「＋」加入时间线。
     </div>
     <div v-else class="picker-grid">
       <button

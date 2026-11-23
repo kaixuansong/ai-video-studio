@@ -3,9 +3,12 @@ import { imageObservationSchema } from './imageObservation'
 import { EventSourceParserStream } from 'eventsource-parser/stream'
 import { videoResultReviewSchema } from './videoResultReview'
 
+const streamIdSchema = z.string().regex(/^\d+-\d+$/)
 const runTextEventSchema = z.union([
-  z.object({ type: z.enum(['draft', 'delta']), turnId: z.string(), phase: z.enum(['planning', 'summary']), text: z.string() }),
-  z.object({ type: z.literal('end'), turnId: z.string(), phase: z.enum(['planning', 'summary']) }),
+  z.object({ id: streamIdSchema, type: z.enum(['draft', 'delta']), turnId: z.string(), phase: z.enum(['planning', 'summary']), text: z.string() }),
+  z.object({ id: streamIdSchema, type: z.literal('end'), turnId: z.string(), phase: z.enum(['planning', 'summary']) }),
+  z.object({ id: streamIdSchema, type: z.literal('snapshot'), turnId: z.string(), expired: z.boolean().optional(),
+    draft: z.object({ phase: z.enum(['planning', 'summary']), text: z.string() }).nullable() }),
 ])
 export type RunTextEvent = z.infer<typeof runTextEventSchema>
 export type RunTextDraft = { phase: 'planning' | 'summary'; text: string }
@@ -15,16 +18,6 @@ const taskBriefSchema = z.object({
   updatedByTurnId: z.string().min(1), goal: z.string().min(1).max(500), goalSourceTurnId: z.string().min(1),
   requirements: z.array(z.object({ key: z.string().min(1).max(40), text: z.string().min(1).max(500),
     sourceTurnId: z.string().min(1) })).max(16),
-})
-
-const videoSearchSchema = z.object({
-  keywords: z.array(z.string()), totalVideos: z.number().int().nonnegative(), observedVideos: z.number().int().nonnegative(),
-  matches: z.array(z.object({
-    taskId: z.string().min(1), sourceTurnId: z.string().min(1), assetId: z.string().min(1), name: z.string(),
-    matchedKeywords: z.array(z.string()), missingKeywords: z.array(z.string()),
-    evidence: z.array(z.object({ kind: z.enum(['name', 'describe', 'transcribe', 'result_review']), text: z.string(),
-      observationTurnId: z.string().optional(), observedAt: z.string().optional() })),
-  })).max(5),
 })
 
 const sourceVideoContextSchema = z.object({
@@ -37,7 +30,6 @@ const sourceVideoContextSchema = z.object({
 export const creationRunSchema = z.object({
   turnId: z.string().min(1),
   taskBrief: taskBriefSchema.nullable().optional(), // 旧历史没有任务记忆，不触发模型补算。
-  videoSearch: videoSearchSchema.nullable().optional(),
   sourceVideoContext: sourceVideoContextSchema.nullable().optional(),
   status: z.enum(['queued', 'running', 'awaiting_image_approval', 'waiting_video', 'needs_input', 'completed', 'failed', 'stopped', 'unconfirmed']),
   policy: z.object({ maxImages: z.literal(1), maxVideos: z.literal(1), maxDecisions: z.literal(4), duration: z.literal(5) }),
@@ -47,7 +39,6 @@ export const creationRunSchema = z.object({
     status: z.enum(['running', 'succeeded', 'failed', 'unconfirmed']), assetId: z.string().optional(), approvedAt: z.string().optional(), taskId: z.string().optional(), error: z.string().optional() })),
 })
 export type CreationRun = z.infer<typeof creationRunSchema>
-export type VideoSearchMatch = NonNullable<CreationRun['videoSearch']>['matches'][number]
 
 const snapshotSchema = z.object({
   run: creationRunSchema, assistantContent: z.string().nullable(), generationPrompt: z.string().nullable(),
@@ -75,28 +66,73 @@ export async function requestCreationRun(conversationId: string, turnId: string,
   return snapshot
 }
 
-// 被动GET订阅。连接失败只退回原进度查询，不调用任何生成/继续接口。
+// 同一次订阅在断流后携带已应用游标重连；离页取消则退出，永不重发生成。
 export async function observeCreationRunText(conversationId: string, turnId: string,
-  options: { signal: AbortSignal; onEvent: (event: RunTextEvent) => void }): Promise<void> {
-  const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/run/events`,
-    { headers: { Accept: 'text/event-stream' }, signal: options.signal })
-  if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
-    await response.body?.cancel()
-    throw new Error('实时文字连接不可用')
-  }
-  const reader = response.body.pipeThrough(new TextDecoderStream())
-    .pipeThrough(new EventSourceParserStream({ onError: 'terminate' })).getReader()
-  try {
-    while (true) {
-      const { value: event, done } = await reader.read()
-      if (done) throw new Error('实时文字连接已结束')
-      if (event.event !== 'text') throw new Error('实时文字事件不正确')
-      const data = runTextEventSchema.parse(JSON.parse(event.data))
-      if (data.turnId !== turnId) throw new Error('实时文字轮次不匹配')
-      options.onEvent(data)
+  options: { signal: AbortSignal; onEvent: (event: RunTextEvent) => void;
+    onConnected?: () => void; onConnectionError?: (message: string) => void }): Promise<void> {
+  let cursor: string | undefined
+  let retryDelay = 1000
+  while (!options.signal.aborted) {
+    try {
+      const headers: Record<string, string> = { Accept: 'text/event-stream' }
+      if (cursor !== undefined) headers['Last-Event-ID'] = String(cursor)
+      const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/run/events`,
+        { headers, signal: options.signal })
+      if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
+        await response.body?.cancel()
+        throw new Error('实时文字连接不可用')
+      }
+      const reader = response.body.pipeThrough(new TextDecoderStream())
+        .pipeThrough(new EventSourceParserStream({ onError: 'terminate' })).getReader()
+      const cancelRead = () => { void reader.cancel().catch(() => undefined) }
+      options.signal.addEventListener('abort', cancelRead, { once: true })
+      try {
+        if (options.signal.aborted) return
+        options.onConnected?.()
+        while (!options.signal.aborted) {
+          const { value: event, done } = await reader.read()
+          if (done) throw new Error('实时文字连接已结束')
+          if (options.signal.aborted) return
+          if (event.event !== 'text') throw new Error('实时文字事件不正确')
+          const data = runTextEventSchema.parse(JSON.parse(event.data))
+          if (data.turnId !== turnId || event.id !== String(data.id)) throw new Error('实时文字事件归属或游标不匹配')
+          // Redis ID是“毫秒-序号”，不能用字符串字典序比较。
+          // 快照是完整替换（含缓存过期重置），其他事件才按已应用游标去重。
+          if (data.type !== 'snapshot' && cursor !== undefined && !isNewerStreamId(data.id, cursor)) continue
+          options.onEvent(data)
+          cursor = data.id // 页面合并成功后才推进，而不是网络刚收到时推进。
+          retryDelay = 1000
+        }
+      } finally {
+        options.signal.removeEventListener('abort', cancelRead)
+        await reader.cancel().catch(() => undefined)
+        reader.releaseLock()
+      }
+    } catch {
+      if (options.signal.aborted) return
+      options.onConnectionError?.('实时文字连接已断开，正在重连；已接收内容保留，任务继续执行。')
     }
-  } finally {
-    await reader.cancel().catch(() => undefined)
-    reader.releaseLock()
+    await waitForReconnect(retryDelay, options.signal)
+    retryDelay = Math.min(retryDelay * 2, 8000)
   }
+}
+
+function isNewerStreamId(id: string, cursor: string) {
+  const [time, sequence] = id.split('-').map(BigInt)
+  const [previousTime, previousSequence] = cursor.split('-').map(BigInt)
+  return time! > previousTime! || time === previousTime && sequence! > previousSequence!
+}
+
+// 退避等待也可以被离页取消，不留下重连定时器。
+function waitForReconnect(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const finish = () => {
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = window.setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+    if (signal.aborted) finish()
+  })
 }

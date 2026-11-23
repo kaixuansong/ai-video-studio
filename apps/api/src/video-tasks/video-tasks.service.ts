@@ -36,6 +36,8 @@ type ArkGetTaskResponse = {
 
 @Injectable()
 export class VideoTasksService{
+    // 自主创作查询与全局通知可能同时读同一任务，共用在途读取/转存。
+    private readonly reads = new Map<string, Promise<Awaited<ReturnType<VideoTasksService['readTask']>>>>()
     //在创建这个服务时，请自动把配置服务（ConfigService）交给我
     constructor(private readonly configService:ConfigService,
     private readonly prisma: PrismaService,
@@ -106,7 +108,25 @@ export class VideoTasksService{
         )
 
     }
-    async get(taskId: string) {
+    get(taskId: string) {
+        const pending = this.reads.get(taskId)
+        if (pending) return pending
+        const request = this.readTask(taskId).finally(() => { this.reads.delete(taskId) })
+        this.reads.set(taskId, request)
+        return request
+    }
+    // 切页时Agent可能还未提交视频；只读原运行，不启动或恢复创作。
+    async getRunTask(turnId: string) {
+        const turn = await this.prisma.creationTurn.findUnique({ where: { id: turnId }, select: {
+            run: { select: { status: true } },
+            generationTasks: { where: { kind: 'video' }, orderBy: { createdAt: 'desc' }, take: 1, select: { id: true } },
+        } })
+        if (!turn) throw new NotFoundException('创作轮次不存在')
+        const task = turn.generationTasks[0]
+        return { task: task ? await this.get(task.id) : null,
+            active: !!turn.run && ['queued', 'running', 'waiting_video'].includes(turn.run.status) }
+    }
+    private async readTask(taskId: string) {
         if (!taskId) {
             throw new BadRequestException('ID不能为空')
         }
@@ -151,6 +171,7 @@ export class VideoTasksService{
             resolution: completedTask.resolution,
             seed: completedTask.seed,
             videoUrl: completedTask.videoUrl,
+            assetId: task.asset?.id ?? null,
             errorMessage: completedTask.errorMessage,
             }
         }
@@ -280,7 +301,8 @@ export class VideoTasksService{
                 {
                     headers:{
                         Authorization: `Bearer ${apiKey}`,
-                    }
+                    },
+                    signal: AbortSignal.timeout(30_000),
                 }
             )
         }

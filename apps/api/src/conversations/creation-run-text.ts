@@ -1,52 +1,49 @@
 export type RunTextPhase = 'planning' | 'summary';
-export type RunTextEvent =
-  | { type: 'draft' | 'delta'; turnId: string; phase: RunTextPhase; text: string }
-  | { type: 'end'; turnId: string; phase: RunTextPhase };
+export type RunTextDraft = { phase: RunTextPhase; text: string };
+export type RunTextEvent = { id: string; turnId: string } & (
+  | { type: 'draft' | 'delta'; phase: RunTextPhase; text: string }
+  | { type: 'end'; phase: RunTextPhase }
+  | { type: 'snapshot'; draft: RunTextDraft | null; expired?: boolean }
+);
 
-// 只管理页面文字，不调用模型/工具、不保存执行状态。
-// 仅缓存正在生成的草稿，供稍晚连接的页面补齐前缀；模型结束即清理。
+export type TextEventReader = { readAfter(cursor: string): Promise<RunTextEvent[]>; close(): void };
+export interface RunTextStore {
+  append(turnId: string, phase: RunTextPhase, type: 'draft' | 'delta' | 'end', text?: string): Promise<string>;
+  snapshot(turnId: string): Promise<RunTextEvent & { type: 'snapshot' }>;
+  canResume(turnId: string, cursor: string): Promise<boolean>;
+  openReader(turnId: string, signal: AbortSignal): TextEventReader;
+}
+
+// 阶段归属只存在本进程；短期展示事件由Redis保存，正式回复仍由业务服务写MySQL。
 export class CreationRunText {
-  private readonly drafts = new Map<string, { phase: RunTextPhase; text: string }>();
-  private readonly listeners = new Map<string, Set<(event: RunTextEvent) => void>>();
+  private readonly stages = new Map<string, { phase: RunTextPhase }>();
 
-  begin(turnId: string, phase: RunTextPhase) {
-    const draft = { phase, text: '' };
-    this.drafts.set(turnId, draft);
-    this.publish(turnId, { type: 'draft', turnId, ...draft });
-    return (text: string) => {
-      // 离开当前模型阶段/服务关闭后的迟到片段不再显示。
-      if (this.drafts.get(turnId) !== draft) return;
-      draft.text += text;
-      this.publish(turnId, { type: 'delta', turnId, phase, text });
+  constructor(private readonly store: RunTextStore) {}
+
+  async begin(turnId: string, phase: RunTextPhase) {
+    const stage = { phase };
+    this.stages.set(turnId, stage);
+    await this.append(turnId, phase, 'draft', '');
+    return async (text: string) => {
+      if (this.stages.get(turnId) !== stage) return;
+      // 短期事件写入Redis，不逐片段写MySQL；失败不继续执行新工具。
+      await this.append(turnId, phase, 'delta', text);
     };
   }
 
-  end(turnId: string, phase: RunTextPhase) {
-    if (this.drafts.get(turnId)?.phase !== phase) return;
-    this.drafts.delete(turnId);
-    this.publish(turnId, { type: 'end', turnId, phase });
+  async end(turnId: string, phase: RunTextPhase) {
+    if (this.stages.get(turnId)?.phase !== phase) return;
+    this.stages.delete(turnId);
+    await this.append(turnId, phase, 'end');
   }
 
-  observe(turnId: string, listener: (event: RunTextEvent) => void) {
-    const listeners = this.listeners.get(turnId) ?? new Set();
-    this.listeners.set(turnId, listeners);
-    const stop = () => {
-      listeners.delete(send);
-      if (!listeners.size) this.listeners.delete(turnId);
-    };
-    const send = (event: RunTextEvent) => {
-      try { listener(event); }
-      catch { stop(); } // 展示连接异常不能中断已经授权的后台执行。
-    };
-    listeners.add(send);
-    const draft = this.drafts.get(turnId);
-    if (draft) send({ type: 'draft', turnId, ...draft });
-    return stop;
+  private append(turnId: string, phase: RunTextPhase, type: 'draft' | 'delta' | 'end', text?: string) {
+    return this.store.append(turnId, phase, type, text);
   }
 
-  clear() { this.drafts.clear(); this.listeners.clear(); }
+  snapshot(turnId: string) { return this.store.snapshot(turnId); }
+  canResume(turnId: string, cursor: string) { return this.store.canResume(turnId, cursor); }
+  openReader(turnId: string, signal: AbortSignal) { return this.store.openReader(turnId, signal); }
 
-  private publish(turnId: string, event: RunTextEvent) {
-    for (const listener of this.listeners.get(turnId) ?? []) listener(event);
-  }
+  clear() { this.stages.clear(); }
 }
