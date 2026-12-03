@@ -506,7 +506,7 @@ watch(
       message.runTextDraft = null
     })
 
-    if (!message.taskId) videoTasks.trackRun({ conversationId, turnId: message.turnId, prompt: message.content })
+    videoTasks.trackRun({ conversationId, turnId: message.turnId, prompt: message.content })
 
     // 只查询已经启动的任务；文字断流后仍可获得最终结果。
     const refreshProgress = async () => {
@@ -574,6 +574,7 @@ async function refreshAutonomousRun(message: userMessage, action: CreationRunAct
       if (isNewTask) void trackVideoTask(message, conversationId)
     }
     if (runningMessage.value !== message) message.runStreamError = ''
+    videoTasks.markRunRead(message.turnId, snapshot.run.updatedAt)
   } catch (error) {
     if (signal?.aborted || !pageActive || creationHistoryStore.activeConversationId !== conversationId) return
     message.runError = error instanceof Error ? error.message : '进度读取失败，后台执行不受影响'
@@ -1032,6 +1033,7 @@ async function handleSubmit(data: CreationDraft) {
       turnId = newTurn.id
       videoReference = newTurn.videoReference ?? null
       run = newTurn.run ?? null
+      if (run) videoTasks.trackRun({ conversationId, turnId, prompt: savedPrompt })
       if (revision) {
         savedPrompt = newTurn.prompt
         const source = userMessages.value.find(message => message.turnId === revision.turnId)!
@@ -1058,6 +1060,7 @@ async function handleSubmit(data: CreationDraft) {
       turnId = firstTurn.id
       run = firstTurn.run ?? null
       conversationId = newConversation.id
+      if (run) videoTasks.trackRun({ conversationId, turnId, prompt: savedPrompt })
 
       // 重新读取左侧历史列表，让新对话马上显示出来
       await creationHistoryStore.loadConversations()
@@ -1189,6 +1192,11 @@ function startNewChat(){
   summarizeTaskIds.clear()
 }
 
+function markVisibleConversationRead(conversationId: string) {
+  videoTasks.markConversationRead(conversationId, userMessages.value.flatMap(message =>
+    message.run ? [{ turnId: message.turnId, updatedAt: message.run.updatedAt }] : []))
+}
+
 function selectConversation(id: string) {
   if (isPageBusy.value) {
     window.alert('请等待当前请求完成')
@@ -1196,7 +1204,7 @@ function selectConversation(id: string) {
   }
   // 点击当前对话不会改变URL，也就不会触发下方watch；这里直接清除它的标记。
   if (id === creationHistoryStore.activeConversationId) {
-    videoTasks.markConversationRead(id)
+    markVisibleConversationRead(id)
   } else {
     void router.push({ name: 'create', query: { conversationId: id } })
   }
@@ -1217,7 +1225,7 @@ async function selectChat(id: string) {
     creationHistoryStore.activeConversationId = id
     userMessages.value = messages
     resumeVisibleVideoTasks()
-    videoTasks.markConversationRead(id)
+    markVisibleConversationRead(id)
   } catch (error) {
     if (!pageActive) return
     window.alert(
@@ -1245,7 +1253,7 @@ onMounted(async () => {
       creationHistoryStore.activeConversationId = conversationId
       userMessages.value = messages
       resumeVisibleVideoTasks()
-      videoTasks.markConversationRead(conversationId)
+      markVisibleConversationRead(conversationId)
     }
   } catch (error) {
     if (!pageActive) return

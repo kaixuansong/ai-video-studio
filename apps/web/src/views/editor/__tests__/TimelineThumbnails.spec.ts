@@ -3,11 +3,17 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import TimelineThumbnails from '../TimelineThumbnails.vue'
 import { readTimelineThumbnails } from '../timelineThumbnails'
 
-vi.mock('../timelineThumbnails', () => ({ readTimelineThumbnails: vi.fn<typeof readTimelineThumbnails>() }))
+vi.mock('../timelineThumbnails', async importOriginal => ({
+  ...await importOriginal<typeof import('../timelineThumbnails')>(),
+  readTimelineThumbnails: vi.fn<typeof readTimelineThumbnails>(),
+}))
 let page: VueWrapper | undefined
 const props = { assetId: 'a', sourceStart: 2, sourceEnd: 6 }
-beforeEach(() => { vi.mocked(readTimelineThumbnails).mockReset().mockResolvedValue(['data:image/jpeg;base64,new']) })
-afterEach(() => { page?.unmount(); page = undefined })
+beforeEach(() => {
+  vi.mocked(readTimelineThumbnails).mockReset().mockResolvedValue(['data:image/jpeg;base64,new'])
+  vi.spyOn(console, 'warn').mockImplementation(() => {})
+})
+afterEach(() => { page?.unmount(); page = undefined; vi.restoreAllMocks() })
 
 describe('片段缩略图组件', () => {
   it('按正式范围读取，无播放节点与编辑事件，背景图不产生原生图片拖动', async () => {
@@ -51,12 +57,34 @@ describe('片段缩略图组件', () => {
   it('失败只回退色块，不向父页面报播放错误；范围改变可以重新读取', async () => {
     vi.mocked(readTimelineThumbnails).mockRejectedValueOnce(new Error('不支持WebM'))
     page = mount(TimelineThumbnails, { props }); await flushPromises()
-    expect(page.text()).toContain('缩略图暂不可用')
+    expect(page.text()).toContain('重试缩略图')
+    expect(page.get('.timeline-thumbnails').attributes('title')).toContain('不支持WebM')
     expect(page.find('.thumbnail-cell').exists()).toBe(false)
     expect(page.emitted()).not.toHaveProperty('error')
     await page.setProps({ sourceEnd: 5 }); await flushPromises()
     expect(page.find('.thumbnail-status').exists()).toBe(false)
     expect(page.find('.thumbnail-cell').exists()).toBe(true)
+  })
+  it('点击重试不触发片段拖动，并让同素材的所有失败片段重新读取', async () => {
+    vi.mocked(readTimelineThumbnails).mockRejectedValueOnce(new Error('HTTP 503'))
+    page = mount(TimelineThumbnails, { props })
+    await flushPromises()
+    vi.mocked(readTimelineThumbnails).mockRejectedValueOnce(new Error('HTTP 503'))
+    const other = mount(TimelineThumbnails, { props: { ...props, sourceStart: 3 } })
+    await flushPromises()
+    try {
+      const down = new MouseEvent('pointerdown', { bubbles: true })
+      const parentDown = vi.fn()
+      page.element.addEventListener('pointerdown', parentDown)
+      page.get('.thumbnail-retry').element.dispatchEvent(down)
+      expect(parentDown).not.toHaveBeenCalled()
+      await page.get('.thumbnail-retry').trigger('click')
+      await flushPromises()
+      expect(readTimelineThumbnails).toHaveBeenCalledTimes(4)
+      expect(page.find('.thumbnail-cell').exists()).toBe(true)
+      expect(other.find('.thumbnail-cell').exists()).toBe(true)
+      expect(page.find('.thumbnail-retry').exists()).toBe(false)
+    } finally { other.unmount() }
   })
   it('按时间顺序保留六个代表时段，容器变宽不增加取帧或节点', async () => {
     const images = Array.from({ length: 6 }, (_, index) => `data:image/jpeg;base64,frame${index}`)

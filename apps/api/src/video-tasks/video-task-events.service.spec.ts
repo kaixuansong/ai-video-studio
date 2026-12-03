@@ -57,15 +57,29 @@ it('读取失败只通知和重查，不修改任务为失败；卸载后晚到�
   expect(late).not.toHaveBeenCalled();
 });
 
-it('规划时切页：先观察原运行，视频任务出现后交给前端继续订阅，不启动生成', async () => {
-  getRunTask.mockResolvedValueOnce({ task: null, active: true })
-    .mockResolvedValueOnce({ task: { taskId: 'a', status: 'running' }, active: true });
+it('规划时切页：视频出现后继续观察本轮，收尾完成才停止', async () => {
+  const running = { status: 'running', updatedAt: '2026-11-25T00:00:00.000Z' };
+  const completed = { status: 'completed', updatedAt: '2026-11-25T00:00:02.000Z' };
+  getRunTask.mockResolvedValueOnce({ task: null, active: true, run: running })
+    .mockResolvedValueOnce({ task: { taskId: 'a', status: 'running' }, active: true, run: running })
+    .mockResolvedValueOnce({ task: { taskId: 'a', status: 'succeeded' }, active: false, run: completed });
   const send = vi.fn();
   events.observe([], send, ['turn-a']);
   await vi.advanceTimersByTimeAsync(0);
-  expect(send).toHaveBeenLastCalledWith({ type: 'run', turnId: 'turn-a', task: null, active: true });
+  expect(send).toHaveBeenLastCalledWith({ type: 'run', turnId: 'turn-a', task: null, active: true, run: running });
   await vi.advanceTimersByTimeAsync(3000);
-  expect(send).toHaveBeenLastCalledWith({ type: 'run', turnId: 'turn-a', task: { taskId: 'a', status: 'running' }, active: true });
+  expect(send).toHaveBeenLastCalledWith({ type: 'run', turnId: 'turn-a', task: { taskId: 'a', status: 'running' }, active: true, run: running });
   await vi.advanceTimersByTimeAsync(9000);
-  expect(getRunTask).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenLastCalledWith({ type: 'run', turnId: 'turn-a', task: { taskId: 'a', status: 'succeeded' }, active: false, run: completed });
+  expect(getRunTask).toHaveBeenCalledTimes(3);
+});
+
+it('没有视频的追问也发送创作状态，等待输入后不再轮询', async () => {
+  const run = { status: 'needs_input', updatedAt: '2026-11-25T00:00:01.000Z' };
+  getRunTask.mockResolvedValue({ task: null, active: false, run });
+  const send = vi.fn();
+  events.observe([], send, ['turn-a']);
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'run', turnId: 'turn-a', task: null, active: false, run });
+  expect(getRunTask).toHaveBeenCalledOnce();
 });

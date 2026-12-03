@@ -10,11 +10,12 @@ import { RUN_POLICY, type ImageReplyRecord } from './creation-run-state.js';
 import type { AgentToolRecord } from './agent-tools.js';
 import { textEventStore } from '../../test/text-event-store.js';
 import type { CreationTextStreams } from './creation-text-streams.js';
-import { applyTaskUpdate } from './task-brief.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { conversationRequests } from './conversation-execution.js';
+import { getCreationContextBudget } from './model-context.js';
 
 vi.mock('./agent-model.js', () => ({ requestAgentModel: vi.fn() }));
+vi.mock('./model-context.js', async importOriginal => ({ ...await importOriginal<typeof import('./model-context.js')>(), getCreationContextBudget: vi.fn() }));
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
 vi.mock('../video-tasks/video-tasks.service.js', () => ({ VideoTasksService: class {} }));
 vi.mock('./reference-images.service.js', () => ({ ReferenceImagesService: class {}, REFERENCE_IMAGE_SELECT: {} }));
@@ -22,17 +23,18 @@ vi.mock('./reference-images.service.js', () => ({ ReferenceImagesService: class 
 const services: CreationRunsService[] = [];
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(getCreationContextBudget).mockReturnValue({ totalTokens: 20000, outputTokens: 4096,
+    historyTokens: 8192, recentTokens: 4096, historyBudgetSource: 'aider-history-v1' });
   vi.mocked(requestAgentModel).mockResolvedValue({ content: '视频已生成并保存，使用了本次确认的参考图。', call: null });
 });
 afterEach(() => { services.forEach(service => service.onModuleDestroy()); services.length = 0; });
 function response(name: 'prepare_image' | 'generate_video' | 'prepare_video', id: string = name) {
   return { content: '', call: { id, type: 'function' as const, function: { name: name === 'prepare_image' ? 'generate_image' : name, arguments: JSON.stringify({
     goalTurnId: 't', message: name === 'prepare_image' ? '准备足球首帧' : '小狗追足球', prompt: '小狗追足球，镜头推进',
-    taskUpdate: { mode: 'new', goal: { text: '小狗追足球视频', sourceTurnId: 't' }, changes: [] },
     ...(name === 'prepare_image' ? { imagePrompt: '将球换成足球，尽量保留场景和小狗' } : {}),
   }) } } };
 }
-function fixture() {
+function fixture(historyTokens?: string) {
   const textStore = textEventStore();
   const run = { turnId: 't', status: 'queued', policy: RUN_POLICY, steps: [] as unknown[], decisionCount: 0,
     stopRequested: false, message: null as string | null, createdAt: new Date(), updatedAt: new Date() };
@@ -44,6 +46,11 @@ function fixture() {
   const tasks: { id: string; status: string; duration: number; createdAt: Date; asset: { id: string } | null }[] = [];
   const snapshot = () => structuredClone({ ...run, turn: { ...storedTurn, generationTasks: tasks } });
   const db = {
+    conversation: {
+      findUniqueOrThrow: vi.fn(async () => ({ contextSummary: null as string | null, summaryThroughTurnId: null as string | null,
+        summaryVersion: 0, updatedAt: new Date() })),
+      updateMany: vi.fn(async () => ({ count: 1 })),
+    },
     creationRun: {
       findUnique: vi.fn(async () => snapshot()), findUniqueOrThrow: vi.fn(async () => snapshot()),
       findMany: vi.fn(async () => [snapshot()]),
@@ -80,7 +87,8 @@ function fixture() {
     create: vi.fn(async () => { tasks.push({ id: 'video-task', status: 'queued', duration: 5, createdAt: new Date(), asset: null }); return { taskId: 'video-task', status: 'queued' }; }),
     get: vi.fn(async (): Promise<{ status: string; errorMessage: string | null }> => { tasks[0]!.status = 'succeeded'; tasks[0]!.asset = { id: 'video-asset' }; return { status: 'succeeded', errorMessage: null }; }),
   };
-  const config = { get: (key: string) => ({ ARK_API_KEY: 'test', ARK_BASE_URL: 'https://test.invalid', ARK_AGENT_MODEL: 'test-model' })[key] };
+  const config = { get: (key: string) => ({ ARK_API_KEY: 'test', ARK_BASE_URL: 'https://test.invalid',
+    ARK_AGENT_MODEL: 'test-model', ARK_AGENT_HISTORY_TOKENS: historyTokens })[key] };
   const videoUnderstanding = { listSources: vi.fn().mockResolvedValue([]), getSourceVideoContext: vi.fn(), executeTool: vi.fn(), executeImageTool: vi.fn(), analyze: vi.fn() };
   const service = new CreationRunsService({ ...db, $transaction: async (work: (tx: typeof db) => Promise<unknown>) => work(db) } as unknown as PrismaService, config as ConfigService,
     images as unknown as ReferenceImagesService, videos as unknown as VideoTasksService,
@@ -106,13 +114,13 @@ it('创作不再提供视频检索工具，旧检索记录不作为本轮工具�
   expect(f.images.create).not.toHaveBeenCalled(); expect(f.videos.create).not.toHaveBeenCalled();
 });
 
-it('引用旧视频的观察固定进入本轮预算，历史被省略也不丢依据，来源超出前20条仍可理解', async () => {
+it('引用旧视频的观察固定进入本轮上下文，来源超出前20条仍可理解', async () => {
   const f = fixture();
   f.turn.videoReference = { sourceTaskId: 'old-task', sourceTurnId: 'old-turn', prompt: '原拿铁方案', ratio: '16:9', firstFrameAssetId: null };
   const sourceVideoContext = { taskId: 'old-task', source: { sourceTurnId: 'old-turn', assetId: 'old-asset', name: '拿铁视频' },
     observations: [{ turnId: 'review-turn', mode: 'describe', source: 'result_review', question: '结尾画面是什么？', content: '结尾手握杯柄。' }] };
   f.videoUnderstanding.getSourceVideoContext.mockResolvedValue(sourceVideoContext);
-  f.db.creationTurn.findMany.mockResolvedValue([{ id: 'recent', prompt: '很长的旧讨论', assistantContent: 'x'.repeat(60_000), agentDecision: null }]);
+  f.db.creationTurn.findMany.mockResolvedValue([{ id: 'recent', prompt: '旧讨论', assistantContent: '旧方案', agentDecision: null }]);
   vi.mocked(requestAgentModel).mockResolvedValueOnce(response('prepare_video'));
   f.service.start('t');
   await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
@@ -120,7 +128,7 @@ it('引用旧视频的观察固定进入本轮预算，历史被省略也不丢�
   const facts = messages.filter(m => m.role === 'user').map(m => JSON.parse(m.content!));
   expect(facts.find(item => item.sourceVideoContext)?.sourceVideoContext).toEqual(sourceVideoContext);
   expect(facts.find(item => item.videoSources)?.videoSources).toContainEqual({ taskId: 'old-task', ...sourceVideoContext.source });
-  expect(f.turn.agentDecision?.contextUsage?.omittedHistoryTurns).toBe(1);
+  expect(f.turn.agentDecision?.contextUsage?.omittedHistoryTurns).toBe(0);
   expect(f.videoUnderstanding.getSourceVideoContext).toHaveBeenCalledExactlyOnceWith('c', 'old-task');
   const snapshot = await f.service.snapshot('c', 't');
   expect(snapshot.run.sourceVideoContext).toEqual(sourceVideoContext);
@@ -148,51 +156,46 @@ it('采用新图恢复时使用已保存的引用观察，不重新查询，也�
   expect(f.images.create).not.toHaveBeenCalled(); expect(f.videos.create).not.toHaveBeenCalled();
 });
 
-it('任务记忆独立于最近12轮，合并要求后只读恢复且不额外调用模型', async () => {
+it('已保存摘要和近期原文进入上下文，工具不再携带taskUpdate', async () => {
   const f = fixture();
-  const previous = applyTaskUpdate(null, { mode: 'new', goal: { text: '新品拿铁生活感视频', sourceTurnId: 'old' }, changes: [
-    { key: 'product', text: '桂花燕麦拿铁', sourceTurnId: 'old' },
-    { key: 'style', text: '不要硬广告', sourceTurnId: 'old' },
-    { key: 'cup', text: '玻璃杯', sourceTurnId: 'old' },
-  ] }, 'old');
   f.turn.prompt = '杯子改成白色陶瓷杯，其他不变，先给方案';
-  // 历史窗口只有当前消息，旧要求只能从独立查询的任务快照取得。
-  f.db.creationTurn.findFirst.mockResolvedValueOnce({ agentDecision: { taskBrief: previous } });
-  const reply = response('prepare_video');
-  const args = JSON.parse(reply.call.function.arguments);
-  args.taskUpdate = { mode: 'continue', goal: null,
-    changes: [{ key: 'cup', text: '白色陶瓷杯', sourceTurnId: 't' }] };
-  reply.call.function.arguments = JSON.stringify(args);
-  vi.mocked(requestAgentModel).mockResolvedValueOnce(reply);
+  f.db.conversation.findUniqueOrThrow.mockResolvedValueOnce({ contextSummary: '新品拿铁生活感视频，不要硬广告。',
+    summaryThroughTurnId: 'old', summaryVersion: 1, updatedAt: new Date() });
+  f.db.creationTurn.findFirst.mockResolvedValueOnce({ id: 'old', createdAt: new Date(0) });
+  vi.mocked(requestAgentModel).mockResolvedValueOnce(response('prepare_video'));
   f.service.start('t');
   await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
   const input = vi.mocked(requestAgentModel).mock.calls[0]![1];
-  expect(input.some(message => message.content?.includes('taskBrief') && message.content.includes('不要硬广告'))).toBe(true);
-  expect(f.turn.agentDecision?.taskBrief).toMatchObject({ rootTurnId: 'old', revision: 2, requirements: [
-    { key: 'product', text: '桂花燕麦拿铁' }, { key: 'style', text: '不要硬广告' }, { key: 'cup', text: '白色陶瓷杯' },
-  ] });
-  expect((await f.service.snapshot('c', 't')).run.taskBrief).toEqual(f.turn.agentDecision?.taskBrief);
+  expect(input[1]!.content).toContain('不要硬广告');
+  expect(f.turn.agentDecision).not.toHaveProperty('taskBrief');
+  const tools = vi.mocked(requestAgentModel).mock.calls[0]![4]!;
+  expect(JSON.stringify(tools)).not.toContain('taskUpdate');
+  expect((await f.service.snapshot('c', 't')).run).not.toHaveProperty('taskBrief');
   expect(requestAgentModel).toHaveBeenCalledTimes(1);
   expect(f.run.decisionCount).toBe(1);
   expect(f.images.create).not.toHaveBeenCalled(); expect(f.videos.create).not.toHaveBeenCalled();
 });
 
-it('创作上下文按预算缩减历史，记录选择结果并落实输出上限', async () => {
+it('超预算先更新摘要，再用摘要和近期原文决策，摘要不占创作决策次数', async () => {
   const f = fixture();
   f.db.creationTurn.findMany.mockResolvedValueOnce([f.turn,
     { ...f.turn, id: 'recent', prompt: '近期描述'.repeat(100), assistantContent: null },
-    { ...f.turn, id: 'old', prompt: '更早描述'.repeat(8000), assistantContent: null },
+    { ...f.turn, id: 'old', prompt: '更早描述'.repeat(6000), assistantContent: null },
   ]);
-  vi.mocked(requestAgentModel).mockResolvedValueOnce(response('prepare_video'));
+  vi.mocked(requestAgentModel).mockResolvedValueOnce({ content: '较早讨论了小狗的外观，用户希望自然风格。', call: null })
+    .mockResolvedValueOnce(response('prepare_video'));
   f.service.start('t');
   await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
-  expect(f.turn.agentDecision?.contextUsage).toMatchObject({ selectedHistoryTurnIds: ['recent'], omittedHistoryTurns: 1,
-    reservedOutputTokens: 4096, estimator: 'utf8-half-v1' });
-  const call = vi.mocked(requestAgentModel).mock.calls[0]!;
+  expect(f.turn.agentDecision?.contextUsage).toMatchObject({ selectedHistoryTurnIds: ['recent'], omittedHistoryTurns: 0,
+    reservedOutputTokens: 4096, estimator: 'deepseek-char-estimate-v1' });
+  const call = vi.mocked(requestAgentModel).mock.calls[1]!;
   expect(call[5]).toBe(4096);
   expect(call[1].some(message => message.content?.includes('更早描述'))).toBe(false);
   expect(call[1].filter(message => message.role === 'user' && message.content?.includes(f.turn.prompt))).toHaveLength(1);
-  expect(requestAgentModel).toHaveBeenCalledTimes(1);
+  expect(call[1][1]!.content).toContain('用户希望自然风格');
+  expect(f.db.conversation.updateMany).toHaveBeenCalledOnce();
+  expect(f.run.decisionCount).toBe(1);
+  expect(requestAgentModel).toHaveBeenCalledTimes(2);
   expect(f.videos.create).not.toHaveBeenCalled();
 });
 
@@ -205,34 +208,50 @@ it('必要上下文超限在请求模型前停止，不消耗决策次数或生�
   expect(requestAgentModel).not.toHaveBeenCalled(); expect(f.videos.create).not.toHaveBeenCalled();
 });
 
-it('新目标首次不自动加载旧任务详细历史，模型new后记忆不继承旧要求', async () => {
+it('模型返回真实usage时随决策记录，和请求前估算值分开保存', async () => {
   const f = fixture();
-  const previous = applyTaskUpdate(null, { mode: 'new', goal: { text: '拿铁视频', sourceTurnId: 'coffee' },
-    changes: [{ key: 'cup', text: '白瓷杯', sourceTurnId: 'coffee' }] }, 'coffee');
-  f.db.creationTurn.findFirst.mockResolvedValueOnce({ agentDecision: { taskBrief: previous } });
+  vi.mocked(requestAgentModel).mockResolvedValueOnce({ ...response('prepare_video'),
+    usage: { promptTokens: 2345, completionTokens: 120, totalTokens: 2465 } });
+  f.service.start('t');
+  await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
+  expect(f.turn.agentDecision?.contextUsage).toMatchObject({ actualInputTokens: 2345,
+    estimator: 'deepseek-char-estimate-v1', reservedOutputTokens: 4096,
+    historyBudgetTokens: 8192, recentHistoryTargetTokens: 4096, historyBudgetSource: 'aider-history-v1', historyBudgetExceeded: false });
+  expect(f.turn.agentDecision?.contextUsage?.estimatedInputTokens).toBeTypeOf('number');
+});
+
+it('部署配置传入预算策略，来源和历史占用随正式决策保存', async () => {
+  const f = fixture('16384');
+  vi.mocked(getCreationContextBudget).mockReturnValueOnce({ totalTokens: 1048576, outputTokens: 4096,
+    historyTokens: 16384, recentTokens: 8192, historyBudgetSource: 'configured' });
+  vi.mocked(requestAgentModel).mockResolvedValueOnce(response('prepare_video'));
+  f.service.start('t');
+  await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
+  expect(getCreationContextBudget).toHaveBeenCalledWith('test-model', '16384');
+  expect(f.turn.agentDecision?.contextUsage).toMatchObject({ inputBudgetTokens: 1044480,
+    historyBudgetTokens: 16384, recentHistoryTargetTokens: 8192, historyBudgetSource: 'configured' });
+});
+
+it('新目标不要求模型分类或更新任务记忆，空历史不额外调用摘要', async () => {
+  const f = fixture();
   f.db.creationTurn.findMany.mockResolvedValueOnce([]);
   vi.mocked(requestAgentModel).mockResolvedValueOnce(response('prepare_video'));
   f.service.start('t');
   await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
   expect(f.db.creationTurn.findMany).toHaveBeenCalledOnce();
-  expect(f.db.creationTurn.findMany.mock.calls[0]![0]).toMatchObject({ take: 4 });
-  expect(f.turn.agentDecision?.taskBrief).toMatchObject({ rootTurnId: 't', requirements: [] });
+  expect(f.db.creationTurn.findMany.mock.calls[0]![0]).toMatchObject({ take: 50 });
+  expect(f.turn.agentDecision).not.toHaveProperty('taskBrief');
+  expect(f.db.conversation.updateMany).not.toHaveBeenCalled();
   expect(requestAgentModel).toHaveBeenCalledOnce();
 });
 
-it('模型按需读取历史后获得配对回执，旧用户消息可用于更新记忆且决策仍计入原上限', async () => {
+it('模型按关键词回查原文后获得配对回执，下一次决策仍计入原上限', async () => {
   const f = fixture();
-  const previous = applyTaskUpdate(null, { mode: 'new', goal: { text: '拿铁视频', sourceTurnId: 'coffee' }, changes: [] }, 'coffee');
-  f.db.creationTurn.findFirst.mockResolvedValueOnce({ agentDecision: { taskBrief: previous } });
   f.db.creationTurn.findMany.mockResolvedValueOnce([]).mockResolvedValueOnce([
-    { id: 'old-detail', prompt: '使用白瓷杯', assistantContent: '旧拿铁方案', agentDecision: { taskBrief: previous } },
+    { id: 'old-detail', prompt: '使用白瓷杯', assistantContent: '旧拿铁方案', agentDecision: null },
   ]);
-  const call = { id: 'load-old', type: 'function' as const, function: { name: 'read_creation_history', arguments: '{}' } };
+  const call = { id: 'load-old', type: 'function' as const, function: { name: 'read_creation_history', arguments: '{"query":"白瓷杯"}' } };
   const reply = response('prepare_video');
-  const args = JSON.parse(reply.call.function.arguments);
-  args.taskUpdate = { mode: 'continue', goal: null,
-    changes: [{ key: 'cup', text: '白瓷杯', sourceTurnId: 'old-detail' }] };
-  reply.call.function.arguments = JSON.stringify(args);
   vi.mocked(requestAgentModel).mockResolvedValueOnce({ content: '', call }).mockResolvedValueOnce(reply);
   f.service.start('t');
   await vi.waitFor(() => expect(f.run.status).toBe('needs_input'));
@@ -241,15 +260,13 @@ it('模型按需读取历史后获得配对回执，旧用户消息可用于更�
   expect(second[1].find(m => m.tool_call_id === 'load-old')?.content).toContain('旧拿铁方案');
   expect(second[4]!.some(tool => tool.function.name === 'read_creation_history')).toBe(false);
   expect(f.run.decisionCount).toBe(2);
-  expect(f.turn.agentDecision?.taskBrief?.requirements[0]).toMatchObject({ key: 'cup', sourceTurnId: 'old-detail' });
+  expect(f.turn.agentDecision).not.toHaveProperty('taskBrief');
   expect(f.images.create).not.toHaveBeenCalled(); expect(f.videos.create).not.toHaveBeenCalled();
 });
 
 it('最后一次决策不提供历史读取工具，模型越界请求也不会读取或增加次数', async () => {
   const f = fixture();
   f.run.decisionCount = 3;
-  f.db.creationTurn.findFirst.mockResolvedValueOnce({ agentDecision: { taskBrief:
-    applyTaskUpdate(null, { mode: 'new', goal: { text: '原任务', sourceTurnId: 'old' }, changes: [] }, 'old') } });
   vi.mocked(requestAgentModel).mockResolvedValueOnce({ content: '', call: { id: 'read-last', type: 'function',
     function: { name: 'read_creation_history', arguments: '{}' } } });
   f.service.start('t');

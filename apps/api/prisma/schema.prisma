@@ -64,6 +64,10 @@ model Conversation {
   turns     CreationTurn[]
   createdAt DateTime       @default(now())
   updatedAt DateTime       @updatedAt
+  // 较早对话的滚动摘要；原始轮次仍完整保留。
+  contextSummary String? @db.Text
+  summaryThroughTurnId String?
+  summaryVersion Int @default(0)
   // 编辑器创作使用同一套轮次/视频任务；关联项目后可在刷新时找回。
   editorProjectId String? @unique
   editorProject EditorProject? @relation(fields: [editorProjectId], references: [id], onDelete: SetNull)

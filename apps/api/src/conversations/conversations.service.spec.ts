@@ -750,8 +750,10 @@ describe('明确决策与执行权限', () => {
     turns[0]!.agentDecision = decision({ action: 'prepare_video', intent: 'preview' });
     const other = new ConversationsService(prisma as unknown as PrismaService,
       { create: createVideo } as unknown as VideoTasksService, {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
-    await Promise.all([service.confirmGeneration('conversation-1', 'turn-1'),
+    const results = await Promise.allSettled([service.confirmGeneration('conversation-1', 'turn-1'),
       other.confirmGeneration('conversation-1', 'turn-1')]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
     expect(createVideo).toHaveBeenCalledTimes(1);
   });
   it('已有旧任务但没有新版占用标记时，也不能再创建任务', async () => {
@@ -785,7 +787,7 @@ describe('明确决策与执行权限', () => {
     await waiting;
     const other = new ConversationsService(prisma as unknown as PrismaService,
       { create: createVideo } as unknown as VideoTasksService, {} as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
-    await other.confirmGeneration('conversation-1', 'turn-2');
+    await expect(other.confirmGeneration('conversation-1', 'turn-2')).rejects.toThrow('该对话正在处理');
     expect(createVideo).not.toHaveBeenCalled();
     release();
     await first;
@@ -991,7 +993,9 @@ describe('明确决策与执行权限', () => {
     const values: Record<string, string> = { ARK_API_KEY: 'test-only', ARK_BASE_URL: 'https://test.invalid', ARK_AGENT_MODEL: 'test-model' };
     const other = new ConversationsService(prisma as unknown as PrismaService,
       { create: createVideo } as unknown as VideoTasksService, { get: (key: string) => values[key] } as ConfigService, {} as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService);
-    await Promise.all([service.summarizeResult('conversation-1', 'turn-1'), other.summarizeResult('conversation-1', 'turn-1')]);
+    const results = await Promise.allSettled([service.summarizeResult('conversation-1', 'turn-1'), other.summarizeResult('conversation-1', 'turn-1')]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(createVideo).toHaveBeenCalledTimes(1);
   });
@@ -1020,4 +1024,23 @@ describe('明确决策与执行权限', () => {
     expect(turns[1]!.assistantContent).toBeNull();
     expect(createVideo).not.toHaveBeenCalled();
   });
+});
+
+it('删除轮次时同事务清除摘要并推进版本，不改变对话排序时间', async () => {
+  const db = {
+    creationTurn: { findFirst: vi.fn().mockResolvedValue({ id: 'old', run: null, referenceImage: null, generationTasks: [] }), delete: vi.fn().mockResolvedValue({ id: 'old' }) },
+    generationTask: { deleteMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    $executeRaw: vi.fn().mockResolvedValue(1),
+    $transaction: vi.fn(async operations => Promise.all(operations)),
+  };
+  const local = new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService,
+    {} as ConfigService, {} as CreationRunsService, {} as VideoUnderstandingService);
+  await local.deleteTurn('conversation-1', 'old');
+  expect(db.$transaction).toHaveBeenCalledWith(expect.arrayContaining([expect.any(Promise)]));
+  expect(db.$transaction.mock.calls[0]![0]).toHaveLength(3);
+  const [sql, id] = db.$executeRaw.mock.calls[0]!;
+  expect(Array.from(sql).join('')).toContain('contextSummary = NULL');
+  expect(Array.from(sql).join('')).toContain('summaryVersion = summaryVersion + 1');
+  expect(Array.from(sql).join('')).not.toContain('updatedAt');
+  expect(id).toBe('conversation-1');
 });

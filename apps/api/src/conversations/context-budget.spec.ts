@@ -4,7 +4,7 @@ import { buildCreationHistory } from './agent-context.js';
 import type { AgentChatMessage, AgentToolDefinition } from './agent-tools.js';
 
 const system: AgentChatMessage = { role: 'system', content: '规则' };
-const current: AgentChatMessage[] = [{ role: 'user', content: '{"prompt":"换成白杯","taskBrief":{"goal":"咖啡视频","style":"不要硬广告"}}' }];
+const current: AgentChatMessage[] = [{ role: 'user', content: '{"prompt":"换成白杯，咖啡视频不要硬广告"}' }];
 const group = (turnId: string, content: string) => ({ turnId, messages: [{ role: 'user' as const, content }] });
 
 it('预算只容纳近期完整轮次，当前要求完整保留且顺序不变', () => {
@@ -43,7 +43,8 @@ it('本轮观察增加后重新选择旧历史，不切断工具请求和回执'
 });
 
 it('必要信息超过预算时停止，不截短用户输入或任务要求', () => {
-  expect(() => buildBudgetedContext(system, [], current, [], { totalTokens: 100, outputTokens: 50 }))
+  const input = estimateInputTokens([system, ...current], []);
+  expect(() => buildBudgetedContext(system, [], current, [], { totalTokens: input + 49, outputTokens: 50 }))
     .toThrow(ContextBudgetError);
 });
 

@@ -34,6 +34,28 @@ beforeEach(async () => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 describe('素材级批量缩略图', () => {
+  it('手动重试只清除指定素材缓存，不影响其他素材', async () => {
+    const { retryAssetThumbnails, getThumbnailRetryVersion } = await import('../timelineThumbnails')
+    await readTimelineThumbnails('a', 0, 6, signal())
+    await readTimelineThumbnails('b', 0, 6, signal())
+    expect(createFrameReader).toHaveBeenCalledTimes(2)
+    retryAssetThumbnails('a')
+    expect(getThumbnailRetryVersion('a')).toBe(1)
+    expect(getThumbnailRetryVersion('b')).toBe(0)
+    await readTimelineThumbnails('a', 0, 6, signal())
+    await readTimelineThumbnails('b', 0, 6, signal())
+    expect(createFrameReader).toHaveBeenCalledTimes(3)
+  })
+
+  it('底层读取失败关闭reader后，仍返回原始错误而不是关闭提示', async () => {
+    const reason = new Error('HTTP 503')
+    vi.mocked(reader.readMetadata).mockImplementationOnce(async () => {
+      vi.mocked(createFrameReader).mock.calls[0]![1](reason)
+      throw new Error('素材已关闭')
+    })
+    await expect(readTimelineThumbnails('a', 0, 6, signal())).rejects.toBe(reason)
+  })
+
   it('同素材封面和重复片段合并、排序去重，一次批量读取后共同展示', async () => {
     const results = await Promise.all([
       readTimelineThumbnails('a', 2, 8, signal()),

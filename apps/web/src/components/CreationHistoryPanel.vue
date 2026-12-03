@@ -82,9 +82,10 @@ const emit=defineEmits(['new-chat','select-chat'])
             </span>
           </span>
           <span
-            v-if="videoTasks.completedConversations.has(item.id)"
+            v-if="videoTasks.conversationNotices[item.id]"
             class="conversation-complete-badge"
-            >已完成</span
+            :class="videoTasks.conversationNotices[item.id]!.tone"
+            >{{ videoTasks.conversationNotices[item.id]!.text }}</span
           >
         </button>
         <p
@@ -236,6 +237,8 @@ const emit=defineEmits(['new-chat','select-chat'])
   font-size: 10px;
   line-height: 16px;
 }
+.conversation-complete-badge.attention { color: #9b6a16; background: #fff4dc; }
+.conversation-complete-badge.error { color: #b94b54; background: #ffedef; }
 .history-title-track {
   display: inline-flex;
   width: max-content;

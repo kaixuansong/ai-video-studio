@@ -714,6 +714,23 @@ describe('共享任务状态与页面归属', () => {
     expect(getVideoTask).not.toHaveBeenCalled()
     expect(alert).not.toHaveBeenCalled()
   })
+  it('离页后收到追问提醒，回到对话展示正式回复并清除该版本提醒', async () => {
+    const run = { ...autonomousRun, turnId: 'turn-1', status: 'running' as const }
+    const page = await openPage([savedTurn({ run, assistantContent: null })])
+    page.unmount(); wrapper = undefined
+    const calls = vi.mocked(observeVideoTasks).mock.calls
+    const events = calls[calls.length - 1]![1]
+    const updated = { ...run, status: 'needs_input' as const, updatedAt: '2026-11-25T00:00:01.000Z', message: '你希望小狗在哪里追球？' }
+    events.onRun!('turn-1', null, false, updated)
+    await flushPromises()
+    const tasks = useVideoTasksStore()
+    expect(tasks.conversationNotices['conversation-1']?.text).toBe('有新回复')
+    const restored = await openPage([savedTurn({ run: updated, assistantContent: '你希望小狗在哪里追球？' })])
+    expect(restored.text()).toContain('你希望小狗在哪里追球？')
+    expect(tasks.conversationNotices['conversation-1']).toBeUndefined()
+    expect(createVideoTask).not.toHaveBeenCalled()
+    expect(requestConversationReply).not.toHaveBeenCalled()
+  })
   it('离开页面后全局SSE仍接收完成；返回历史消费结果，不重复GET或调用模型总结', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {

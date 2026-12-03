@@ -1,6 +1,5 @@
 import { parseAgentDecision, type AgentDecision } from './agent-decision.js';
 import type { VideoResultReview } from './video-result-summary.js';
-import { TASK_UPDATE_SCHEMA, type TaskBrief } from './task-brief.js';
 import type { ContextUsage } from './context-budget.js';
 import type { SourceVideoContext } from './source-video-context.js';
 
@@ -105,11 +104,8 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
 
 // 新请求统一使用真实生图工具；prepare_image只兼容历史记录。
 export const CREATION_TOOLS: AgentToolDefinition[] = AGENT_TOOLS.map(tool => {
-  const parameters = tool.function.parameters as { properties: Record<string, unknown>; required: string[] };
   return { ...tool, function: { ...tool.function,
     ...(tool.function.name === 'prepare_image' ? { name: 'generate_image', description: '确实需要新图或修改首帧时，使用本次额度生成一张图；无原图文生图，有原图图生图。只改动作或运镜不生图；生成后等待采用，最多一次。' } : {}),
-    parameters: { ...parameters, properties: { ...parameters.properties, taskUpdate: TASK_UPDATE_SCHEMA },
-      required: [...parameters.required, 'taskUpdate'] },
   } };
 });
 
@@ -129,7 +125,6 @@ export type ToolFeedback = {
 // 不存任务状态副本，真实结果由 GenerationTask / Asset 查询后组成 ToolResult。
 export type AgentToolRecord = {
   version: 1;
-  taskBrief?: TaskBrief;
   contextUsage?: ContextUsage;
   sourceVideoContext?: SourceVideoContext;
   decision: AgentDecision;
@@ -139,14 +134,13 @@ export type AgentToolRecord = {
   terminalFeedback: (ToolFeedback & { taskId: string; review?: VideoResultReview }) | null;
 };
 
-export function toolDecision(call: AgentToolCall, hasTaskUpdate = false): AgentDecision {
+export function toolDecision(call: AgentToolCall): AgentDecision {
   if (!call.id?.trim() || call.id.length > 200 || call.type !== 'function') throw new Error('工具调用ID或类型无效');
   const args: unknown = JSON.parse(call.function.arguments);
   if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('工具参数必须为对象');
   const data = args as Record<string, unknown>;
   const name = call.function.name === 'generate_image' ? 'prepare_image' : call.function.name;
-  const keys = [...(name === 'clarify_video' ? ['message', 'goalTurnId', 'intent'] : ['message', 'goalTurnId', 'prompt', ...(name === 'prepare_image' ? ['imagePrompt'] : [])]),
-    ...(hasTaskUpdate ? ['taskUpdate'] : [])];
+  const keys = name === 'clarify_video' ? ['message', 'goalTurnId', 'intent'] : ['message', 'goalTurnId', 'prompt', ...(name === 'prepare_image' ? ['imagePrompt'] : [])];
   if (!['generate_video', 'prepare_video', 'clarify_video', 'prepare_image'].includes(name) ||
       Object.keys(data).length !== keys.length || keys.some(key => !(key in data))) {
     throw new Error('未知工具或参数');
@@ -171,8 +165,9 @@ export function readToolRecord(value: unknown): AgentToolRecord | null {
   try {
     if (record.version !== 1) return null;
     parseAgentDecision(record.decision);
-    // 新记录的原生参数含任务更新；回读只校验动作，不重新合并记忆或执行工具。
-    toolDecision(record.call, record.taskBrief !== undefined);
+    // 只在回读时剥离旧协议参数；原对象不变，保留数据库 equals 占用语义。
+    const { taskUpdate: _legacy, ...args } = JSON.parse(record.call.function.arguments);
+    toolDecision({ ...record.call, function: { ...record.call.function, arguments: JSON.stringify(args) } });
     // 兼容旧 JSON 中多余的 result，但不将它作为任务事实。
     // 保留原对象用于后续数据库 equals 条件更新；读取时不能先删键，否则旧记录抢占失败。
     return record;

@@ -3,7 +3,7 @@ import { VideoTasksService } from './video-tasks.service.js';
 
 type TaskSnapshot = Awaited<ReturnType<VideoTasksService['get']>>;
 type TaskEvent = { type: 'task'; task: TaskSnapshot }
-  | { type: 'run'; turnId: string; task: TaskSnapshot | null; active: boolean }
+  | ({ type: 'run'; turnId: string } & Awaited<ReturnType<VideoTasksService['getRunTask']>>)
   | { type: 'query_error'; taskId: string; message: string };
 type Listener = (event: TaskEvent) => void;
 type Watcher = { listeners: Set<Listener>; timer?: ReturnType<typeof setTimeout>; event?: TaskEvent };
@@ -48,7 +48,8 @@ export class VideoTaskEventsService implements OnModuleDestroy {
       if (id.startsWith('turn:')) {
         const result = await this.videos.getRunTask(id.slice(5));
         event = { type: 'run', turnId: id.slice(5), ...result };
-        active = !result.task && result.active;
+        // 视频出现后仍观察本轮，才能通知后续收尾或失败，而不只跟踪视频状态。
+        active = result.active;
       } else {
         const task = await this.videos.get(id);
         event = { type: 'task', task };

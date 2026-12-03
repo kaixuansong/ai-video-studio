@@ -2,8 +2,10 @@ import { BadGatewayException } from '@nestjs/common';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { AGENT_TOOLS, type AgentChatMessage, type AgentToolCall, type AgentToolDefinition } from './agent-tools.js';
 import { readToolTextDraft } from './tool-text-draft.js';
+import { ContextBudgetError, estimateInputTokens, inputTokenLimit, type ContextBudget } from './context-budget.js';
 
-export type ModelConfig = { apiKey: string; baseUrl: string; model: string };
+export type ModelConfig = { apiKey: string; baseUrl: string; model: string; contextBudget?: ContextBudget };
+type ModelUsage = { promptTokens: number; completionTokens: number; totalTokens: number };
 
 // 只负责HTTP/SSE协议，不执行工具。正文可实时展示，但完整接收后业务代码才有机会执行。
 export async function requestAgentModel(
@@ -14,8 +16,12 @@ export async function requestAgentModel(
   // 按当前页面能力提供工具。编辑器不能看到创建页的付费生成工具。
   toolDefinitions: readonly AgentToolDefinition[] = AGENT_TOOLS,
   maxOutputTokens?: number,
-): Promise<{ content: string; call: AgentToolCall | null }> {
-  if (JSON.stringify(messages).length > 100_000) throw new BadGatewayException('模型上下文过长，请开启新对话');
+): Promise<{ content: string; call: AgentToolCall | null; usage?: ModelUsage }> {
+  maxOutputTokens ??= config.contextBudget?.outputTokens;
+  if (config.contextBudget && estimateInputTokens(messages, toolDefinitions) >
+      inputTokenLimit({ ...config.contextBudget, outputTokens: maxOutputTokens! })) {
+    throw new ContextBudgetError('模型输入超过当前型号的可用额度，本次未请求模型。');
+  }
   let response: Response;
   try {
     response = await fetch(`${config.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
@@ -43,6 +49,7 @@ export async function requestAgentModel(
   let call: AgentToolCall | null = null;
   let finishReason: string | null = null;
   let receivedDone = false;
+  let usage: ModelUsage | undefined;
   let toolText = '';
   let displaySource: 'content' | 'tool' | null = null;
   // 模型既可能先说一句content再给工具，也可能只给工具；两种文字之间分段显示。
@@ -58,6 +65,9 @@ export async function requestAgentModel(
       if (event.data.trim() === '[DONE]') { receivedDone = true; break; }
       const chunk = JSON.parse(event.data);
       if (!chunk || chunk.error || !Array.isArray(chunk.choices)) throw new Error('响应格式错误');
+      if (chunk.usage && ['prompt_tokens', 'completion_tokens', 'total_tokens'].every(key => Number.isInteger(chunk.usage[key]) && chunk.usage[key] >= 0)) {
+        usage = { promptTokens: chunk.usage.prompt_tokens, completionTokens: chunk.usage.completion_tokens, totalTokens: chunk.usage.total_tokens };
+      }
       if (!chunk.choices.length) continue; // 兼容末尾usage事件。
       if (chunk.choices.length !== 1 || (chunk.choices[0].index != null && chunk.choices[0].index !== 0)) {
         throw new Error('不支持多个候选回复');
@@ -114,5 +124,5 @@ export async function requestAgentModel(
     throw new BadGatewayException('模型回复未完整结束，本次没有执行新动作');
   }
   if (!call && !content.trim()) throw new BadGatewayException('模型没有返回有效回复');
-  return { content: content.trim(), call };
+  return { content: content.trim(), call, ...(usage ? { usage } : {}) };
 }

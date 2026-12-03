@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { creationRunSchema } from './creationRuns'
 export type VideoRatio = '16:9' | '9:16' | '1:1'
 
 const videoTaskStatusSchema = z.enum(['queued', 'running', 'cancelled', 'succeeded', 'failed'])
@@ -32,9 +33,11 @@ const videoTaskSchema = z.object({
   videoUrl: z.string().nullable(), errorMessage: z.string().nullable(), duration: z.number().finite().positive(),
   assetId: z.string().min(1).nullable(),
 })
+const runUpdateSchema = creationRunSchema.pick({ status: true, updatedAt: true })
+export type CreationRunUpdate = z.infer<typeof runUpdateSchema>
 const taskEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('task'), task: videoTaskSchema }),
-  z.object({ type: z.literal('run'), turnId: z.string(), task: videoTaskSchema.nullable(), active: z.boolean() }),
+  z.object({ type: z.literal('run'), turnId: z.string(), task: videoTaskSchema.nullable(), active: z.boolean(), run: runUpdateSchema.nullable() }),
   z.object({ type: z.literal('query_error'), taskId: z.string(), message: z.string() }),
 ])
 
@@ -43,7 +46,7 @@ export function observeVideoTasks(taskIds: string[], handlers: {
   onTask: (task: GetVideoTaskResponse) => void
   onError: (message: string, taskId?: string) => void
   onOpen: () => void
-  onRun?: (turnId: string, task: GetVideoTaskResponse | null, active: boolean) => void
+  onRun?: (turnId: string, task: GetVideoTaskResponse | null, active: boolean, run: CreationRunUpdate | null) => void
 }, turnIds: string[] = []) {
   const query = new URLSearchParams({ ids: taskIds.join(',') })
   if (turnIds.length) query.set('turns', turnIds.join(','))
@@ -55,7 +58,7 @@ export function observeVideoTasks(taskIds: string[], handlers: {
     try { data = taskEventSchema.parse(JSON.parse(event.data)) }
     catch { handlers.onError('任务通知数据不正确，请重新查询。'); return }
     if (data.type === 'task') handlers.onTask(data.task)
-    else if (data.type === 'run') handlers.onRun?.(data.turnId, data.task, data.active)
+    else if (data.type === 'run') handlers.onRun?.(data.turnId, data.task, data.active, data.run)
     else handlers.onError(data.message, data.taskId)
   })
   return () => stream.close()

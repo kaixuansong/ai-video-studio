@@ -13,13 +13,6 @@ const runTextEventSchema = z.union([
 export type RunTextEvent = z.infer<typeof runTextEventSchema>
 export type RunTextDraft = { phase: 'planning' | 'summary'; text: string }
 
-const taskBriefSchema = z.object({
-  version: z.literal(1), rootTurnId: z.string().min(1), revision: z.number().int().positive(),
-  updatedByTurnId: z.string().min(1), goal: z.string().min(1).max(500), goalSourceTurnId: z.string().min(1),
-  requirements: z.array(z.object({ key: z.string().min(1).max(40), text: z.string().min(1).max(500),
-    sourceTurnId: z.string().min(1) })).max(16),
-})
-
 const sourceVideoContextSchema = z.object({
   taskId: z.string().min(1),
   source: z.object({ sourceTurnId: z.string().min(1), assetId: z.string().min(1), name: z.string() }).nullable(),
@@ -29,7 +22,6 @@ const sourceVideoContextSchema = z.object({
 
 export const creationRunSchema = z.object({
   turnId: z.string().min(1),
-  taskBrief: taskBriefSchema.nullable().optional(), // 旧历史没有任务记忆，不触发模型补算。
   sourceVideoContext: sourceVideoContextSchema.nullable().optional(),
   status: z.enum(['queued', 'running', 'awaiting_image_approval', 'waiting_video', 'needs_input', 'completed', 'failed', 'stopped', 'unconfirmed']),
   policy: z.object({ maxImages: z.literal(1), maxVideos: z.literal(1), maxDecisions: z.literal(4), duration: z.literal(5) }),

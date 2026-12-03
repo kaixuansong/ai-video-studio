@@ -1,5 +1,4 @@
 import type { AgentToolCall } from './agent-tools.js';
-import type { TaskBrief } from './task-brief.js';
 import type { SourceVideoContext } from './source-video-context.js';
 
 // 首版固定范围，由程序写入，不接受模型或客户端扩大额度。
@@ -26,7 +25,6 @@ export type RunStep = {
 };
 
 // 内部保留原生调用以构建下一次模型上下文；页面只收工具事实，不展示原始JSON。
-export function presentRun<T extends { steps: unknown }>(run: T, taskBrief: TaskBrief | null = null,
-  sourceVideoContext: SourceVideoContext | null = null) {
-  return { ...run, taskBrief, sourceVideoContext, steps: (run.steps as RunStep[]).map(({ call, ...step }) => ({ ...step, id: call.id })) };
+export function presentRun<T extends { steps: unknown }>(run: T, sourceVideoContext: SourceVideoContext | null = null) {
+  return { ...run, sourceVideoContext, steps: (run.steps as RunStep[]).map(({ call, ...step }) => ({ ...step, id: call.id })) };
 }

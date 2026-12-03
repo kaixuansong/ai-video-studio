@@ -53,7 +53,7 @@ it('旧快照里的检索字段被忽略，不再显示候选入口，历史正�
   wrapper.unmount()
 })
 
-it('任务要求从只读快照恢复到原卡片，默认折叠且不触发生成', async () => {
+it('旧快照的需求记忆被忽略，不再展示额外要求面板，历史回复仍能读取', async () => {
   const brief = { version: 1, rootTurnId: 'old', revision: 2, updatedByTurnId: 't',
     goal: '新品拿铁生活感视频', goalSourceTurnId: 'old', requirements: [
       { key: 'style', text: '不要硬广告', sourceTurnId: 'old' },
@@ -66,14 +66,13 @@ it('任务要求从只读快照恢复到原卡片，默认折叠且不触发生�
   vi.stubGlobal('fetch', fetchMock)
   const first = await requestCreationRun('c', 't')
   const wrapper = mount(AutonomousRunCard, { props: { run: first.run } })
-  expect(wrapper.get('.task-brief').attributes('open')).toBeUndefined()
-  expect(wrapper.get('.task-brief').text()).toContain('白色陶瓷杯')
-  expect(wrapper.get('.task-brief').text()).toContain('不要硬广告')
+  expect(wrapper.find('.task-brief').exists()).toBe(false)
+  expect(first.run).not.toHaveProperty('taskBrief')
   wrapper.unmount()
   const restored = await requestCreationRun('c', 't')
   const reopened = mount(AutonomousRunCard, { props: { run: restored.run } })
-  expect(reopened.get('.task-brief').text()).toContain('新品拿铁生活感视频')
-  expect(restored.run.taskBrief).toEqual(brief)
+  expect(reopened.find('.task-brief').exists()).toBe(false)
+  expect(restored.assistantContent).toBe('方案')
   expect(fetchMock.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true)
   expect(reopened.emitted('confirmImage')).toBeUndefined()
   reopened.unmount()

@@ -21,7 +21,6 @@ import { requestVideoResultSummary } from './video-result-summary.js';
 import { buildHistoryMessages } from './agent-context.js';
 import { IMAGE_UNDERSTANDING_TOOL, IMAGE_UNDERSTANDING_RULES } from './agent-tools.js';
 import { readImageObservation } from '../video-tasks/video-understanding.service.js';
-import { readTaskBrief } from './task-brief.js';
 import { readSourceVideoContext } from './source-video-context.js';
 import { BUSY_CREATION_TURN, conversationRequests } from './conversation-execution.js';
 
@@ -213,7 +212,7 @@ export class ConversationsService {
       const newTurn = await this.prisma.$transaction(async tx => {
         const source = await tx.creationTurn.findFirst({
           where: { id: input.sourceImageTurnId, conversationId },
-          select: { id: true, generationPrompt: true, agentDecision: true, run: { select: { status: true, stopRequested: true } },
+          select: { id: true, generationPrompt: true, run: { select: { status: true, stopRequested: true } },
             referenceImage: { select: { status: true, assetId: true } } },
         });
         if (source?.run?.status !== 'awaiting_image_approval' || source.run.stopRequested ||
@@ -228,11 +227,9 @@ export class ConversationsService {
           `本次参考图修改要求：${prompt}`,
           '需要修改画面时先生成修改后的参考图，等待我确认采用后再生成5秒视频。不要继续生成旧方案的视频。',
         ].join('\n');
-        const sourceBrief = readTaskBrief(source.agentDecision);
         const saved = await tx.creationTurn.create({ data: {
           conversationId, prompt: revisionPrompt, mode: 'agent', ratio: input.ratio,
           firstFrameAssetId: source.referenceImage.assetId, generationConsent: false,
-          ...(sourceBrief ? { agentDecision: { taskBrief: sourceBrief } } : {}),
           run: { create: { policy: RUN_POLICY, steps: [] } },
         }, include: { run: true } });
         // 与“采用旧图”的状态占用竞争，只有一条路径能成功，未成功则回滚新轮次。
@@ -820,7 +817,7 @@ export class ConversationsService {
         ...turn,
         // 回复参考图只是延续原任务，历史恢复时也不能展示成一次新创作。
         isImageReply: readImageReply(agentDecision) !== null,
-        run: turn.run ? presentRun(turn.run, readTaskBrief(agentDecision), readSourceVideoContext(agentDecision)) : null,
+        run: turn.run ? presentRun(turn.run, readSourceVideoContext(agentDecision)) : null,
         ...this.resultFields(agentDecision),
         ...(turn.run ? { canSummarizeResult: false } : {}),
         imagePrompt: decision?.imagePrompt ?? null,
@@ -889,6 +886,10 @@ export class ConversationsService {
           id: turnId,
         },
       }),
+      // 删除后重建摘要；只改摘要字段，不触发 updatedAt，避免旧对话被移到列表顶部。
+      this.prisma.$executeRaw`UPDATE conversations
+        SET contextSummary = NULL, summaryThroughTurnId = NULL, summaryVersion = summaryVersion + 1
+        WHERE id = ${conversationId}`,
     ]);
   }
 }

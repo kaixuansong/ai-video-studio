@@ -27,11 +27,6 @@ const labels: Record<CreationRun['status'], string> = {
   <section class="autonomous-run-card">
     <header><strong>自主创作</strong><span>{{ labels[run.status] }}</span></header>
     <p class="run-policy">已授权：至多1张图片＋1个5秒视频 · 决策/理解调用（含确认识别/核对/收尾）{{ run.decisionCount }}/4 · 不自动付费重试</p>
-    <details v-if="run.taskBrief" class="task-brief">
-      <summary>本轮创作要求</summary>
-      <p>{{ run.taskBrief.goal }}</p>
-      <ul><li v-for="item in run.taskBrief.requirements" :key="item.key">{{ item.text }}</li></ul>
-    </details>
     <details v-if="run.sourceVideoContext" class="source-video-context">
       <summary>引用视频的观察依据</summary>
       <p v-if="!run.sourceVideoContext.source">来源当前不可用，没有自动换用其他视频。</p>

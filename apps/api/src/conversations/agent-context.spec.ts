@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { buildHistoryMessages, buildObservationMessages } from './agent-context.js';
+import { CREATION_TOOLS, readToolRecord, toolDecision } from './agent-tools.js';
 
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
 
@@ -47,4 +48,17 @@ it('回放完成和失败的观察，跳过读取中记录，保持视频和图�
   expect(messages[1]!.content).toContain('读取失败');
   expect(buildObservationMessages({ imageObservation: { ...image, state: 'processing' } })).toEqual([]);
   expect(buildObservationMessages(null)).toEqual([]);
+});
+
+it('旧工具记录仍可读取，保留原JSON用于条件更新；新调用不接受已删除的记忆协议', () => {
+  const legacyCall = { ...call, function: { ...call.function,
+    arguments: JSON.stringify({ ...JSON.parse(call.function.arguments), taskUpdate: { mode: 'continue', changes: [] } }) } };
+  const record = { version: 1, call: legacyCall, content: '', taskBrief: { goal: '旧任务' },
+    decision: { action: 'prepare_video', intent: 'preview', message: '方案', prompt: '小狗追球', goalTurnId: 'turn-1' },
+    submissionFeedback: null, terminalFeedback: null };
+  const before = structuredClone(record);
+  expect(readToolRecord(record)).toBe(record);
+  expect(record).toEqual(before);
+  expect(() => toolDecision(legacyCall)).toThrow('未知工具或参数');
+  expect(JSON.stringify(CREATION_TOOLS)).not.toContain('taskUpdate');
 });

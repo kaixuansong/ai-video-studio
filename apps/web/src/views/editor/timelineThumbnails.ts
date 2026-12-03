@@ -1,4 +1,5 @@
 import { getAssetFileUrl } from '@/shared/api/assets'
+import { reactive } from 'vue'
 import { createFrameReader, type FrameMetadata, type FrameReader } from '@/shared/media/frameReader'
 
 type Range = { start: number; end: number } | null
@@ -13,6 +14,17 @@ const maxParallelAssets = 2
 const maxCachedAssets = 10
 const maxFramesPerAsset = 24 // 最多240张小JPEG，不保留解码器或VideoFrame。
 let active = 0
+const retryVersions = reactive(new Map<string, number>())
+
+export function getThumbnailRetryVersion(assetId: string) {
+  return retryVersions.get(assetId) ?? 0
+}
+
+// 手动重试只使该素材失效；封面和所有片段通过同一个版本重新加入批次。
+export function retryAssetThumbnails(assetId: string) {
+  cache.delete(assetId)
+  retryVersions.set(assetId, getThumbnailRetryVersion(assetId) + 1)
+}
 
 export function readTimelineThumbnails(assetId: string, sourceStart: number, sourceEnd: number, cancel: AbortSignal) {
   return readImages(assetId, { start: sourceStart, end: sourceEnd }, cancel)
@@ -96,11 +108,13 @@ async function loadAsset(job: AssetJob) {
   let metadata = cached?.metadata
   const images = new Map(cached?.images)
   let reader: FrameReader | null = null
+  let readError: unknown
   const dispose = () => reader?.dispose()
+  const onReadError = (error: unknown) => { readError = error; dispose() }
   signal.addEventListener('abort', dispose, { once: true })
   try {
     if (!metadata) {
-      reader = createFrameReader(getAssetFileUrl(job.assetId), dispose)
+      reader = createFrameReader(getAssetFileUrl(job.assetId), onReadError)
       metadata = await reader.readMetadata()
       signal.throwIfAborted()
     }
@@ -122,7 +136,7 @@ async function loadAsset(job: AssetJob) {
         .filter(time => !images.has(time)).sort((a, b) => a - b)
       if (missing.length) {
         if (!reader) {
-          reader = createFrameReader(getAssetFileUrl(job.assetId), dispose)
+          reader = createFrameReader(getAssetFileUrl(job.assetId), onReadError)
           await reader.readMetadata()
           signal.throwIfAborted()
         }
@@ -156,6 +170,9 @@ async function loadAsset(job: AssetJob) {
       }
       // 取帧期间新加入的同素材请求，在同一个reader上补齐缺少的时间点。
     }
+  } catch (error) {
+    // dispose可能只留下“读取已关闭”；保留真正的网络错误或超时原因。
+    throw signal.aborted ? signal.reason : readError ?? error
   } finally {
     // 先移除已结束的任务，避免请求回调又加入一个已经退出的批次。
     if (jobs.get(job.assetId) === job) jobs.delete(job.assetId)

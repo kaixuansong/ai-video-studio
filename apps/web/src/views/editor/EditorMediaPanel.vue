@@ -1,8 +1,16 @@
 <script setup lang="ts">
 import { RouterLink } from 'vue-router'
+import { reactive } from 'vue'
 import type { ProjectAsset, AudioClip } from '@/shared/api/editorProjects'
 import EditorIcon from './EditorIcon.vue'
 import AssetThumbnail from './AssetThumbnail.vue'
+import { retryAssetThumbnails } from './timelineThumbnails'
+
+const thumbnailFailures = reactive(new Set<string>())
+function setThumbnailFailure(assetId: string, failed: boolean) {
+  if (failed) thumbnailFailures.add(assetId)
+  else thumbnailFailures.delete(assetId)
+}
 
 // 只消费展示数据，不复制工程、不发请求。操作许可由父页面统一派生。
 defineProps<{
@@ -76,7 +84,7 @@ const emit = defineEmits<{
             :disabled="!controls.previewAsset"
             @click="emit('preview-asset', asset)"
           >
-            <AssetThumbnail :asset-id="asset.id" />
+            <AssetThumbnail :asset-id="asset.id" @failure="setThumbnailFailure(asset.id, $event)" />
             <span class="asset-type">视频</span>
             <span class="asset-duration">{{ asset.duration?.toFixed(2) ?? '—' }}s</span>
           </button>
@@ -89,6 +97,8 @@ const emit = defineEmits<{
           >
             <EditorIcon name="plus" /><span class="tool-caption">加入时间线</span>
           </button>
+          <button v-if="thumbnailFailures.has(asset.id)" type="button" class="asset-thumbnail-retry"
+            title="重试该素材的封面及时间线缩略图" @click="retryAssetThumbnails(asset.id)">重试封面</button>
         </div>
         <button
           type="button"
@@ -332,6 +342,18 @@ input:focus-visible,
 }
 .asset-add:hover {
   background: #dcf5fa;
+}
+.asset-thumbnail-retry {
+  position: absolute;
+  left: 5px;
+  bottom: 5px;
+  padding: 3px 5px;
+  border: 1px solid #b9dce5;
+  border-radius: 4px;
+  background: #f4fbfd;
+  color: #247c91;
+  font-size: 10px;
+  cursor: pointer;
 }
 .asset-add .editor-icon {
   width: 15px;

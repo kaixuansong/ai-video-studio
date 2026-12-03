@@ -118,12 +118,13 @@ export class VideoTasksService{
     // 切页时Agent可能还未提交视频；只读原运行，不启动或恢复创作。
     async getRunTask(turnId: string) {
         const turn = await this.prisma.creationTurn.findUnique({ where: { id: turnId }, select: {
-            run: { select: { status: true } },
+            run: { select: { status: true, updatedAt: true } },
             generationTasks: { where: { kind: 'video' }, orderBy: { createdAt: 'desc' }, take: 1, select: { id: true } },
         } })
         if (!turn) throw new NotFoundException('创作轮次不存在')
         const task = turn.generationTasks[0]
         return { task: task ? await this.get(task.id) : null,
+            run: turn.run ? { status: turn.run.status, updatedAt: turn.run.updatedAt.toISOString() } : null,
             active: !!turn.run && ['queued', 'running', 'waiting_video'].includes(turn.run.status) }
     }
     private async readTask(taskId: string) {

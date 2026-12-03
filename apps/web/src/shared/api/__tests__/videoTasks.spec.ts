@@ -35,14 +35,17 @@ it('全局任务SSE解析状态，断流提示交给EventSource重连，释放�
     constructor(readonly url: string) { super(); Stream.current = this }
   }
   vi.stubGlobal('EventSource', Stream)
-  const onTask = vi.fn(), onError = vi.fn(), onOpen = vi.fn()
-  const stop = observeVideoTasks(['a', 'b'], { onTask, onError, onOpen })
+  const onTask = vi.fn(), onError = vi.fn(), onOpen = vi.fn(), onRun = vi.fn()
+  const stop = observeVideoTasks(['a', 'b'], { onTask, onError, onOpen, onRun })
   const stream = Stream.current
   expect(stream.url).toBe('/api/video-tasks/events?ids=a%2Cb')
   stream.onopen!()
   const task = { taskId: 'a', status: 'succeeded', videoUrl: null, assetId: 'asset-a', duration: 5, errorMessage: null }
   stream.dispatchEvent(new MessageEvent('task', { data: JSON.stringify({ type: 'task', task }) }))
   expect(onTask).toHaveBeenCalledExactlyOnceWith(task)
+  const run = { status: 'needs_input', updatedAt: '2026-11-25T00:00:01.000Z' }
+  stream.dispatchEvent(new MessageEvent('task', { data: JSON.stringify({ type: 'run', turnId: 'turn-a', task: null, active: false, run }) }))
+  expect(onRun).toHaveBeenCalledExactlyOnceWith('turn-a', null, false, run)
   stream.onerror!()
   expect(onError).toHaveBeenCalledWith(expect.stringContaining('正在重连'))
   stream.dispatchEvent(new MessageEvent('task', { data: '{broken' }))

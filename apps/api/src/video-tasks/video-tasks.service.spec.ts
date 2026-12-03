@@ -40,6 +40,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('全局通知读取已保存的创作状态和版本，不需要视频任务也不触发模型', async () => {
+  findUnique.mockResolvedValue({ run: { status: 'needs_input', updatedAt: new Date('2026-11-25T00:00:01.000Z') }, generationTasks: [] });
+  expect(await service.getRunTask('turn-1')).toEqual({ task: null, active: false,
+    run: { status: 'needs_input', updatedAt: '2026-11-25T00:00:01.000Z' } });
+  expect(fetchMock).not.toHaveBeenCalled();
+  expect(create).not.toHaveBeenCalled();
+});
+
 describe('Agent生成描述绑定', () => {
   it('AI参考图方案确认后使用本轮产物，不用原始输入图片或正文猜地址', async () => {
     findUnique.mockResolvedValue({ id: 'turn-1', mode: 'agent', ratio: '16:9', generationPrompt: '猫在玩球', firstFrameAssetId: null,
