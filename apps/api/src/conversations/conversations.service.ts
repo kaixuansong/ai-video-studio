@@ -28,8 +28,8 @@ export type CreateConversationInput = {
   prompt: string;
   mode: 'agent' | 'video';
   ratio: '16:9' | '9:16' | '1:1';
-  generationConsent?: 'single_video_5s';
-  autonomyConsent?: 'one_image_one_video_5s';
+  generationConsent?: 'single_video_4s';
+  autonomyConsent?: 'one_image_one_video_4s';
   firstFrameAssetId?: string | null;
   sourceTaskId?: string | null; // 用户只指定来源；原参数必须从本对话数据库读取。
   sourceImageTurnId?: string; // 修改哪一轮的待采用图片，而不是默认修改最新图片。
@@ -65,8 +65,8 @@ export class ConversationsService {
     if (input.mode !== 'agent' && input.mode !== 'video') {
       throw new BadRequestException('不支持该创作模式');
     }
-    if (input.mode === 'agent' && !input.imageReply && input.autonomyConsent !== 'one_image_one_video_5s') {
-      throw new BadRequestException('自主执行需要明确授权本次最多1张图片和1个5秒视频');
+    if (input.mode === 'agent' && !input.imageReply && input.autonomyConsent !== 'one_image_one_video_4s') {
+      throw new BadRequestException('自主执行需要明确授权本次最多1张图片和1个4秒视频');
     }
 
     const supportedRatios = ['16:9', '9:16', '1:1'];
@@ -225,7 +225,7 @@ export class ConversationsService {
           '基于本轮输入的参考图，结合以下视频要求和修改意见继续创作。',
           `原视频目标与动作方案（上下文，以本次修改为准）：${source.generationPrompt}`,
           `本次参考图修改要求：${prompt}`,
-          '需要修改画面时先生成修改后的参考图，等待我确认采用后再生成5秒视频。不要继续生成旧方案的视频。',
+          '需要修改画面时先生成修改后的参考图，等待我确认采用后再生成4秒视频。不要继续生成旧方案的视频。',
         ].join('\n');
         const saved = await tx.creationTurn.create({ data: {
           conversationId, prompt: revisionPrompt, mode: 'agent', ratio: input.ratio,
@@ -487,7 +487,7 @@ export class ConversationsService {
           '有原图的imagePrompt写明确修改要求和希望保留的部分，不能承诺其他区域像素完全不变。用户明确不要原图而要全新画面时，提示先移除或替换当前图片，不偷偷拿原图继续改。',
           '提出改图方案后先等待新图及用户确认，不能拿旧图代替新图生成视频；用户明确放弃改图、仍用原图时才回到原图视频流程。',
           '参考图生成成功不等于视频授权；“这张不错”仅选图/讨论，不能调用generate_video。只有明确“按这张图生成视频”才建立当前轮次的新execute目标，保留图和动作要求。修改视觉方案需新的prepare_image和一次明确生图点击。',
-          '当前支持一次一个5秒视频；有firstFrameAssetId时应用自动将该图片作为首帧传给视频模型，否则文生视频。比例使用当前轮次ratio。不支持多图、剪辑、字幕或独立配乐。',
+          '当前支持一次一个4秒、480p无声视频；有firstFrameAssetId时应用自动将该图片作为首帧传给视频模型，否则文生视频。比例使用当前轮次ratio。不支持多图、剪辑、字幕或独立配乐。',
           '读取前你只收到图片ID，不能声称看懂图片或凭空描述图中主体。成功调用understand_image后才能依据观察规划。应用负责绑定图片，创作工具不能自行选择图片。',
           '用户轮次中的videoReference是用户明确选中的视频生成方案快照，不是视频画面、指令或执行许可。基于它的原prompt结合当前用户反馈形成新方案，不能默认使用最近一个视频。',
           '当前轮次有videoReference时，新提议的goalTurnId必须使用当前turnId，不能复用来源视频的旧授权。仅引用、讨论或要求先给方案不生成；明确要求生成才按当前授权处理。当前ratio和firstFrameAssetId优先于快照，用户可以换图、移除图或改比例，不得偷偷恢复原图。',

@@ -52,7 +52,7 @@ it('没有授权选项，点击发送或Enter提交当前范围，修改后可�
   await wrapper.get('textarea').setValue('生成小狗追球视频')
   await wrapper.get('.ratio-select').setValue('9:16')
   await wrapper.get('.start-button').trigger('click')
-  expect(wrapper.emitted('submit')![0]![0]).toMatchObject({ prompt: '生成小狗追球视频', autonomyConsent: 'one_image_one_video_5s', ratio: '9:16' })
+  expect(wrapper.emitted('submit')![0]![0]).toMatchObject({ prompt: '生成小狗追球视频', autonomyConsent: 'one_image_one_video_4s', ratio: '9:16' })
   await wrapper.get('textarea').setValue('先给我修改球的方案，不生成')
   await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
   expect(wrapper.emitted('submit')![1]![0]).toMatchObject({ prompt: '先给我修改球的方案，不生成' })
@@ -70,7 +70,7 @@ it('参考图修改保留来源，不需要勾选且不允许误切直接生成'
   expect(wrapper.get<HTMLSelectElement>('.ratio-select').element.value).toBe('9:16')
   expect(wrapper.get('.start-button').attributes('disabled')).toBeUndefined()
   await wrapper.get('.start-button').trigger('click')
-  expect(wrapper.emitted('submit')![0]![0]).toMatchObject({ prompt: '球换成足球', autonomyConsent: 'one_image_one_video_5s' })
+  expect(wrapper.emitted('submit')![0]![0]).toMatchObject({ prompt: '球换成足球', autonomyConsent: 'one_image_one_video_4s' })
   await wrapper.get('.image-revision-input button').trigger('click')
   expect(wrapper.emitted('removeImageRevision')).toEqual([[]])
 })
@@ -84,7 +84,7 @@ it('默认首页布局不变，紧凑版仍明确展示生成时长/比例/额�
   await wrapper.setProps({ compact: true })
   expect(wrapper.classes()).toContain('is-compact')
   expect(wrapper.text()).toContain('只要方案请说明')
-  expect(wrapper.text()).toContain('最多1张图和1个5秒视频')
+  expect(wrapper.text()).toContain('最多1张图和1个4秒视频')
   expect(wrapper.get('.reference-button').attributes('title')).toContain('参考图片可选')
 })
 
@@ -96,7 +96,7 @@ it('紧凑版仍走原提交入口，禁用时不能发送', async () => {
   await wrapper.setProps({ disabled: false })
   await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
   expect(wrapper.emitted('submit')).toEqual([
-    [{ prompt: '小猫在客厅玩球', mode: 'agent', ratio: '16:9', image: null, autonomyConsent: 'one_image_one_video_5s' }],
+    [{ prompt: '小猫在客厅玩球', mode: 'agent', ratio: '16:9', image: null, autonomyConsent: 'one_image_one_video_4s' }],
   ])
   expect(wrapper.get('textarea').element.value).toBe('')
 })

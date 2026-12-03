@@ -222,7 +222,7 @@ describe('画面配文草稿', () => {
 });
 
 describe('空项目创作上下文', () => {
-  const projectInput = () => ({ instruction: '生成5秒的小狗追球视频',
+  const projectInput = () => ({ instruction: '生成4秒的小狗追球视频',
     snapshot: { kind: 'project', projectId: 'empty-project', revision: 0 } });
   it('不读取素材，仅给模型生成工具，完整建议落库但不自动执行', async () => {
     projectLookup.mockResolvedValue({ id: 'empty-project' });
@@ -293,7 +293,7 @@ describe('编辑器单张首帧', () => {
     projectLookup.mockResolvedValue({ id: 'p1' });
     assetLookup.mockResolvedValue({ type: 'image' });
     prepareGeneration.mockResolvedValue('g-image');
-    const request = { instruction: '以这张小狗图为首帧生成5秒追球视频',
+    const request = { instruction: '以这张小狗图为首帧生成4秒追球视频',
       snapshot: { kind: 'project', projectId: 'p1', revision: 1 }, firstFrameAssetId: 'image-a' };
     fetchMock.mockResolvedValueOnce(streamReply(call('generate_video', { prompt: '小狗追球，镜头缓慢跟随', ratio: '16:9', message: '待确认' })));
     await service.propose(request);
@@ -556,7 +556,7 @@ describe('编辑器的受限裁剪工具', () => {
     ).rejects.toThrow('不属于');
     expect(fetchMock).not.toHaveBeenCalled();
   });
-  it('只向模型开放裁剪和新增字幕，完整参数校验后返回建议，不执行生成或写库', async () => {
+  it('向模型开放裁剪、字幕和按需理解，完整参数校验后返回建议，不执行生成或写库', async () => {
     fetchMock.mockResolvedValueOnce(streamReply(call()));
     const reply = await service.propose(input());
     expect(reply).toMatchObject({
@@ -568,7 +568,7 @@ describe('编辑器的受限裁剪工具', () => {
       request.tools.map(
         (tool: { function: { name: string } }) => tool.function.name,
       ),
-    ).toEqual(['trim_video', 'trim_project', 'add_subtitle', 'trim_project_with_subtitle']);
+    ).toEqual(['trim_video', 'trim_project', 'add_subtitle', 'trim_project_with_subtitle', 'understand_video']);
     expect(request.tool_choice).toBe('auto');
     expect(JSON.parse(request.messages[1].content)).toEqual(input());
     expect(findUnique).toHaveBeenCalledExactlyOnceWith({
@@ -796,7 +796,7 @@ describe('成片时间上的受控新增字幕', () => {
       JSON.parse(fetchMock.mock.calls[0]![1].body).tools.map(
         (t: { function: { name: string } }) => t.function.name,
       ),
-    ).toEqual(['trim_video', 'trim_project', 'trim_project_with_subtitle']);
+    ).toEqual(['trim_video', 'trim_project', 'trim_project_with_subtitle', 'understand_video']);
     fetchMock.mockResolvedValueOnce(streamReply(subtitleCall()));
     await expect(service.propose(body)).rejects.toThrow('建议无效');
   });

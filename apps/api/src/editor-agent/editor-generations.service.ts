@@ -68,8 +68,8 @@ export class EditorGenerationsService {
 
   async submit(projectId: string, turnId: string, body: unknown) {
     if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 ||
-      (body as { consent?: unknown }).consent !== 'single_video_5s')
-      throw new BadRequestException('请明确确认本次5秒视频生成');
+      (body as { consent?: unknown }).consent !== 'single_video_4s')
+      throw new BadRequestException('请明确确认本次4秒视频生成');
     const turn = await this.prisma.creationTurn.findFirst({
       where: { id: turnId, conversation: { editorProjectId: projectId } },
     });

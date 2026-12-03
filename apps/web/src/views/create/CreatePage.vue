@@ -232,7 +232,7 @@
                   {{
                     message.isCreatingTask
                       ? "正在提交……"
-                      : `按此描述生成 · 5秒 · ${message.ratio}`
+                      : `按此描述生成 · 4秒 · ${message.ratio}`
                   }}
                 </button>
 

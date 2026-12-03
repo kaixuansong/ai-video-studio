@@ -237,7 +237,7 @@ describe('首帧图片随用户轮次持久化', () => {
     const runner = { start: vi.fn() };
     return { db, runner, instance: new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService, {} as ConfigService, runner as unknown as CreationRunsService, videoUnderstanding as unknown as VideoUnderstandingService) };
   }
-  const input = { autonomyConsent: 'one_image_one_video_5s', prompt: '让图片动起来', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'image-a' } as const;
+  const input = { autonomyConsent: 'one_image_one_video_4s', prompt: '让图片动起来', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'image-a' } as const;
   it('同一对话串行：数据库中有未结束轮次时拒绝新增，不启动模型或生成', async () => {
     const { db, instance, runner } = inputService();
     db.conversation.findUnique.mockResolvedValueOnce({ id: 'conversation-1', turns: [{ id: 'busy-turn' }] });
@@ -268,7 +268,7 @@ describe('首帧图片随用户轮次持久化', () => {
       agentDecision: { kind: 'image_reply', state: 'pending', targetTurnId: 'original' } });
     expect(data).not.toHaveProperty('run'); expect(runner.start).not.toHaveBeenCalled();
     await expect(instance.addTurn('conversation-1', { ...input, imageReply: true })).rejects.toThrow('不能同时');
-    await expect(instance.addTurn('conversation-1', { prompt: '采用', mode: 'agent', ratio: '16:9', imageReply: true, generationConsent: 'single_video_5s' })).rejects.toThrow('不能同时');
+    await expect(instance.addTurn('conversation-1', { prompt: '采用', mode: 'agent', ratio: '16:9', imageReply: true, generationConsent: 'single_video_4s' })).rejects.toThrow('不能同时');
   });
   it('Agent新请求缺明确范围授权时拒绝创建', async () => {
     const { db, instance } = inputService();
@@ -278,9 +278,9 @@ describe('首帧图片随用户轮次持久化', () => {
   it('自主授权与轮次一起保存固定额度，创建后启动且不沿用手动权限', async () => {
     const { db, instance, runner } = inputService();
     db.conversation.create.mockResolvedValueOnce({ id: 'conversation-1', turns: [{ id: 'turn-1' }] });
-    await instance.create({ ...input, autonomyConsent: 'one_image_one_video_5s', generationConsent: 'single_video_5s' });
+    await instance.create({ ...input, autonomyConsent: 'one_image_one_video_4s', generationConsent: 'single_video_4s' });
     expect(db.conversation.create.mock.calls[0]![0].data.turns.create).toMatchObject({ generationConsent: false,
-      run: { create: { policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 5 }, steps: [] } } });
+      run: { create: { policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 4 }, steps: [] } } });
     expect(runner.start).toHaveBeenCalledExactlyOnceWith('turn-1');
   });
   it('新对话和追加轮次均保存相同资产引用，不复制图片内容', async () => {
@@ -307,7 +307,7 @@ describe('首帧图片随用户轮次持久化', () => {
 
 describe('自主参考图反馈迭代', () => {
   const input = { prompt: '球换成足球，其它尽量不变', mode: 'agent', ratio: '16:9', firstFrameAssetId: 'source-image',
-    sourceImageTurnId: 'old-turn', autonomyConsent: 'one_image_one_video_5s' } as const;
+    sourceImageTurnId: 'old-turn', autonomyConsent: 'one_image_one_video_4s' } as const;
   function fixture() {
     const source = { id: 'old-turn', generationPrompt: '小狗追球，镜头缓慢推进，午后暖光',
       run: { status: 'awaiting_image_approval', stopRequested: false }, referenceImage: { status: 'succeeded', assetId: 'source-image' } };
@@ -363,7 +363,7 @@ describe('自主参考图反馈迭代', () => {
 });
 
 describe('引用成功视频的方案快照', () => {
-  const input = { autonomyConsent: 'one_image_one_video_5s', prompt: '镜头再近一点，先给方案', mode: 'agent', ratio: '9:16', firstFrameAssetId: null, sourceTaskId: 'source-a' } as const;
+  const input = { autonomyConsent: 'one_image_one_video_4s', prompt: '镜头再近一点，先给方案', mode: 'agent', ratio: '9:16', firstFrameAssetId: null, sourceTaskId: 'source-a' } as const;
   const snapshot = { sourceTaskId: 'source-a', sourceTurnId: 'old-a', prompt: '原视频实际使用的生成描述', ratio: '16:9', firstFrameAssetId: 'ai-frame' };
   function fixture() {
     const db = {

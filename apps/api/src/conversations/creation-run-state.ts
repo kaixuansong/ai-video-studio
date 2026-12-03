@@ -2,7 +2,7 @@ import type { AgentToolCall } from './agent-tools.js';
 import type { SourceVideoContext } from './source-video-context.js';
 
 // 首版固定范围，由程序写入，不接受模型或客户端扩大额度。
-export const RUN_POLICY = { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 5 } as const;
+export const RUN_POLICY = { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 4 } as const;
 export class RunBudgetError extends Error {}
 // 一条回复消息，不是新的自主运行。目标/状态写在已有JSON里，不继承新生成权限。
 export type ImageReplyRecord = {

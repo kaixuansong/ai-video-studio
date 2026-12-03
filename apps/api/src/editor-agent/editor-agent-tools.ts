@@ -72,7 +72,7 @@ export const EDITOR_TOOLS: AgentToolDefinition[] = [
     type: 'function',
     function: {
       name: 'generate_video',
-      description: '为当前已保存项目准备一个新的5秒视频片段，可使用程序固定的单张首帧。只准备建议，点击确认才生成，成功后用户另行追加到视频轨末尾。不裁剪、不覆盖现有工程，不分析或续接原视频画面。',
+      description: '为当前已保存项目准备一个新的4秒视频片段，可使用程序固定的单张首帧。只准备建议，点击确认才生成，成功后用户另行追加到视频轨末尾。不裁剪、不覆盖现有工程，不分析或续接原视频画面。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: {

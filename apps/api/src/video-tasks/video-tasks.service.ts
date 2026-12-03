@@ -3,6 +3,7 @@ import { ConfigService } from "@nestjs/config";
 import { PrismaService } from '../prisma/prisma.service.js'
 import { AssetsService } from '../assets/assets.service.js'
 import type { GenerationTask } from '../generated/prisma/client.js'
+import { VideoSubmissionError } from './video-submission-error.js'
 
 type VideoRatio = '16:9' | '9:16' | '1:1'
 export type CreateVideoTaskInput={
@@ -201,6 +202,8 @@ export class VideoTasksService{
             provider: 'mock',
             kind: 'video',
             ratio: input.ratio,
+            duration: 4,
+            resolution: '480p',
             turnId: input.turnId || null,
             },
         })
@@ -222,7 +225,7 @@ export class VideoTasksService{
         let response:Response
         try{
             response=await fetch(
-                `${baseUrl}/contents/generations/tasks`,
+                `${baseUrl.replace(/\/+$/, '')}/contents/generations/tasks`,
                 {
                     method:'POST',
                     headers:{
@@ -242,11 +245,10 @@ export class VideoTasksService{
                                 role: 'first_frame',
                             }] : []),
                         ],
-                        resolution:'720p',
+                        resolution:'480p',
                         ratio: input.ratio,
-                        duration: 5,
-                        seed: -1,
-                        camera_fixed: false,
+                        duration: 4,
+                        generate_audio: false,
                         watermark: false,
                     }),
                     // 超时可能已在Provider创建成功；Agent保留一次性占用，不自动重发。
@@ -254,29 +256,45 @@ export class VideoTasksService{
                 }
             )
         }catch{
-            throw new BadGatewayException('无法连接火山方舟')
+            throw new VideoSubmissionError('unconfirmed', '视频提交连接中断或超时，尚不能确认方舟是否已创建任务；不会自动重发。')
         }
         if(!response.ok){
-            const errorText=await response.text()
-            throw new BadGatewayException(
-                `方舟创建视频任务失败：${response.status} ${errorText}`,
-            )
+            const detail = await response.json().catch(() => null) as {
+                error?: { code?: unknown; message?: unknown }
+            } | null
+            const code = typeof detail?.error?.code === 'string' ? detail.error.code : ''
+            const reason = typeof detail?.error?.message === 'string' && detail.error.message.trim()
+                ? detail.error.message : '服务未返回可用的结构化错误原因'
+            const requestId = response.headers.get('x-request-id') || response.headers.get('x-tt-logid')
+            // 4xx（408除外）是明确拒绝；超时和服务端错误仍保守视为可能已提交。
+            const outcome = response.status >= 400 && response.status < 500 && response.status !== 408
+                ? 'failed' : 'unconfirmed'
+            const message = [
+                `方舟创建视频任务${outcome === 'failed' ? '失败' : '结果待确认'}（HTTP ${response.status}）`,
+                code && `错误码：${code}`, `原因：${reason}`,
+                requestId && `请求标识：${requestId}`, '不会自动重发。',
+            ].filter(Boolean).join('\n').replaceAll(apiKey, '[已隐藏密钥]')
+            throw new VideoSubmissionError(outcome, message)
         }
-        const result = (await response.json()) as ArkCreateTaskResponse
-        if (!result.id) {
-            throw new BadGatewayException(
-                '方舟没有返回视频任务 ID',
-            )
+        let result: ArkCreateTaskResponse | null
+        try {
+            result = await response.json() as ArkCreateTaskResponse | null
+        } catch {
+            throw new VideoSubmissionError('unconfirmed', '方舟提交响应不完整或无法解析，任务可能已创建；不会自动重发。')
         }
-         const task = await this.prisma.generationTask.create({
+        if (typeof result?.id !== 'string' || !result.id.trim()) {
+            throw new VideoSubmissionError('unconfirmed', '方舟没有返回有效的视频任务 ID，任务可能已创建；不会自动重发。')
+        }
+        try {
+          const task = await this.prisma.generationTask.create({
             data: {
                 providerTaskId: result.id,
                 prompt: input.prompt.trim(),
                 provider: 'ark',
                 kind: 'video',
                 ratio: input.ratio,
-                duration: 5,
-                resolution: '720p',
+                duration: 4,
+                resolution: '480p',
                 seed: -1,
                 turnId: input.turnId || null,
             },
@@ -286,7 +304,10 @@ export class VideoTasksService{
                 taskId: task.id,
                 status: task.status
             }
-        
+        } catch {
+            throw new VideoSubmissionError('unconfirmed',
+                `方舟已返回任务 ID：${result.id}，本地任务记录保存未确认；请先核对该任务，不会自动重发。`.replaceAll(apiKey, '[已隐藏密钥]'))
+        }
     }
     private async getArkTask(taskId:string,providerTaskId: string,){
         const apiKey=this.configService.get<string>('ARK_API_KEY')

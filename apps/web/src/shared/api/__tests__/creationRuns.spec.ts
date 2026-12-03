@@ -1,5 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { observeCreationRunText } from '../creationRuns'
+import { creationRunSchema, observeCreationRunText } from '../creationRuns'
+
+it('新4秒预算与旧5秒历史均可读取，其他时长不接受', () => {
+  const sample = { turnId: 't', status: 'queued', decisionCount: 0, stopRequested: false, message: null,
+    createdAt: '2026-12-03T00:00:00Z', updatedAt: '2026-12-03T00:00:00Z', steps: [],
+    policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 4 } };
+  expect(creationRunSchema.parse(sample).policy.duration).toBe(4);
+  expect(creationRunSchema.parse({ ...sample, policy: { ...sample.policy, duration: 5 } }).policy.duration).toBe(5);
+  expect(creationRunSchema.safeParse({ ...sample, policy: { ...sample.policy, duration: 6 } }).success).toBe(false);
+});
 
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
 

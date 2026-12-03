@@ -56,18 +56,18 @@ describe('项目内生成片段', () => {
   it('确认只消费一次数据库占用，使用已保存参数；不能跨项目提交', async () => {
     const { service, prisma, videos } = setup();
     prisma.creationTurn.updateMany.mockResolvedValueOnce({ count: 1 }).mockResolvedValueOnce({ count: 0 });
-    await Promise.all([service.submit('p1', 'g1', { consent: 'single_video_5s' }), service.submit('p1', 'g1', { consent: 'single_video_5s' })]);
+    await Promise.all([service.submit('p1', 'g1', { consent: 'single_video_4s' }), service.submit('p1', 'g1', { consent: 'single_video_4s' })]);
     expect(videos.create).toHaveBeenCalledExactlyOnceWith({ turnId: 'g1', prompt: '小狗追球', ratio: '16:9' }, { agentExecution: true });
     expect(prisma.creationTurn.findFirst.mock.calls[0][0].where).toEqual({ id: 'g1', conversation: { editorProjectId: 'p1' } });
     prisma.creationTurn.findFirst.mockResolvedValueOnce(null);
-    await expect(service.submit('other', 'g1', { consent: 'single_video_5s' })).rejects.toThrow('本项目');
+    await expect(service.submit('other', 'g1', { consent: 'single_video_4s' })).rejects.toThrow('本项目');
     expect(videos.create).toHaveBeenCalledTimes(1);
   });
   it('提交失败保留占用，不自动重试；缺少确认不执行', async () => {
     const { service, prisma, videos } = setup();
     videos.create.mockRejectedValueOnce(new Error('网络中断'));
     await expect(service.submit('p1', 'g1', {})).rejects.toThrow('明确确认');
-    await service.submit('p1', 'g1', { consent: 'single_video_5s' });
+    await service.submit('p1', 'g1', { consent: 'single_video_4s' });
     expect(prisma.creationTurn.update).toHaveBeenCalledWith({ where: { id: 'g1' }, data: { executionError: expect.stringContaining('待确认') } });
     expect(prisma.creationTurn.updateMany.mock.calls[0][0].data.executionClaimedAt).toBeInstanceOf(Date);
     expect(videos.create).toHaveBeenCalledTimes(1);

@@ -26,7 +26,7 @@ const labels: Record<CreationRun['status'], string> = {
 <template>
   <section class="autonomous-run-card">
     <header><strong>自主创作</strong><span>{{ labels[run.status] }}</span></header>
-    <p class="run-policy">已授权：至多1张图片＋1个5秒视频 · 决策/理解调用（含确认识别/核对/收尾）{{ run.decisionCount }}/4 · 不自动付费重试</p>
+    <p class="run-policy">已授权：至多1张图片＋1个{{ run.policy.duration }}秒视频 · 决策/理解调用（含确认识别/核对/收尾）{{ run.decisionCount }}/4 · 不自动付费重试</p>
     <details v-if="run.sourceVideoContext" class="source-video-context">
       <summary>引用视频的观察依据</summary>
       <p v-if="!run.sourceVideoContext.source">来源当前不可用，没有自动换用其他视频。</p>
@@ -69,7 +69,7 @@ const labels: Record<CreationRun['status'], string> = {
     <p v-if="streamError" class="run-policy">{{ streamError }}</p>
     <div class="run-actions">
       <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
-        :disabled="busy || canModify === false || run.stopRequested" @click="$emit('confirmImage', image.assetId)">{{ busy ? '正在继续…' : '用这张参考图继续生成5秒视频' }}</button>
+        :disabled="busy || canModify === false || run.stopRequested" @click="$emit('confirmImage', image.assetId)">{{ busy ? '正在继续…' : '用这张参考图继续生成4秒视频' }}</button>
       <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
         class="modify-image-button" :disabled="busy || canModify === false || run.stopRequested" @click="$emit('modifyImage')">修改这张图</button>
       <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"

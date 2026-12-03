@@ -3,6 +3,7 @@ import type { ConfigService } from '@nestjs/config';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import type { AssetsService } from '../assets/assets.service.js';
 import { VideoTasksService } from './video-tasks.service.js';
+import { VideoSubmissionError } from './video-submission-error.js';
 
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
 vi.mock('../assets/assets.service.js', () => ({ AssetsService: class {} }));
@@ -25,7 +26,7 @@ beforeEach(() => {
   fetchMock.mockResolvedValue(new Response(JSON.stringify({ id: 'provider-1' })));
   const config = { get: (key: string) => ({
     VIDEO_PROVIDER: 'ark', ARK_API_KEY: 'test-only',
-    ARK_BASE_URL: 'https://test.invalid', ARK_VIDEO_MODEL: 'test-model',
+    ARK_BASE_URL: 'https://test.invalid', ARK_VIDEO_MODEL: 'doubao-seedance-2-0-mini-260615',
   })[key] };
   service = new VideoTasksService(
     config as ConfigService,
@@ -63,13 +64,13 @@ describe('Agent生成描述绑定', () => {
     await expect(service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true })).rejects.toThrow('参考图尚未就绪');
     expect(fetchMock).not.toHaveBeenCalled();
   });
-  it.each(['agent', 'video'])('%s模式把本轮图片真实加入首帧请求，仍保留5秒和比例', async mode => {
+  it.each(['agent', 'video'])('%s模式把本轮图片真实加入首帧请求，固定4秒和比例', async mode => {
     findUnique.mockResolvedValue({ id: 'turn-1', mode, ratio: '16:9', generationPrompt: '猫在玩球', firstFrameAssetId: 'image-1' });
     readImage.mockResolvedValue('data:image/png;base64,dGVzdA==');
     await service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
     expect(readImage).toHaveBeenCalledExactlyOnceWith('image-1');
     expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toMatchObject({
-      duration: 5, ratio: '16:9', content: [
+      duration: 4, ratio: '16:9', content: [
         { type: 'text', text: '猫在玩球' },
         { type: 'image_url', image_url: { url: 'data:image/png;base64,dGVzdA==' }, role: 'first_frame' },
       ],
@@ -79,6 +80,20 @@ describe('Agent生成描述绑定', () => {
     await service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
     expect(JSON.parse(fetchMock.mock.calls[0]![1].body).content).toEqual([{ type: 'text', text: '猫在玩球' }]);
     expect(readImage).not.toHaveBeenCalled();
+  });
+  it('新Mini请求与本地记录一致使用480p、4秒，不传旧模型专用参数', async () => {
+    await service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
+    const body = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(body).toMatchObject({ model: 'doubao-seedance-2-0-mini-260615', resolution: '480p', duration: 4, generate_audio: false });
+    for (const key of ['seed', 'camera_fixed', 'draft', 'service_tier', 'frames']) expect(body).not.toHaveProperty(key);
+    expect(create).toHaveBeenCalledWith({ data: expect.objectContaining({ duration: 4, resolution: '480p', providerTaskId: 'provider-1' }) });
+  });
+  it('Mock新任务也显式保存4秒和480p，不沿用数据库旧默认值', async () => {
+    const local = new VideoTasksService({ get: () => 'mock' } as unknown as ConfigService,
+      { generationTask: { create } } as unknown as PrismaService, {} as AssetsService);
+    await local.create({ prompt: '小狗追球', ratio: '9:16' });
+    expect(create).toHaveBeenCalledWith({ data: expect.objectContaining({ duration: 4, resolution: '480p' }) });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
   it.each(['agent', 'video'])('%s新轮次引用旧图A时，只读取该轮保存的A，不查最新产物B', async mode => {
     findUnique.mockResolvedValue({ id: 'continued', mode, ratio: '16:9', generationPrompt: '小狗追球', firstFrameAssetId: 'image-a', referenceImage: null });
@@ -126,6 +141,65 @@ describe('Agent生成描述绑定', () => {
     await expect(service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }))
       .rejects.toThrow('不能绕过授权和去重');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('视频提交错误可解释且不自动重试', () => {
+  const submit = () => service.create({ turnId: 'turn-1', prompt: '猫在玩球', ratio: '16:9' }, { agentExecution: true });
+
+  it('保留明确拒绝的HTTP状态、错误码与请求标识，并脱敏密钥', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ error: { code: 'ModelNotOpen', message: '模型未开通 test-only' }, secret: '不展示整包' }),
+      { status: 403, headers: { 'x-request-id': 'request-123' } }));
+    const error = await submit().catch(error => error);
+    expect(error).toBeInstanceOf(VideoSubmissionError);
+    expect(error.outcome).toBe('failed');
+    expect(error.message).toContain('HTTP 403');
+    expect(error.message).toContain('ModelNotOpen');
+    expect(error.message).toContain('模型未开通 [已隐藏密钥]');
+    expect(error.message).toContain('request-123');
+    expect(error.message).not.toContain('test-only');
+    expect(error.message).not.toContain('不展示整包');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each([408, 500, 502, 504])('HTTP %s 保留结果不确定，HTML不进入页面', async status => {
+    fetchMock.mockResolvedValue(new Response('<html>网关内部信息</html>', { status }));
+    await expect(submit()).rejects.toMatchObject({ outcome: 'unconfirmed', message: expect.stringContaining(`HTTP ${status}`) });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('网络超时保持不确定，不记录本地任务或重发', async () => {
+    fetchMock.mockRejectedValue(new Error('timeout'));
+    await expect(submit()).rejects.toMatchObject({ outcome: 'unconfirmed', message: expect.stringContaining('连接中断或超时') });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each(['{broken', 'null', '{}', '{"id":123}'])('无效的成功响应 %s 不当成明确失败', async body => {
+    fetchMock.mockResolvedValue(new Response(body));
+    await expect(submit()).rejects.toMatchObject({ outcome: 'unconfirmed' });
+    expect(create).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('外部任务已创建而本地保存失败时，保留外部ID用于核对', async () => {
+    create.mockRejectedValue(new Error('数据库连接含敏感信息'));
+    const error = await submit().catch(error => error);
+    expect(error).toMatchObject({ outcome: 'unconfirmed', message: expect.stringContaining('provider-1') });
+    expect(error.message).toContain('本地任务记录保存未确认');
+    expect(error.message).not.toContain('数据库连接含敏感信息');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it('配置的baseUrl带尾斜线时仍使用正确提交地址', async () => {
+    const local = new VideoTasksService({ get: (key: string) => ({
+      VIDEO_PROVIDER: 'ark', ARK_API_KEY: 'test-only', ARK_BASE_URL: 'https://test.invalid/api/v3/', ARK_VIDEO_MODEL: 'test-model',
+    })[key] } as ConfigService, { generationTask: { create } } as unknown as PrismaService, {} as AssetsService);
+    await local.create({ prompt: '猫在玩球', ratio: '16:9' });
+    expect(fetchMock.mock.calls[0]![0]).toBe('https://test.invalid/api/v3/contents/generations/tasks');
   });
 });
 

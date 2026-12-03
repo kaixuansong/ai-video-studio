@@ -26,7 +26,7 @@ defineEmits<{ generate: []; read: []; video: []; modify: []; selectImage: [] }>(
     <img v-if="image?.status === 'succeeded' && image.assetId" :src="getAssetFileUrl(image.assetId)" alt="AI生成的视频参考首帧" />
     <p v-if="!image" class="reference-note">此处只准备画面方案；点击下方按钮才会调用生图模型，可能消耗额度，不会自动生成视频。</p>
     <p v-else-if="image.status === 'processing'" class="reference-note">已提交生图，等待结果。关闭页面后可从历史恢复，不会重新生成。</p>
-    <p v-else-if="image.status === 'succeeded'" class="reference-note">参考图已保存。喜欢这张图不等于生成视频，点击“按此图生成视频”才会提交一个5秒视频并可能消耗额度。</p>
+    <p v-else-if="image.status === 'succeeded'" class="reference-note">参考图已保存。喜欢这张图不等于生成视频，点击“按此图生成视频”才会提交一个4秒视频并可能消耗额度。</p>
     <p v-else class="reference-error">{{ image.errorMessage }}。本轮不会再次发起生图；如需重新生成，请修改要求并发送新消息。</p>
     <p v-if="error" class="reference-error">{{ error }}</p>
     <div class="reference-actions">
@@ -34,7 +34,7 @@ defineEmits<{ generate: []; read: []; video: []; modify: []; selectImage: [] }>(
       <button v-if="image?.status === 'succeeded' && image.assetId" class="select-reference-button" :class="{ 'is-selected': selected }" :disabled="busy || selected" @click="$emit('selectImage')">{{ selected ? '当前输入使用此图' : '使用这张图' }}</button>
       <button v-if="!image && canGenerate && !error" :disabled="busy" @click="$emit('generate')">{{ sourceImageUrl ? '生成1张修改图' : '生成1张参考图' }} · 可能消耗额度</button>
       <button v-if="image?.status === 'processing' || image?.status === 'unconfirmed' || error" :disabled="busy" @click="$emit('read')">读取图片结果（不重新生成）</button>
-      <button v-if="canGenerateVideo" :disabled="busy" @click="$emit('video')">按此图生成视频 · 5秒 · 可能消耗额度</button>
+      <button v-if="canGenerateVideo" :disabled="busy" @click="$emit('video')">按此图生成视频 · 4秒 · 可能消耗额度</button>
       <button :disabled="busy" @click="$emit('modify')">修改画面要求</button>
     </div>
   </section>

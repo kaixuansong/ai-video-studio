@@ -18,7 +18,7 @@ export type EditorGenerationSource = Pick<EditorGeneration, 'id' | 'prompt' | 'r
 export async function requestEditorGenerations(projectId: string, signal: AbortSignal, turnId?: string) {
   const response = await fetch(`/api/editor-agent/projects/${encodeURIComponent(projectId)}/generations${turnId ? `/${encodeURIComponent(turnId)}` : ''}`, {
     signal, ...(turnId ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ consent: 'single_video_5s' }) } : {}),
+      body: JSON.stringify({ consent: 'single_video_4s' }) } : {}),
   })
   const data: unknown = await response.json()
   if (!response.ok) {

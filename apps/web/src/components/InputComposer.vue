@@ -157,7 +157,7 @@ function submitCreation(){
         ratio:videoRatio.value,
         ...(isImageReply.value ? { imageReply: true as const,
             replyImageTurnId: props.imageReplyOptions!.length === 1 ? props.imageReplyOptions![0]!.turnId : imageReplyTarget.value || undefined }
-            : creationMode.value === 'agent' ? { autonomyConsent: 'one_image_one_video_5s' as const } : {}),
+            : creationMode.value === 'agent' ? { autonomyConsent: 'one_image_one_video_4s' as const } : {}),
     })
     prompt.value=''
     removeImage()
@@ -242,7 +242,7 @@ onBeforeUnmount(removeImage)
       }}
     </p>
     <p v-if="imageError && !isImageReply" class="image-error">{{ imageError }}</p>
-    <p v-if="creationMode === 'agent' && !isImageReply" class="image-hint">发送后按需执行，最多1张图和1个5秒视频，可能消耗额度；只要方案请说明。</p>
+    <p v-if="creationMode === 'agent' && !isImageReply" class="image-hint">发送后按需执行，最多1张图和1个4秒视频，可能消耗额度；只要方案请说明。</p>
 
     <div class="composer-toolbar">
       <div class="creation-settings">

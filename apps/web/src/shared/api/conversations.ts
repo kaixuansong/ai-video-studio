@@ -85,7 +85,7 @@ export type ConversationDetail = {
 }
 // 创建对话、追加轮次时提交的数据
 export type SaveConversationInput = {
-  autonomyConsent?: 'one_image_one_video_5s'
+  autonomyConsent?: 'one_image_one_video_4s'
   prompt: string
   firstFrameAssetId?: string | null
   sourceTaskId?: string // 只允许引用当前已有对话的成功视频。

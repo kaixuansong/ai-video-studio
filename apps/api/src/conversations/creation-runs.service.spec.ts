@@ -13,6 +13,8 @@ import type { CreationTextStreams } from './creation-text-streams.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { conversationRequests } from './conversation-execution.js';
 import { getCreationContextBudget } from './model-context.js';
+import { BadRequestException } from '@nestjs/common';
+import { VideoSubmissionError } from '../video-tasks/video-submission-error.js';
 
 vi.mock('./agent-model.js', () => ({ requestAgentModel: vi.fn() }));
 vi.mock('./model-context.js', async importOriginal => ({ ...await importOriginal<typeof import('./model-context.js')>(), getCreationContextBudget: vi.fn() }));
@@ -96,6 +98,29 @@ function fixture(historyTokens?: string) {
   services.push(service);
   return { run, turn: storedTurn, db, images, videos, service, tasks, videoUnderstanding, textStore };
 }
+
+it.each([
+  [new VideoSubmissionError('failed', 'HTTP 403：模型未开通，请检查模型权限。'), 'failed'],
+  [new VideoSubmissionError('unconfirmed', '连接超时，结果待确认。'), 'unconfirmed'],
+  [new BadRequestException('参考图尚未就绪，不能生成视频'), 'failed'],
+  [new Error('数据库密码不应回显'), 'unconfirmed'],
+] as const)('视频提交异常 %s 保留正确状态，读取和重新启动均不重发', async (error, status) => {
+  const f = fixture();
+  vi.mocked(requestAgentModel).mockResolvedValueOnce(response('generate_video'));
+  f.videos.create.mockRejectedValueOnce(error);
+  f.service.start('t');
+  await vi.waitFor(() => expect(f.run.status).toBe(status));
+  const expected = error instanceof Error && !(error instanceof VideoSubmissionError) && !(error instanceof BadRequestException)
+    ? '视频提交或状态保存异常，结果待确认，不会自动重发。' : error.message;
+  expect(f.run.message).toBe(expected);
+  expect(f.run.steps[0]).toMatchObject({ status, error: expected });
+  expect(f.turn.executionClaimedAt).toBeInstanceOf(Date);
+  expect(f.videos.create).toHaveBeenCalledTimes(1);
+  expect((await f.service.snapshot('c', 't')).run.message).toBe(expected);
+  f.service.start('t');
+  await vi.waitFor(() => expect(f.db.creationRun.updateMany.mock.calls.length).toBeGreaterThan(1));
+  expect(f.videos.create).toHaveBeenCalledTimes(1);
+});
 
 it('创作不再提供视频检索工具，旧检索记录不作为本轮工具结果回放', async () => {
   const f = fixture();

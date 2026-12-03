@@ -27,7 +27,7 @@ defineExpose({ focusInstruction: () => instructionElement.value?.focus() })
   <div class="agent-intro-icon"><EditorIcon name="sparkles" /></div>
   <h3>Agent 编辑助手</h3>
   <p class="trim-note">
-    可裁剪片段或成片、添加字幕，也可为已保存项目生成一个新的5秒片段。空项目无需先上传视频。创作需要单独确认，成功后再追加到视频轨末尾；原文件不变，追加可撤销，保存可恢复。
+    可裁剪片段或成片、添加字幕，也可为已保存项目生成一个新的4秒片段。空项目无需先上传视频。创作需要单独确认，成功后再追加到视频轨末尾；原文件不变，追加可撤销，保存可恢复。
   </p>
   <section v-if="agent.clarifications.length" class="agent-clarifications">
     <div v-for="(turn, index) in agent.clarifications" :key="index">
@@ -53,7 +53,7 @@ defineExpose({ focusInstruction: () => instructionElement.value?.focus() })
       v-model="instruction"
       rows="4"
       maxlength="1000"
-      :placeholder="agent.generationSource ? '例如：动作改成慢跑，风格改成动画，先给方案' : '例如：生成一个5秒的小狗追球结尾，原有内容不要动'"
+      :placeholder="agent.generationSource ? '例如：动作改成慢跑，风格改成动画，先给方案' : '例如：生成一个4秒的小狗追球结尾，原有内容不要动'"
       :disabled="!canAskAgent || interacting"
     ></textarea>
     <button
