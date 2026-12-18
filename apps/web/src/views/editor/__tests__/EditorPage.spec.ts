@@ -4,7 +4,7 @@ import { reactive } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import EditorPage from '../EditorPage.vue'
 import LazyProjectPreview from '../LazyProjectPreview.vue'
-import { getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
+import { deleteEditorProject, getEditorProject, getEditorProjectList, saveEditorProject, type EditorProject } from '@/shared/api/editorProjects'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import { uploadEditorVideo } from '@/shared/api/assets'
 import { readAssetMetadata, readAssetDuration } from '../assetMetadata'
@@ -37,7 +37,7 @@ vi.mock('@/shared/api/assets', async original => ({
 }))
 vi.mock('@/shared/api/editorProjects', async original => ({
   ...await original<typeof import('@/shared/api/editorProjects')>(),
-  getEditorProject: vi.fn(), getEditorProjectList: vi.fn(), saveEditorProject: vi.fn(),
+  getEditorProject: vi.fn(), getEditorProjectList: vi.fn(), saveEditorProject: vi.fn(), deleteEditorProject: vi.fn(),
 }))
 const routing = vi.hoisted(() => ({ route: null as { params: { projectId?: string; taskId?: string } } | null }))
 vi.mock('vue-router', () => ({
@@ -65,6 +65,20 @@ async function open() { page = mount(EditorPage); await flushPromises() }
 function preview() { return page!.findComponent(LazyProjectPreview) }
 async function action(title: string) { await page!.get(`[title="${title}"]`).trigger('click'); await flushPromises() }
 
+it('删除其他项目必须确认，并使用目标项目的版本，不影响当前时间线', async () => {
+  vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true))
+  vi.mocked(getEditorProjectList).mockResolvedValueOnce([{ id: 'other', name: '旧项目', version: 3, updatedAt: '2026-01-01' }])
+  await open()
+  const button = '[aria-label="删除项目：旧项目"]'
+  await page!.get(button).trigger('click')
+  expect(deleteEditorProject).not.toHaveBeenCalled()
+  await page!.get(button).trigger('click')
+  await flushPromises()
+  expect(deleteEditorProject).toHaveBeenCalledWith('other', 3)
+  expect(page!.find(button).exists()).toBe(false)
+  expect(page!.findAll('.video-clip')).toHaveLength(2)
+})
+
 it('首次导入只添加素材；点加号才创建完整片段，撤销入轨不移除素材', async () => {
   routing.route!.params = {}
   vi.mocked(uploadEditorVideo).mockResolvedValueOnce({ id: 'uploaded' })
@@ -80,6 +94,49 @@ it('首次导入只添加素材；点加号才创建完整片段，撤销入轨�
   expect(page!.findAll('.video-clip')).toHaveLength(0)
   expect(page!.findAll('.project-asset')).toHaveLength(1)
   expect(uploadEditorVideo).toHaveBeenCalledOnce()
+})
+
+it('移除未入轨的最后一份素材，关闭素材预览，可撤销和重做', async () => {
+  const saved = project()
+  saved.snapshot.assets = saved.snapshot.assets!.slice(0, 1)
+  saved.snapshot.clips = []
+  saved.snapshot.selectedClipId = null
+  vi.mocked(getEditorProject).mockResolvedValueOnce(saved)
+  await open()
+  await action('预览素材：A')
+  expect(page!.find('.source-stub').exists()).toBe(true)
+  await action('从项目移除素材')
+  expect(page!.find('.source-stub').exists()).toBe(false)
+  expect(page!.find('.project-asset').exists()).toBe(false)
+  await page!.get('.save-button').trigger('click'); await flushPromises()
+  expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot).toMatchObject({
+    assets: [], assetId: null, clips: [], selectedClipId: null,
+  })
+  await action('撤销编辑')
+  expect(page!.get('.asset-name').text()).toBe('A')
+  await action('重做编辑')
+  expect(page!.find('.project-asset').exists()).toBe(false)
+})
+
+it('已入轨的素材先确认，一次移除所有引用，保留其他视频和字幕，撤销一次恢复', async () => {
+  const saved = project()
+  saved.snapshot.clips.push({ ...saved.snapshot.clips[0]!, id: 'a2' })
+  saved.snapshot.subtitles = [{ id: 's', text: '保留', start: 0, end: 1, fontSize: 36, color: '#ffffff' }]
+  vi.mocked(getEditorProject).mockResolvedValueOnce(saved)
+  vi.stubGlobal('confirm', vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true))
+  await open()
+  await action('从项目移除素材')
+  expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('2 个视频片段'))
+  expect(preview().props('snapshot').clips).toHaveLength(3)
+  await action('从项目移除素材')
+  expect(page!.get('.asset-name').text()).toBe('B')
+  await page!.get('.save-button').trigger('click'); await flushPromises()
+  expect(vi.mocked(saveEditorProject).mock.calls[0]![0].snapshot).toMatchObject({
+    assetId: 'b', assets: [{ id: 'b' }], clips: [{ id: 'b1' }], selectedClipId: 'b1', subtitles: [{ id: 's' }],
+  })
+  await action('撤销编辑')
+  expect(page!.findAll('.project-asset')).toHaveLength(2)
+  expect(preview().props('snapshot').clips).toEqual(saved.snapshot.clips)
 })
 
 function pointer(target: EventTarget, type: string, x: number) {
@@ -250,11 +307,14 @@ it('预览失败不锁编辑和保存，显式重试仍是WebAV', async () => {
 it('单素材预览不改变成片位置，返回同一暂停会话', async () => {
   await open()
   const old = preview(); old.vm.$emit('time', 3.5); await page!.vm.$nextTick()
+  // 5 秒成片加 2 秒尾部留白，3.5 秒对应显示轴中点。
+  const position = page!.get('.timeline-playhead').attributes('style')
+  expect(position).toContain('50%')
   await page!.findAll('.asset-preview-button')[1]!.trigger('click')
   expect(page!.find('.source-stub').exists()).toBe(true)
   await page!.get('.return-timeline').trigger('click')
   expect(preview().element).toBe(old.element)
-  expect(page!.get('.timeline-playhead').attributes('style')).toContain('70%')
+  expect(page!.get('.timeline-playhead').attributes('style')).toBe(position)
 })
 it('空工程不因根素材复活；生成任务入口仍可初始化首段', async () => {
   const empty = project(); empty.snapshot.clips = []; empty.snapshot.selectedClipId = null

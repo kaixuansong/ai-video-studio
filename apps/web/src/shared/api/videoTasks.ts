@@ -1,11 +1,13 @@
 import { z } from 'zod'
 import { creationRunSchema } from './creationRuns'
 export type VideoRatio = '16:9' | '9:16' | '1:1'
+export type VideoSettings = { duration: number; resolution: '480p' | '720p' }
 
 const videoTaskStatusSchema = z.enum(['queued', 'running', 'cancelled', 'succeeded', 'failed'])
 export type VideoTaskStatus = z.infer<typeof videoTaskStatusSchema>
 
 export type CreateVideoTaskInput = {
+  settings?: VideoSettings
   prompt: string
   ratio: VideoRatio
   turnId: string
@@ -33,7 +35,9 @@ const videoTaskSchema = z.object({
   videoUrl: z.string().nullable(), errorMessage: z.string().nullable(), duration: z.number().finite().positive(),
   assetId: z.string().min(1).nullable(),
 })
-const runUpdateSchema = creationRunSchema.pick({ status: true, updatedAt: true })
+const runUpdateSchema = creationRunSchema.pick({ status: true, updatedAt: true }).extend({
+  summaryState: z.enum(['processing', 'completed', 'failed']).optional(),
+})
 export type CreationRunUpdate = z.infer<typeof runUpdateSchema>
 const taskEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('task'), task: videoTaskSchema }),

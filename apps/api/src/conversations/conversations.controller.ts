@@ -113,6 +113,11 @@ export class ConversationsController{
     findOne(@Param('id') id: string){
         return this.conversationsService.findOne(id)
     }
+    @Delete(':conversationId')
+    @HttpCode(HttpStatus.NO_CONTENT)
+    async deleteConversation(@Param('conversationId') id: string) {
+        await this.conversationsService.deleteConversation(id)
+    }
     @Delete(':conversationId/turns/:turnId')
     @HttpCode(HttpStatus.NO_CONTENT)
     // 这是 状态码装饰器，强制接口返回 204 No Content。对于 DELETE 操作，通常客户端只需要知道“删除成功了”即可。

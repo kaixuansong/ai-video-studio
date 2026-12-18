@@ -4,7 +4,11 @@ import { parseProjectInput } from './project-snapshot.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 vi.mock('../prisma/prisma.service.js', () => ({ PrismaService: class {} }));
 const db = {
+  $transaction: (work: (tx: unknown) => unknown) => work(db),
+  conversation: { deleteMany: vi.fn() },
+  creationTurn: { findFirst: vi.fn() },
   editorProject: {
+    deleteMany: vi.fn(),
     create: vi.fn(),
     findUnique: vi.fn(),
     findMany: vi.fn(),
@@ -33,6 +37,15 @@ beforeEach(() => {
 });
 
 describe('独立编辑项目', () => {
+  it('删除按项目ID和版本执行，拒绝旧版本和生成中的项目', async () => {
+    db.creationTurn.findFirst.mockResolvedValueOnce({ id: 'active' });
+    await expect(service.remove('p', 2)).rejects.toThrow('正在生成');
+    expect(db.conversation.deleteMany).not.toHaveBeenCalled();
+    db.editorProject.deleteMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
+    await expect(service.remove('p', 2)).rejects.toThrow('已更新');
+    await expect(service.remove('p', 3)).resolves.toEqual({ id: 'p' });
+    expect(db.editorProject.deleteMany).toHaveBeenLastCalledWith({ where: { id: 'p', version: 3 } });
+  });
   it.each([0, .35, 1])('原视频片段音量%j在创建/版本保存中完整保留', async volume => {
     const body = input(); const snapshot = { ...body.snapshot, clips: [{ ...body.snapshot.clips[0]!, volume }] };
     await service.create({ ...body, snapshot });

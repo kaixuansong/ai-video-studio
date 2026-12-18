@@ -65,7 +65,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     type: 'function',
     function: {
       name: 'generate_video',
-      description: '根据完整多轮对话，用户已有制作视频的目标且关键条件足够时，提交一个4秒视频；补充消息不必重复说生成，非关键创作偏好可自行安排。有首帧图片时自动图生视频，否则文生视频。用户明确先看方案/暂不生成/等确认时禁止使用；图片和比例由应用固定。',
+      description: '根据完整多轮对话，用户已有制作视频的目标且关键条件足够时，提交一个视频；补充消息不必重复说生成，非关键创作偏好可自行安排。有首帧图片时自动图生视频，否则文生视频。用户明确先看方案/暂不生成/等确认时禁止使用；图片、比例、时长和分辨率由应用固定。',
       parameters: {
         type: 'object', additionalProperties: false,
         properties: { prompt: promptField, message: messageField, goalTurnId: goalField },

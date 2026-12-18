@@ -1,5 +1,6 @@
 import {
   Controller,
+  Delete,
   Get,
   Param,
   Res,
@@ -14,6 +15,11 @@ import { AssetsService } from './assets.service.js';
 @Controller('assets')
 export class AssetsController {
   constructor(private readonly assetsService: AssetsService) {}
+
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.assetsService.removeVideo(id);
+  }
 
   @Get()
   findAll() {

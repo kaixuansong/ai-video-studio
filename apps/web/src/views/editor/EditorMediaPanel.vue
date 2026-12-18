@@ -29,6 +29,8 @@ defineProps<{
     chooseAsset: boolean
     previewAsset: boolean
     addAsset: boolean
+    removeAsset: boolean
+    deleteProject: boolean
     uploadAudio: boolean
     selectAudio: boolean
   }
@@ -41,6 +43,8 @@ const emit = defineEmits<{
   'choose-asset': []
   'preview-asset': [asset: ProjectAsset]
   'add-asset': [assetId: string]
+  'remove-asset': [assetId: string]
+  'delete-project': [projectId: string]
   'select-audio': [clipId: string]
 }>()
 </script>
@@ -119,8 +123,13 @@ const emit = defineEmits<{
                 : assetLoadState[asset.id] === 'ready'
                   ? '已就绪'
                   : '待验证'
-          }}</span
-        >
+          }}
+          <button type="button" class="asset-remove" title="从项目移除素材"
+            :aria-label="`从项目移除素材：${asset.name}`" :disabled="!controls.removeAsset"
+            @click="emit('remove-asset', asset.id)">
+            <EditorIcon name="trash" />
+          </button>
+        </span>
       </li>
     </ul>
     <div v-if="!assets.length" class="library-empty">
@@ -154,15 +163,19 @@ const emit = defineEmits<{
     <section v-if="projects.length || projectListError" class="saved-projects">
       <h4>继续编辑</h4>
       <p v-if="projectListError" class="trim-error">{{ projectListError }}</p>
-      <RouterLink
-        v-for="project in projects"
-        :key="project.id"
+      <div v-for="project in projects" :key="project.id" class="project-row">
+        <RouterLink
         :to="`/projects/${encodeURIComponent(project.id)}/editor`"
         :title="project.name"
         :class="{ 'is-current': project.id === currentProjectId }"
         ><EditorIcon name="film" /><span>{{ project.name }}</span
         ><small v-if="project.id === currentProjectId">当前</small><EditorIcon name="chevron"
       /></RouterLink>
+        <button type="button" class="asset-remove" title="删除项目" :aria-label="`删除项目：${project.name}`"
+          :disabled="!controls.deleteProject" @click="emit('delete-project', project.id)">
+          <EditorIcon name="trash" />
+        </button>
+      </div>
     </section>
   </section>
 </template>
@@ -384,6 +397,26 @@ input:focus-visible,
   font-size: 10px;
   margin: 5px 2px 0;
 }
+.asset-remove {
+  display: grid;
+  place-items: center;
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  color: #687f91;
+  background: transparent;
+}
+.asset-remove .editor-icon {
+  width: 15px;
+  height: 15px;
+}
+.asset-remove:enabled:is(:hover, :focus-visible) {
+  color: #bb3545;
+  background: #fff0f1;
+}
 .asset-state i {
   display: inline-block;
   border-radius: 50%;
@@ -433,7 +466,10 @@ input:focus-visible,
   font-weight: 500;
   color: #8c98a5;
 }
+.project-row { display: flex; gap: 4px; align-items: center; }
 .saved-projects a {
+  min-width: 0;
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 8px;

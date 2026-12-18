@@ -6,14 +6,8 @@ const creationHistoryStore=useCreationHistoryStore()
 const videoTasks = useVideoTasksStore()
 
 const isCollapsed=ref(false)
-// const histories=[
-//     {id:1,title:'生成噜噜视频'},
-//     {id:2,title:'生成噜噜视频2'},
-//     {id:3,title:'生成15秒喵喵视频'}
-// ]
-// const activeHistoryId = ref(3)
-
-const emit=defineEmits(['new-chat','select-chat'])
+defineProps<{ deletingId?: string | null }>()
+const emit=defineEmits(['new-chat','select-chat','delete-chat'])
 
 </script>
 
@@ -54,10 +48,9 @@ const emit=defineEmits(['new-chat','select-chat'])
           <span class="new-chat-icon">＋</span>新对话
         </button>
         <p class="history-label">最近的创作</p>
+        <div v-for="item in creationHistoryStore.conversations" :key="item.id" class="history-row">
         <button
           class="history-item"
-          v-for="item in creationHistoryStore.conversations"
-          :key="item.id"
           :class="{
             'history-item-active':
               item.id === creationHistoryStore.activeConversationId,
@@ -88,6 +81,15 @@ const emit=defineEmits(['new-chat','select-chat'])
             >{{ videoTasks.conversationNotices[item.id]!.text }}</span
           >
         </button>
+        <button type="button" class="history-delete" title="删除创作记录"
+          :aria-label="`删除创作记录：${item.title}`" :disabled="!!deletingId"
+          @click="emit('delete-chat', item.id)">
+          <span v-if="deletingId === item.id">…</span>
+          <svg v-else viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
+          </svg>
+        </button>
+        </div>
         <p
           v-if="creationHistoryStore.conversations.length === 0"
           class="history-empty"
@@ -194,14 +196,32 @@ const emit=defineEmits(['new-chat','select-chat'])
   color: #9aa7b6;
   font-size: 11px;
 }
+.history-row { position: relative; margin-bottom: 6px; }
+.history-delete {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #8092a7;
+  cursor: pointer;
+}
+.history-delete svg { width: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.history-delete:hover, .history-delete:focus-visible { color: #bd3948; background: #ffedef; }
+.history-delete:disabled { cursor: wait; }
 .history-item {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
   min-height: 42px;
-  margin-bottom: 6px;
-  padding: 10px 12px;
+  padding: 10px 36px 10px 12px;
   overflow: hidden;
   color: #64758a;
   background: transparent;

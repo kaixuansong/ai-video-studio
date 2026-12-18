@@ -12,6 +12,34 @@ beforeEach(() => {
 });
 afterEach(() => { events.onModuleDestroy(); vi.useRealTimers(); });
 
+it('每三秒查一次，状态不变不推送，后加入的连接单独收到当前状态', async () => {
+  get.mockResolvedValue({ taskId: 'a', status: 'running' });
+  const first = vi.fn(), second = vi.fn();
+  events.observe(['a'], first);
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(get).toHaveBeenCalledTimes(3);
+  events.observe(['a'], second);
+  expect(first).toHaveBeenCalledOnce();
+  expect(second).toHaveBeenCalledOnce();
+  get.mockResolvedValue({ taskId: 'a', status: 'succeeded', assetId: 'asset' });
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(get).toHaveBeenCalledTimes(4);
+  for (const listener of [first, second]) expect(listener).toHaveBeenCalledTimes(2);
+});
+
+it('仅时间戳变化不推送，视频完成后仍推送收尾说明的终态', async () => {
+  const run = { status: 'completed', summaryState: 'processing', updatedAt: 'v1' };
+  getRunTask.mockResolvedValueOnce({ run, task: null, active: true })
+    .mockResolvedValueOnce({ run: { ...run, updatedAt: 'v2' }, task: null, active: true })
+    .mockResolvedValue({ run: { ...run, summaryState: 'completed' }, task: null, active: false });
+  const send = vi.fn();
+  events.observe([], send, ['turn-a']);
+  await vi.advanceTimersByTimeAsync(9000);
+  expect(getRunTask).toHaveBeenCalledTimes(3);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ active: false }));
+});
+
 it('多个订阅者共享查询，状态完成后推送并停止查询', async () => {
   get.mockResolvedValueOnce({ taskId: 'a', status: 'running' })
     .mockResolvedValueOnce({ taskId: 'a', status: 'succeeded', assetId: 'asset-a' });

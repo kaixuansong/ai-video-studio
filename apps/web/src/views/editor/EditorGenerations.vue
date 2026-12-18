@@ -4,6 +4,9 @@ import { requestEditorGenerations, type EditorGeneration, type EditorGenerationS
 import { useVideoTasksStore } from '@/stores/videoTasks'
 import { getAssetFileUrl } from '@/shared/api/assets'
 import AssetThumbnail from './AssetThumbnail.vue'
+import VideoSettingsPicker from '@/components/VideoSettingsPicker.vue'
+import type { VideoSettings } from '@/shared/api/videoTasks'
+const settings = ref<Record<string, VideoSettings>>({})
 
 const props = defineProps<{ projectId: string; refreshKey: number; existingIds: string[]; disabled: boolean }>()
 const emit = defineEmits<{
@@ -67,7 +70,9 @@ async function generate(item: EditorGeneration) {
   // 请求发出后就锁住该按钮；网络失败不等于服务端没有执行。
   uncertainIds.value.push(item.id)
   try {
-    const items = await requestEditorGenerations(props.projectId, controller.signal, item.id)
+    const selected = settings.value[item.id]
+    const items = selected ? await requestEditorGenerations(props.projectId, controller.signal, item.id, selected)
+      : await requestEditorGenerations(props.projectId, controller.signal, item.id)
     if (controller.signal.aborted) return
     reader?.abort() // 旧GET不能把新提交状态覆盖回“待确认”。
     loading.value = false
@@ -94,7 +99,7 @@ onBeforeUnmount(() => { reader?.abort(); submission?.abort() })
     <p v-if="loading && !records.length" class="hint">正在读取创作记录…</p>
     <article v-for="item in displayed" :key="item.id">
       <div class="heading">
-        <strong>记录 {{ item.id.slice(-6) }} · {{ item.task?.duration ?? 4 }}秒 · {{ item.ratio }}</strong>
+        <strong>记录 {{ item.id.slice(-6) }} · {{ item.ratio }}<template v-if="item.task"> · {{ item.task.duration }}秒 · {{ item.task.resolution ?? '480p' }}</template></strong>
         <span>{{ item.label }}</span>
       </div>
       <details><summary>查看生成要求</summary><p>{{ item.prompt }}</p></details>
@@ -117,8 +122,11 @@ onBeforeUnmount(() => { reader?.abort(); submission?.abort() })
         <p class="error">{{ item.queryError }}</p>
         <button type="button" @click="tasks.refresh(item.task.id)">重新查询原任务</button>
       </template>
-      <button v-if="!item.claimed && !item.task && !uncertainIds.includes(item.id)" type="button" class="generate"
-        :disabled="disabled || !!submitting" @click="generate(item)">确认生成4秒视频 · 可能消耗额度</button>
+      <template v-if="!item.claimed && !item.task && !uncertainIds.includes(item.id)">
+        <VideoSettingsPicker :model-value="settings[item.id] ?? { duration: 4, resolution: '480p' }"
+          @update:model-value="settings[item.id] = $event" />
+        <button type="button" class="generate" :disabled="disabled || !!submitting" @click="generate(item)">确认生成{{ settings[item.id]?.duration ?? 4 }}秒视频 · 可能消耗额度</button>
+      </template>
       <button v-if="item.status === 'succeeded' && item.assetId" type="button" class="append-generated-video"
         :disabled="disabled || existingIds.includes(item.assetId)" @click="emit('append', { id: item.id, assetId: item.assetId })">
         {{ existingIds.includes(item.assetId) ? '素材已在当前项目' : '追加到当前视频轨末尾' }}

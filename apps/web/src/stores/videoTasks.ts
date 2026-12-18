@@ -21,7 +21,7 @@ export type TrackedVideoTask = TaskSource & {
 }
 type QueryJob = { request: Promise<void> | null }
 type PendingRun = { conversationId: string; turnId: string; prompt: string }
-type RunNotice = CreationRunUpdate & { conversationId: string; unread: boolean }
+type RunNotice = CreationRunUpdate & { conversationId: string; unread: boolean; taskId?: string }
 type ConversationNotice = { text: string; tone: 'success' | 'attention' | 'error' }
 const runNoticeLabels: Partial<Record<CreationRunUpdate['status'], ConversationNotice>> = {
   needs_input: { text: '有新回复', tone: 'attention' },
@@ -97,8 +97,8 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
         if (!observing.value || !source) return
         const previous = runNotices.value[turnId]
         if (run && previous && run.updatedAt < previous.updatedAt) return
-        if (run && (!previous || run.updatedAt > previous.updatedAt)) {
-          runNotices.value[turnId] = { ...run, conversationId: source.conversationId,
+        if (run) {
+          runNotices.value[turnId] = { ...run, conversationId: source.conversationId, taskId: result?.taskId,
             unread: !!runNoticeLabels[run.status] && run.updatedAt > (readRunVersions.get(turnId) ?? '') }
         }
         if (result) {
@@ -211,6 +211,14 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
       }
     }
   }
+  function forgetConversation(id: string) {
+    for (const [turnId, run] of Object.entries({ ...pendingRuns.value, ...runNotices.value })) {
+      if (run.conversationId === id) forgetTurn(id, turnId)
+    }
+    for (const task of list.value) {
+      if (task.conversationId === id) forgetTurn(id, task.turnId)
+    }
+  }
   function markRunRead(turnId: string, updatedAt: string) {
     const previous = readRunVersions.get(turnId) ?? ''
     if (updatedAt > previous) readRunVersions.set(turnId, updatedAt)
@@ -238,6 +246,6 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
     for (const task of list.value) task.isChecking = false
   }
   onScopeDispose(stopAll)
-  return { tasks, completedConversations, conversationNotices, track, trackRun, refresh, acceptCancellation, forgetTurn,
-    markRunRead, markConversationRead, stopAll }
+  return { tasks, runNotices, completedConversations, conversationNotices, track, trackRun, refresh, acceptCancellation, forgetTurn,
+    forgetConversation, markRunRead, markConversationRead, stopAll }
 })

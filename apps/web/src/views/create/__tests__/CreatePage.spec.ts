@@ -3,6 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia, disposePinia, getActivePinia } from 'pinia'
 import {
   addConversationTurn,
+  deleteConversation,
   getConversationDetail,
   getConversationList,
   requestConversationReply,
@@ -30,6 +31,7 @@ vi.mock('@/shared/api/assets', async importOriginal => ({
 }))
 
 vi.mock('@/shared/api/conversations', () => ({
+  deleteConversation: vi.fn<typeof deleteConversation>(),
   createConversation: vi.fn<typeof import('@/shared/api/conversations').createConversation>(), addConversationTurn: vi.fn<typeof addConversationTurn>(),
   deleteConversationTurn: vi.fn<typeof import('@/shared/api/conversations').deleteConversationTurn>(), requestConversationReply: vi.fn<typeof requestConversationReply>(), confirmAgentGeneration: vi.fn<typeof confirmAgentGeneration>(),
   requestAgentResult: vi.fn<typeof requestAgentResult>(),
@@ -71,6 +73,25 @@ async function openPage(turns: ConversationTurn[]) {
   await flushPromises()
   return wrapper
 }
+
+it('取消不删，删除其他对话保留当前消息，删除当前记录进入新对话', async () => {
+  vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+  vi.mocked(getConversationList).mockResolvedValue(['conversation-1','other'].map(id => ({ id, title: id, updatedAt: timestamp })))
+  const page = await openPage([savedTurn()])
+  const panel = page.findComponent({ name: 'CreationHistoryPanel' })
+  panel.vm.$emit('delete-chat', 'other')
+  expect(deleteConversation).not.toHaveBeenCalled()
+  panel.vm.$emit('delete-chat', 'other')
+  await flushPromises()
+  const history = useCreationHistoryStore()
+  expect(history.conversations.map(c => c.id)).toEqual(['conversation-1'])
+  expect(page.text()).toContain('生成猫的视频')
+  panel.vm.$emit('delete-chat', 'conversation-1')
+  await flushPromises()
+  expect(history.activeConversationId).toBeNull()
+  expect(history.conversations).toEqual([])
+  expect(page.text()).not.toContain('生成猫的视频')
+})
 
 function generationButtons(page: VueWrapper) {
   return page.findAll('button').filter(button => button.text().includes('按此描述生成'))
@@ -192,7 +213,7 @@ it('自主流式草稿实时追加，结束后读取正式方案，关闭连接�
   options.onEvent({ id: '2-0', type: 'snapshot', turnId: 'turn-1', draft: { phase: 'planning', text: '小狗' } })
   options.onEvent({ id: '3-0', type: 'delta', turnId: 'turn-1', phase: 'planning', text: '追球' })
   await flushPromises()
-  expect(page.get('.run-draft').text()).toContain('小狗追球')
+  await vi.waitFor(() => expect(page.get('.run-draft').text()).toContain('小狗追球'))
   expect(page.get('.run-draft').text()).toContain('临时草稿')
   expect(createVideoTask).not.toHaveBeenCalled(); expect(requestConversationReply).not.toHaveBeenCalled()
   vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'needs_input', message: '请确认正式方案' },
@@ -220,14 +241,22 @@ it('同一对话串行：另一轮执行时旧参考图不能通过确认按钮�
   expect(vi.mocked(observeCreationRunText).mock.calls[0]![1]).toBe('turn-2')
 })
 
-it('单轮订阅：同一轮状态变化不重连，切对话和离页清理连接及查询', async () => {
+function pushRun(run: CreationRun, summaryState?: 'completed' | 'failed') {
+  const calls = vi.mocked(observeVideoTasks).mock.calls
+  const events = calls[calls.length - 1]![1]
+  events.onRun!(run.turnId, null, run.status === 'running', { ...run, summaryState })
+}
+
+it('单轮订阅：页面不轮询，状态变化时读取详情，切对话和离页清理连接', async () => {
   vi.useFakeTimers()
   const run = { ...autonomousRun, turnId: 'turn-1', status: 'queued' as const }
   const page = await openPage([savedTurn({ run })])
   const first = vi.mocked(observeCreationRunText).mock.calls[0]![2]
   vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'running' },
     assistantContent: null, generationPrompt: null, referenceImage: null, task: null })
-  await vi.advanceTimersByTimeAsync(3000)
+  await vi.advanceTimersByTimeAsync(9000)
+  expect(requestCreationRun).not.toHaveBeenCalled()
+  pushRun({ ...run, status: 'running' })
   await flushPromises()
   expect(observeCreationRunText).toHaveBeenCalledTimes(1)
   expect(first.signal.aborted).toBe(false)
@@ -267,7 +296,8 @@ it('自主文字流断开保留草稿并显示重连提示，进度查询仍可�
   expect(page.get('.run-draft').text()).toContain('已收到的文字')
   vi.mocked(requestCreationRun).mockResolvedValueOnce({ run: { ...run, status: 'completed' }, assistantContent: null, generationPrompt: null,
     referenceImage: null, task: { taskId: 'task-1', status: 'succeeded', assetId: 'asset-1', duration: 5 }, resultSummaryState: 'completed', resultSummary: '已保存' })
-  await vi.advanceTimersByTimeAsync(3000); await flushPromises()
+  pushRun({ ...run, status: 'completed' }, 'completed')
+  await flushPromises()
   expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file')
   expect(page.text()).not.toContain('实时文字连接已断开')
   expect(observeCreationRunText).toHaveBeenCalledTimes(1); expect(createVideoTask).not.toHaveBeenCalled()
@@ -404,7 +434,8 @@ describe('自主任务收尾', () => {
       assistantContent: null, generationPrompt: null, referenceImage: null,
       task: { taskId: 'task-1', status: 'succeeded', assetId: 'asset-1', duration: 5 },
       resultSummary: null, resultSummaryState: 'failed', resultSummaryError: '说明超时，视频已保留，不自动重试。' });
-    await vi.advanceTimersByTimeAsync(3000); await flushPromises();
+    pushRun({ ...autonomousRun, turnId: 'turn-1', status: 'completed' }, 'failed');
+    await flushPromises();
     expect(requestCreationRun).toHaveBeenCalledExactlyOnceWith('conversation-1', 'turn-1', 'refresh', expect.any(AbortSignal));
     expect(page.text()).toContain('说明超时，视频已保留');
     expect(page.get('video').attributes('src')).toBe('/api/assets/asset-1/file');
@@ -879,11 +910,11 @@ describe('生成确认入口分流', () => {
       prompt: '生成橘猫玩球视频', mode: 'agent', ratio: '16:9', image: null,
     })
     await flushPromises()
-    expect(page.text()).toContain('正在整理橘猫的画面')
+    await vi.waitFor(() => expect(page.text()).toContain('正在整理橘猫的画面'))
     expect(generationButtons(page)).toHaveLength(0)
     sendDelta('，让它轻轻拨动毛线球')
     await flushPromises()
-    expect(page.text()).toContain('正在整理橘猫的画面，让它轻轻拨动毛线球')
+    await vi.waitFor(() => expect(page.text()).toContain('正在整理橘猫的画面，让它轻轻拨动毛线球'))
     expect(generationButtons(page)).toHaveLength(0)
 
     finishReply({
@@ -932,11 +963,11 @@ describe('生成确认入口分流', () => {
     await flushPromises()
     send('一只小狗站在草地上')
     await flushPromises()
-    expect(page.get('.agent-reply-content.is-streaming').text()).toBe('一只小狗站在草地上')
+    await vi.waitFor(() => expect(page.get('.agent-reply-content.is-streaming').text()).toBe('一只小狗站在草地上'))
     expect(page.find('.reference-image-card').exists()).toBe(false)
     send('，前方有一颗橙色球')
     await flushPromises()
-    expect(page.get('.agent-reply-content.is-streaming').text()).toContain('草地上，前方有一颗橙色球')
+    await vi.waitFor(() => expect(page.get('.agent-reply-content.is-streaming').text()).toContain('草地上，前方有一颗橙色球'))
     expect(requestReferenceImage).not.toHaveBeenCalled()
     finish({ turnId: 'turn-2', assistantContent: '请确认参考图方案',
       generationPrompt: '小狗向橙色球跑去', imagePrompt: '一只小狗站在草地上，前方有一颗橙色球',

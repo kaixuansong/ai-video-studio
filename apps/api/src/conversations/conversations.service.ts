@@ -17,6 +17,7 @@ import { VideoUnderstandingService, readVideoObservation, videoObservationMessag
 import { REFERENCE_IMAGE_SELECT } from './reference-images.service.js';
 import { CreationRunsService } from './creation-runs.service.js';
 import { RUN_POLICY, presentRun, readImageReply } from './creation-run-state.js';
+import { videoSettings, type VideoSettings } from '../video-tasks/video-settings.js';
 import { requestVideoResultSummary } from './video-result-summary.js';
 import { buildHistoryMessages } from './agent-context.js';
 import { IMAGE_UNDERSTANDING_TOOL, IMAGE_UNDERSTANDING_RULES } from './agent-tools.js';
@@ -29,7 +30,8 @@ export type CreateConversationInput = {
   mode: 'agent' | 'video';
   ratio: '16:9' | '9:16' | '1:1';
   generationConsent?: 'single_video_4s';
-  autonomyConsent?: 'one_image_one_video_4s';
+  autonomyConsent?: 'one_image_one_video_4s' | 'one_image_one_video_selected';
+  settings?: VideoSettings;
   firstFrameAssetId?: string | null;
   sourceTaskId?: string | null; // 用户只指定来源；原参数必须从本对话数据库读取。
   sourceImageTurnId?: string; // 修改哪一轮的待采用图片，而不是默认修改最新图片。
@@ -65,8 +67,10 @@ export class ConversationsService {
     if (input.mode !== 'agent' && input.mode !== 'video') {
       throw new BadRequestException('不支持该创作模式');
     }
-    if (input.mode === 'agent' && !input.imageReply && input.autonomyConsent !== 'one_image_one_video_4s') {
-      throw new BadRequestException('自主执行需要明确授权本次最多1张图片和1个4秒视频');
+    videoSettings(input.settings);
+    const consent = input.settings ? 'one_image_one_video_selected' : 'one_image_one_video_4s';
+    if (input.mode === 'agent' && !input.imageReply && input.autonomyConsent !== consent) {
+      throw new BadRequestException('自主执行需要明确授权本次最多1张图片和1个所选规格的视频');
     }
 
     const supportedRatios = ['16:9', '9:16', '1:1'];
@@ -135,7 +139,7 @@ export class ConversationsService {
             ratio: input.ratio,
             firstFrameAssetId: input.firstFrameAssetId ?? null,
             generationConsent: false,
-            ...(input.mode === 'agent' ? { run: { create: { policy: RUN_POLICY, steps: [] } } } : {}),
+            ...(input.mode === 'agent' ? { run: { create: { policy: { ...RUN_POLICY, ...videoSettings(input.settings) }, steps: [] } } } : {}),
           },
         },
       },
@@ -225,12 +229,12 @@ export class ConversationsService {
           '基于本轮输入的参考图，结合以下视频要求和修改意见继续创作。',
           `原视频目标与动作方案（上下文，以本次修改为准）：${source.generationPrompt}`,
           `本次参考图修改要求：${prompt}`,
-          '需要修改画面时先生成修改后的参考图，等待我确认采用后再生成4秒视频。不要继续生成旧方案的视频。',
+          '需要修改画面时先生成修改后的参考图，等待我确认采用后再按所选规格生成视频。不要继续生成旧方案的视频。',
         ].join('\n');
         const saved = await tx.creationTurn.create({ data: {
           conversationId, prompt: revisionPrompt, mode: 'agent', ratio: input.ratio,
           firstFrameAssetId: source.referenceImage.assetId, generationConsent: false,
-          run: { create: { policy: RUN_POLICY, steps: [] } },
+          run: { create: { policy: { ...RUN_POLICY, ...videoSettings(input.settings) }, steps: [] } },
         }, include: { run: true } });
         // 与“采用旧图”的状态占用竞争，只有一条路径能成功，未成功则回滚新轮次。
         const stopped = await tx.creationRun.updateMany({
@@ -271,7 +275,7 @@ export class ConversationsService {
         firstFrameAssetId: input.firstFrameAssetId ?? null,
         ...(videoReference ? { videoReference } : {}),
         generationConsent: false,
-        ...(input.mode === 'agent' ? { run: { create: { policy: RUN_POLICY, steps: [] } } } : {}),
+        ...(input.mode === 'agent' ? { run: { create: { policy: { ...RUN_POLICY, ...videoSettings(input.settings) }, steps: [] } } } : {}),
       },
       include: { run: true },
     });
@@ -829,6 +833,31 @@ export class ConversationsService {
       }),
     };
   }
+  async deleteConversation(id: string) {
+    if (this.replyingConversations.has(id)) {
+      throw new ConflictException('该对话正在处理，请稍后再删除');
+    }
+    await this.prisma.$transaction(async tx => {
+      const conversation = await tx.conversation.findFirst({
+        where: { id, editorProjectId: null },
+        select: { id: true },
+      });
+      if (!conversation) throw new NotFoundException('创作记录不存在');
+      const active = await tx.creationTurn.findFirst({
+        where: { conversationId: id, OR: [
+          { run: { status: { in: ['queued', 'running', 'waiting_video'] } } },
+          { referenceImage: { status: 'processing' } },
+          { generationTasks: { some: { status: { in: ['queued', 'running'] } } } },
+        ] },
+        select: { id: true },
+      });
+      if (active) throw new ConflictException('该对话还有任务正在执行，请等待任务结束或停止后再删除');
+      // 已归档的视频依赖生成任务。保留这些任务，由外键自动解除轮次关联。
+      await tx.generationTask.deleteMany({ where: { turn: { conversationId: id }, asset: null } });
+      await tx.conversation.delete({ where: { id } });
+    }, { isolationLevel: 'Serializable' });
+  }
+
   async deleteTurn(conversationId: string, turnId: string) {
     if (this.replyingConversations.has(conversationId)) {
       throw new ConflictException('该对话正在规划或提交任务，请完成后再删除');
@@ -870,8 +899,7 @@ export class ConversationsService {
       await this.videoTasksService.removeExternalTask(task.id);
     }
     const taskIds = turn.generationTasks.map((task) => task.id);
-    // 删除目标 Turn 的任务和目标 Turn。
-    // 用事务保证turn和对应的tasks都删掉
+    // 已保存视频可能被项目复用，保留它及任务，删除轮次时外键自动置空。
     await this.prisma.$transaction([
       // 删除多条数据
       this.prisma.generationTask.deleteMany({
@@ -879,6 +907,7 @@ export class ConversationsService {
           id: {
             in: taskIds,
           },
+          asset: null,
         },
       }),
       this.prisma.creationTurn.delete({

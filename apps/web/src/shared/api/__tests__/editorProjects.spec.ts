@@ -136,7 +136,7 @@ describe('编辑项目与上传协议', () => {
     expect(projectSnapshotSchema.safeParse({ ...s, selectedClipId: 'missing' }).success).toBe(false)
   })
   it('空项目可以恢复且列表有独立项目ID', async () => {
-    fetchMock.mockResolvedValueOnce(Response.json([{ id: 'p', name: '项目', updatedAt: '2026-10-23' }]))
+    fetchMock.mockResolvedValueOnce(Response.json([{ id: 'p', name: '项目', version: 2, updatedAt: '2026-10-23' }]))
     expect(await getEditorProjectList()).toHaveLength(1)
     expect(projectSnapshotSchema.parse({ assetId: null, clips: [], selectedClipId: null })).toHaveProperty('assetId', null)
   })

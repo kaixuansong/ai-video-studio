@@ -51,6 +51,13 @@ export async function uploadEditorAudio(file: File) {
   return { id: data.id }
 }
 
+export async function deleteVideoAsset(id: string) {
+  const response = await fetch(`/api/assets/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.message || '删除视频失败')
+  return result.warning as string | undefined
+}
+
 export async function uploadCreationImage(file: File, signal?: AbortSignal) {
   const body = new FormData()
   body.append('file', file)

@@ -2,6 +2,8 @@
   <div class="create-page">
     <AppSidebar />
     <CreationHistoryPanel
+      :deleting-id="deletingId"
+      @delete-chat="removeConversation"
       @new-chat="startNewChat"
       @select-chat="selectConversation"
     ></CreationHistoryPanel>
@@ -24,9 +26,9 @@
             </h2>
             <p>描述你的想法，直接生成视频，或先和 Agent 一起打磨方案。</p>
           </div>
-          <!-- 每个输入输出区域 -->
+          <ConversationList ref="conversationList" :key="creationHistoryStore.activeConversationId ?? 'new'"
+            :items="userMessages" v-slot="{ message }">
           <div
-            v-for="message in userMessages"
             :key="message.turnId"
             :id="'turn-' + message.turnId"
             class="conversation"
@@ -371,6 +373,7 @@
               </div>
             </div>
           </div>
+          </ConversationList>
         </div>
       </section>
       <div class="inputComposer-area">
@@ -397,7 +400,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref,onBeforeUnmount,nextTick,onMounted,computed,watch} from 'vue';
+import { reactive,ref,onBeforeUnmount,nextTick,onMounted,computed,watch} from 'vue';
 import AppSidebar from '@/components/AppSidebar.vue';
 import CreationHistoryPanel from '@/components/CreationHistoryPanel.vue';
 import InputComposer from '@/components/InputComposer.vue';
@@ -407,6 +410,8 @@ import AutonomousRunCard from '@/components/AutonomousRunCard.vue';
 import VideoResultReview from '@/components/VideoResultReview.vue';
 import ImageObservation from '@/components/ImageObservation.vue';
 import MarkdownText from '@/components/MarkdownText.vue';
+import { createFrameTextBuffer } from './frameTextBuffer'
+import ConversationList from './ConversationList.vue'
 import { requestCreationRun, observeCreationRunText, type CreationRun, type CreationRunAction, type RunTextDraft } from '@/shared/api/creationRuns';
 import { uploadCreationImage, getAssetFileUrl } from '@/shared/api/assets';
 import { useCreationDraftStore, type CreationDraft } from '@/stores/creationDraft';
@@ -419,6 +424,7 @@ import {
   getConversationDetail,
   addConversationTurn,
   deleteConversationTurn,
+  deleteConversation,
   requestConversationReply,
   confirmAgentGeneration,
   requestAgentResult,
@@ -430,6 +436,7 @@ import {
 
 // 历史读取和当前页面使用同一份消息结构；这里只补页面临时状态。
 type userMessage = ConversationMessage & {
+  settings?: CreationDraft['settings']
   runError?: string
   runActionPending?: boolean
   runTextDraft?: RunTextDraft | null
@@ -475,6 +482,7 @@ let referenceController: AbortController | null = null
 const isRequestingImage = ref(false)
 let pageActive = true // 历史读取可能晚于离页；只控制页面归属，不控制后台视频任务。
 const isSubmitting = ref(false)
+const deletingId = ref<string | null>(null)
 const isLoadingHistory = ref(true)
 // 同一对话串行执行，当前页面只需要观察一轮。
 const runningMessage = computed(() => userMessages.value.find(message => {
@@ -497,32 +505,38 @@ watch(
   ([conversationId, loading, message], _previous, onCleanup) => {
     if (!conversationId || loading || !message || !pageActive) return
 
-    // 文字订阅和进度查询都属于当前这一轮，共用取消和清理。
+    // 复用已有状态 SSE；任务状态由下方的 tasks 监听同步，轮次变化再读取完整卡片。
     const controller = new AbortController()
-    let timer: number | undefined
+    const buffer = createFrameTextBuffer(text => {
+      if (message.runTextDraft) message.runTextDraft.text += text
+    })
+    const stopProgress = watch(() => videoTasks.runNotices[message.turnId], notice => {
+      if (!notice || notice.conversationId !== conversationId || !message.run) return
+      if (Date.parse(notice.updatedAt) < Date.parse(message.run.updatedAt)) return
+      if (notice.status !== message.run.status || notice.updatedAt !== message.run.updatedAt ||
+          (notice.taskId && notice.taskId !== message.taskId) ||
+          (notice.summaryState && notice.summaryState !== message.resultSummaryState)) {
+        void refreshAutonomousRun(message, 'refresh', controller.signal)
+      }
+    }, { immediate: true })
     onCleanup(() => {
       controller.abort()
-      window.clearTimeout(timer)
+      buffer.reset()
+      stopProgress()
       message.runTextDraft = null
     })
 
     videoTasks.trackRun({ conversationId, turnId: message.turnId, prompt: message.content })
 
-    // 只查询已经启动的任务；文字断流后仍可获得最终结果。
-    const refreshProgress = async () => {
-      await refreshAutonomousRun(message, 'refresh', controller.signal)
-      if (!controller.signal.aborted) timer = window.setTimeout(refreshProgress, 3000)
-    }
-    timer = window.setTimeout(refreshProgress, 3000)
-
     message.runStreamError = ''
     void observeCreationRunText(conversationId, message.turnId, {
       signal: controller.signal,
       onConnected() { message.runStreamError = '' },
-      onConnectionError(error) { message.runStreamError = error },
+      onConnectionError(error) { buffer.flush(); message.runStreamError = error },
       onEvent(event) {
         if (controller.signal.aborted || !pageActive || creationHistoryStore.activeConversationId !== conversationId) return
         if (event.type === 'snapshot') {
+          buffer.reset()
           // 新页面从同一高水位的完整草稿开始；同页断线则走游标补发。
           message.runTextDraft = event.draft
           if (event.expired) {
@@ -530,12 +544,14 @@ watch(
             void refreshAutonomousRun(message, 'refresh', controller.signal)
           }
         } else if (event.type === 'end') {
+          buffer.reset()
           message.runTextDraft = null
           void refreshAutonomousRun(message, 'refresh', controller.signal)
         } else if (event.type === 'draft' || message.runTextDraft?.phase !== event.phase) {
+          buffer.reset()
           message.runTextDraft = { phase: event.phase, text: event.text }
         } else {
-          message.runTextDraft!.text += event.text
+          buffer.push(event.text)
         }
       },
     }).catch(() => {
@@ -587,6 +603,7 @@ async function refreshAutonomousRun(message: userMessage, action: CreationRunAct
 // 防止上一轮还没回复，就把下一轮提交给模型。
 const isPageBusy = computed(() => {
   return (
+    deletingId.value !== null ||
     isSubmitting.value ||
     isRequestingImage.value ||
     isLoadingHistory.value ||
@@ -607,6 +624,31 @@ const latestAgentTurnId = computed(() => {
 })
 // 当组件挂载后，Vue 会自动把模板中的 <section> 元素赋值给 generationArea.value。
 const generationArea=ref<HTMLElement | null>(null)
+// 滚到底部时，卡片测量、媒体加载和增量文字可能继续撑高列表。
+// 只在用户原本贴底时跟随，向上查看历史后不抢回滚动位置。
+watch(generationArea, (area, _, onCleanup) => {
+  const stream = area?.firstElementChild
+  if (!area || !stream || typeof ResizeObserver === 'undefined') return
+  let pinned = false
+  const rememberPosition = () => {
+    pinned = area.scrollHeight - area.scrollTop - area.clientHeight <= 4
+  }
+  const observer = new ResizeObserver(() => {
+    if (pinned && userMessages.value.length >= 20) area.scrollTop = area.scrollHeight
+  })
+  area.addEventListener('scroll', rememberPosition, { passive: true })
+  observer.observe(stream)
+  onCleanup(() => {
+    observer.disconnect()
+    area.removeEventListener('scroll', rememberPosition)
+  })
+})
+const conversationList = ref<{ locate(id: string, align: 'center' | 'end'): boolean }>()
+function scrollToLatest() {
+  const latest = userMessages.value[userMessages.value.length - 1]
+  if (latest && conversationList.value?.locate(latest.turnId, 'end')) return
+  if (generationArea.value) generationArea.value.scrollTop = generationArea.value.scrollHeight
+}
 // 只记录当前页面主动发起、允许终态说明的任务；离页后不自动调用模型。
 const summarizeTaskIds = new Set<string>()
 
@@ -675,6 +717,7 @@ async function submitDirectVideo(message: userMessage, conversationId: string) {
   try {
     const task = await createVideoTask({
       prompt: message.content,
+      ...(message.settings ? { settings: message.settings } : {}),
       ratio: message.ratio,
       turnId: message.turnId,
     })
@@ -795,6 +838,9 @@ async function requestAgentReply(turnId: string) {
 
   const controller = new AbortController()
   replyController = controller
+  const buffer = createFrameTextBuffer(text => {
+    if (!controller.signal.aborted) message.replyDraft += text
+  })
 
   message.isReplying = true
   message.replyError = ''
@@ -803,10 +849,7 @@ async function requestAgentReply(turnId: string) {
   try {
     await nextTick()
 
-    if (generationArea.value) {
-      generationArea.value.scrollTop =
-        generationArea.value.scrollHeight
-    }
+    scrollToLatest()
 
     const reply = await requestConversationReply(
       conversationId,
@@ -818,8 +861,7 @@ async function requestAgentReply(turnId: string) {
         onDelta(text) {
           if (controller.signal.aborted) return
 
-          // message 来自响应式数组，追加文字会更新页面。
-          message.replyDraft += text
+          buffer.push(text)
         },
       },
     )
@@ -827,6 +869,7 @@ async function requestAgentReply(turnId: string) {
     if (controller.signal.aborted) return
 
     // 只有收到 done，await 才取得最终结果。
+    buffer.reset()
     await applyAgentReply(message, reply, conversationId)
     if (message.isImageReply) {
       // 只读刷新原卡片的状态和次数，继续生成仍由后端confirmImage负责。
@@ -838,12 +881,14 @@ async function requestAgentReply(turnId: string) {
     if (controller.signal.aborted) return
 
     // 保留已经收到的片段，方便查看。
+    buffer.flush()
     // assistantContent 仍为 null，不开放生成按钮。
     message.replyError =
       error instanceof Error
         ? error.message
         : '读取回复失败'
   } finally {
+    buffer.reset()
     message.isReplying = false
 
     if (replyController === controller) {
@@ -1013,6 +1058,7 @@ async function handleSubmit(data: CreationDraft) {
 
     const conversationInput = {
       prompt: data.prompt,
+      ...(data.mode === 'agent' && data.settings ? { settings: data.settings } : {}),
       mode: data.mode,
       ratio: data.ratio,
       firstFrameAssetId: imageId,
@@ -1070,7 +1116,7 @@ async function handleSubmit(data: CreationDraft) {
     }
 
     // 先把本轮用户消息显示到页面中
-    newMessage = {
+    newMessage = reactive<userMessage>({
       isImageReply: Boolean(data.imageReply),
       turnId,
       taskId: null,
@@ -1083,6 +1129,7 @@ async function handleSubmit(data: CreationDraft) {
       videoUrl: '',
       status: null,
       ratio: data.ratio,
+      settings: data.settings,
       duration:null,
       isCreatingTask: false,
       requestError: '',
@@ -1101,7 +1148,7 @@ async function handleSubmit(data: CreationDraft) {
       isReplying: false,
       replyError: '',
       replyDraft: '',
-    }
+    })
 
     userMessages.value.push(newMessage)
     // 保存成功后以轮次为准；删除最后一轮时，也能回到上一轮的图片。
@@ -1120,10 +1167,7 @@ async function handleSubmit(data: CreationDraft) {
 
     await nextTick()
 
-    if (generationArea.value) {
-      generationArea.value.scrollTop =
-        generationArea.value.scrollHeight
-    }
+    scrollToLatest()
   } catch (error) {
      console.error('提交创作内容失败', error)
     if (pageActive && !newMessage) composer.value?.restoreInput(data)
@@ -1176,6 +1220,30 @@ async function handleDeleteTurn(turnId:string){
         : '删除创作内容失败',
     )
   }
+}
+
+async function removeConversation(id: string) {
+  if (isPageBusy.value) return window.alert('请等待当前请求完成')
+  const history = creationHistoryStore
+  const item = history.conversations.find(row => row.id === id)
+  if (!item || !window.confirm(`删除创作记录「${item.title}」及全部对话内容？\n已保存到资产库的视频会保留。此操作无法撤销。`)) return
+  deletingId.value = id
+  try {
+    await deleteConversation(id)
+    history.conversations = history.conversations.filter(row => row.id !== id)
+    videoTasks.forgetConversation(id)
+    if (history.activeConversationId === id) {
+      history.startNewConversation()
+      userMessages.value = []
+      summarizeTaskIds.clear()
+    }
+  } catch (error) {
+    if (pageActive) window.alert(error instanceof Error ? error.message : '删除创作记录失败')
+    return
+  } finally {
+    deletingId.value = null
+  }
+  if (pageActive && route.query.conversationId === id) void router.replace({ name: 'create' })
 }
 
 function startNewChat(){
@@ -1299,7 +1367,9 @@ watch(() => route.query.conversationId, id => {
 watch([() => route.query.turnId, userMessages], async ([id]) => {
   if (typeof id !== 'string') return
   await nextTick()
-  document.getElementById('turn-' + id)?.scrollIntoView({ block: 'center' })
+  if (!conversationList.value?.locate(id, 'center')) {
+    document.getElementById('turn-' + id)?.scrollIntoView({ block: 'center' })
+  }
 })
 
 </script>

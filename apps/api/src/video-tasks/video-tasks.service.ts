@@ -4,9 +4,12 @@ import { PrismaService } from '../prisma/prisma.service.js'
 import { AssetsService } from '../assets/assets.service.js'
 import type { GenerationTask } from '../generated/prisma/client.js'
 import { VideoSubmissionError } from './video-submission-error.js'
+import { readToolRecord } from '../conversations/agent-tools.js'
+import { videoSettings, type VideoSettings } from './video-settings.js'
 
 type VideoRatio = '16:9' | '9:16' | '1:1'
 export type CreateVideoTaskInput={
+    settings?: VideoSettings
     turnId?: string
     prompt:string
     ratio:VideoRatio
@@ -45,6 +48,7 @@ export class VideoTasksService{
     private readonly assetsService: AssetsService,){}
     
     async create(input:CreateVideoTaskInput, options?: { agentExecution: boolean }){
+        const settings = videoSettings(input.settings)
         let firstFrameAssetId: string | null = null
         if(!input.prompt?.trim()){
             throw new BadRequestException('视频描述不能为空')
@@ -97,12 +101,12 @@ export class VideoTasksService{
         const provider=this.configService.get<string>('VIDEO_PROVIDER')||'mock'
 
         if(provider==='mock'){
-            return this.createMockTask(input)
+            return this.createMockTask(input, settings)
         }
         if(provider==='ark'){
             const imageDataUrl = firstFrameAssetId
                 ? await this.assetsService.readImageDataUrl(firstFrameAssetId) : null
-            return this.createArkTask(input, imageDataUrl)
+            return this.createArkTask(input, imageDataUrl, settings)
         }
         throw new InternalServerErrorException(
         'VIDEO_PROVIDER 只能是 mock 或 ark',
@@ -120,13 +124,18 @@ export class VideoTasksService{
     async getRunTask(turnId: string) {
         const turn = await this.prisma.creationTurn.findUnique({ where: { id: turnId }, select: {
             run: { select: { status: true, updatedAt: true } },
-            generationTasks: { where: { kind: 'video' }, orderBy: { createdAt: 'desc' }, take: 1, select: { id: true } },
+            agentDecision: true,
+            generationTasks: { where: { kind: 'video' }, orderBy: { createdAt: 'desc' }, take: 1,
+                select: { id: true, status: true, duration: true, videoUrl: true, errorMessage: true, asset: { select: { id: true } } } },
         } })
         if (!turn) throw new NotFoundException('创作轮次不存在')
         const task = turn.generationTasks[0]
-        return { task: task ? await this.get(task.id) : null,
-            run: turn.run ? { status: turn.run.status, updatedAt: turn.run.updatedAt.toISOString() } : null,
-            active: !!turn.run && ['queued', 'running', 'waiting_video'].includes(turn.run.status) }
+        // 自主创作由 CreationRunsService 轮询厂商；订阅只读取已同步的进度。
+        const summaryState = readToolRecord(turn.agentDecision)?.terminalFeedback?.state
+        return { task: task ? { taskId: task.id, status: task.status, duration: task.duration,
+                videoUrl: task.videoUrl, errorMessage: task.errorMessage, assetId: task.asset?.id ?? null } : null,
+            run: turn.run ? { status: turn.run.status, updatedAt: turn.run.updatedAt.toISOString(), summaryState } : null,
+            active: summaryState === 'processing' || (!!turn.run && ['queued', 'running', 'waiting_video'].includes(turn.run.status)) }
     }
     private async readTask(taskId: string) {
         if (!taskId) {
@@ -195,15 +204,14 @@ export class VideoTasksService{
         // queued/running还需要从方舟同步真实进度。
         return this.getArkTask(task.id, task.providerTaskId)
     }
-    private async createMockTask(input: CreateVideoTaskInput) {
+    private async createMockTask(input: CreateVideoTaskInput, settings: VideoSettings) {
         const task = await this.prisma.generationTask.create({
             data: {
             prompt: input.prompt.trim(),
             provider: 'mock',
             kind: 'video',
             ratio: input.ratio,
-            duration: 4,
-            resolution: '480p',
+            ...settings,
             turnId: input.turnId || null,
             },
         })
@@ -213,7 +221,7 @@ export class VideoTasksService{
             status: task.status,
         }
     }
-    private async createArkTask(input:CreateVideoTaskInput, imageDataUrl: string | null){
+    private async createArkTask(input:CreateVideoTaskInput, imageDataUrl: string | null, settings: VideoSettings){
         const apiKey = this.configService.get<string>('ARK_API_KEY')
         const baseUrl = this.configService.get<string>('ARK_BASE_URL')
         const model = this.configService.get<string>('ARK_VIDEO_MODEL')
@@ -245,9 +253,8 @@ export class VideoTasksService{
                                 role: 'first_frame',
                             }] : []),
                         ],
-                        resolution:'480p',
+                        ...settings,
                         ratio: input.ratio,
-                        duration: 4,
                         generate_audio: false,
                         watermark: false,
                     }),
@@ -293,8 +300,7 @@ export class VideoTasksService{
                 provider: 'ark',
                 kind: 'video',
                 ratio: input.ratio,
-                duration: 4,
-                resolution: '480p',
+                ...settings,
                 seed: -1,
                 turnId: input.turnId || null,
             },

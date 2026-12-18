@@ -1026,6 +1026,24 @@ describe('明确决策与执行权限', () => {
   });
 });
 
+it('整条创作记录只允许删除普通对话，拦截运行中的任务并保留视频资产', async () => {
+  const tx = {
+    conversation: { findFirst: vi.fn().mockResolvedValue({ id: 'c' }), delete: vi.fn() },
+    creationTurn: { findFirst: vi.fn().mockResolvedValueOnce({ id: 'busy' }) },
+    generationTask: { deleteMany: vi.fn() },
+  };
+  const db = { $transaction: (work: (db: typeof tx) => Promise<void>) => work(tx) };
+  const local = new ConversationsService(db as unknown as PrismaService, {} as VideoTasksService,
+    {} as ConfigService, {} as CreationRunsService, {} as VideoUnderstandingService);
+  await expect(local.deleteConversation('c')).rejects.toThrow('正在执行');
+  expect(tx.conversation.delete).not.toHaveBeenCalled();
+  expect(tx.generationTask.deleteMany).not.toHaveBeenCalled();
+  await local.deleteConversation('c');
+  expect(tx.conversation.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 'c', editorProjectId: null } }));
+  expect(tx.generationTask.deleteMany).toHaveBeenCalledWith({ where: { turn: { conversationId: 'c' }, asset: null } });
+  expect(tx.conversation.delete).toHaveBeenCalledWith({ where: { id: 'c' } });
+});
+
 it('删除轮次时同事务清除摘要并推进版本，不改变对话排序时间', async () => {
   const db = {
     creationTurn: { findFirst: vi.fn().mockResolvedValue({ id: 'old', run: null, referenceImage: null, generationTasks: [] }), delete: vi.fn().mockResolvedValue({ id: 'old' }) },

@@ -1,5 +1,6 @@
 import {
   BadGatewayException,
+  ConflictException,
   Injectable,
   NotFoundException,
   BadRequestException,
@@ -182,6 +183,36 @@ export class AssetsService {
       await unlink(path).catch(() => undefined);
       throw error;
     }
+  }
+
+  async removeVideo(id: string) {
+    const key = await this.prisma.$transaction(async tx => {
+      const asset = await tx.asset.findUnique({ where: { id }, include: { generationTask: true } });
+      if (!asset || asset.type !== 'video') throw new NotFoundException('视频不存在');
+      if (!/^videos\/[\w-]+\.(mp4|webm)$/.test(asset.storageKey)) throw new BadRequestException('视频存储路径异常');
+      const project = await tx.editorProject.findFirst({
+        where: { OR: [
+          { snapshot: { path: '$.assetId', equals: id } },
+          { snapshot: { path: '$.assets', array_contains: [{ id }] } },
+          { snapshot: { path: '$.clips', array_contains: [{ assetId: id }] } },
+        ] }, select: { name: true },
+      });
+      if (project) throw new ConflictException(`「${project.name}」仍在使用该视频，请先从项目移除并保存`);
+      if (asset.generationTask?.turnId) throw new ConflictException('该视频仍关联创作记录，请先处理对应的对话轮次或编辑项目');
+      await tx.asset.delete({ where: { id } });
+      if (asset.generationTaskId) await tx.generationTask.delete({ where: { id: asset.generationTaskId } });
+      return asset.storageKey;
+    }, { isolationLevel: 'Serializable' });
+    // 数据库提交后再清理文件，事务回滚不会导致原素材丢失。
+    try {
+      await unlink(join(process.cwd(), 'storage', key));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error('视频文件清理失败', key, error);
+        return { id, warning: '资产记录已删除，服务器文件清理失败' };
+      }
+    }
+    return { id };
   }
 
   async findAll() {

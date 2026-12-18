@@ -124,5 +124,8 @@ export async function saveEditorProject(input: ProjectInput, existing?: { id: st
   }))
 }
 export async function getEditorProjectList() {
-  return z.array(z.object({ id, name: z.string(), updatedAt: z.string() })).parse(await request(''))
+  return z.array(z.object({ id, name: z.string(), version: z.number().int().positive(), updatedAt: z.string() })).parse(await request(''))
+}
+export async function deleteEditorProject(id: string, version: number) {
+  await request(`/${encodeURIComponent(id)}?version=${version}`, { method: 'DELETE' })
 }

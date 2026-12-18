@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { VideoTasksService } from '../video-tasks/video-tasks.service.js';
+import { videoSettings } from '../video-tasks/video-settings.js';
 import type { parseEditorCall } from './editor-agent-tools.js';
 
 type GenerationProposal = Extract<ReturnType<typeof parseEditorCall>, { kind: 'generate_video' }>;
@@ -60,16 +61,18 @@ export class EditorGenerationsService {
       firstFrameAssetId: turn.firstFrameAssetId,
       task: turn.generationTasks[0] ? {
         id: turn.generationTasks[0].id, status: turn.generationTasks[0].status,
-        assetId: turn.generationTasks[0].asset?.id ?? null, duration: turn.generationTasks[0].duration,
+        assetId: turn.generationTasks[0].asset?.id ?? null, duration: turn.generationTasks[0].duration, resolution: turn.generationTasks[0].resolution,
         error: turn.generationTasks[0].errorMessage,
       } : null,
     }));
   }
 
   async submit(projectId: string, turnId: string, body: unknown) {
-    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1 ||
-      (body as { consent?: unknown }).consent !== 'single_video_4s')
-      throw new BadRequestException('请明确确认本次4秒视频生成');
+    if (!body || typeof body !== 'object' || !('consent' in body) ||
+      Object.keys(body).some(key => key !== 'consent' && key !== 'settings') ||
+      body.consent !== ('settings' in body ? 'single_video_selected' : 'single_video_4s'))
+      throw new BadRequestException('请明确确认本次视频生成');
+    const settings = 'settings' in body ? videoSettings(body.settings) : undefined;
     const turn = await this.prisma.creationTurn.findFirst({
       where: { id: turnId, conversation: { editorProjectId: projectId } },
     });
@@ -80,7 +83,8 @@ export class EditorGenerationsService {
     });
     if (claimed.count === 1) {
       try {
-        await this.videos.create({ turnId, prompt: turn.generationPrompt, ratio: turn.ratio as GenerationProposal['ratio'] }, { agentExecution: true });
+        await this.videos.create({ turnId, prompt: turn.generationPrompt, ratio: turn.ratio as GenerationProposal['ratio'],
+          ...(settings ? { settings } : {}) }, { agentExecution: true });
       } catch {
         await this.prisma.creationTurn.update({ where: { id: turnId }, data: {
           executionError: '生成提交失败或结果待确认，不会自动再次提交；原工程未改变。',

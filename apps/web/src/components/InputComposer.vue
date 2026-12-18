@@ -2,7 +2,9 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus'
 import type { CreationDraft } from '@/stores/creationDraft'
-import type { VideoRatio } from '@/shared/api/videoTasks'
+import type { VideoRatio, VideoSettings } from '@/shared/api/videoTasks'
+import VideoSettingsPicker from './VideoSettingsPicker.vue'
+const settings = ref<VideoSettings>({ duration: 4, resolution: '480p' })
 // 只加载输入框实际使用的组件样式，不在应用入口引入整套主题。
 import 'element-plus/es/components/dropdown/style/css'
 import 'element-plus/es/components/dropdown-menu/style/css'
@@ -92,6 +94,7 @@ function restoreInput(data: CreationDraft) {
     prompt.value = data.prompt
     creationMode.value = data.mode
     videoRatio.value = data.ratio
+    if (data.settings) settings.value = data.settings
     removeImage()
     if (data.image) {
         selectedImage.value = data.image
@@ -149,15 +152,17 @@ const emit=defineEmits<{
 
 function submitCreation(){
     if(!canSubmit.value) return  //当false时不能提交
+    const custom = settings.value.duration !== 4 || settings.value.resolution !== '480p'
 
     emit('submit',{
         prompt:prompt.value.trim(),
         mode:creationMode.value,
         image:isImageReply.value ? null : selectedImage.value,
         ratio:videoRatio.value,
+        ...(!isImageReply.value && custom ? { settings: { ...settings.value } } : {}),
         ...(isImageReply.value ? { imageReply: true as const,
             replyImageTurnId: props.imageReplyOptions!.length === 1 ? props.imageReplyOptions![0]!.turnId : imageReplyTarget.value || undefined }
-            : creationMode.value === 'agent' ? { autonomyConsent: 'one_image_one_video_4s' as const } : {}),
+            : creationMode.value === 'agent' ? { autonomyConsent: custom ? 'one_image_one_video_selected' as const : 'one_image_one_video_4s' as const } : {}),
     })
     prompt.value=''
     removeImage()
@@ -242,7 +247,8 @@ onBeforeUnmount(removeImage)
       }}
     </p>
     <p v-if="imageError && !isImageReply" class="image-error">{{ imageError }}</p>
-    <p v-if="creationMode === 'agent' && !isImageReply" class="image-hint">发送后按需执行，最多1张图和1个4秒视频，可能消耗额度；只要方案请说明。</p>
+    <p v-if="creationMode === 'agent' && !isImageReply" class="image-hint">发送后按需执行，最多1张图和1个{{ settings.duration }}秒视频（{{ settings.resolution }}），可能消耗额度；只要方案请说明。</p>
+    <p v-if="!isImageReply && (settings.duration > 4 || settings.resolution === '720p')" class="image-hint">增加时长或提高分辨率可能消耗更多额度。</p>
 
     <div class="composer-toolbar">
       <div class="creation-settings">
@@ -283,9 +289,8 @@ onBeforeUnmount(removeImage)
           <option value="9:16">9:16</option>
           <option value="1:1">1:1</option>
         </select>
-        <span v-if="creationMode === 'agent'" class="setting-chip"
-          >{{ isImageReply ? '继续原任务' : '按需规划与生成' }}</span
-        >
+        <VideoSettingsPicker v-if="!isImageReply" v-model="settings" />
+        <span v-else class="setting-chip">继续原任务</span>
       </div>
 
       <div class="composer-actions">
@@ -554,6 +559,7 @@ onBeforeUnmount(removeImage)
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+.creation-settings, .composer-toolbar { flex-wrap: wrap; }
 .ratio-select {
   height: 36px;
   padding: 0 10px;

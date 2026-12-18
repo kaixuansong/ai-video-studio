@@ -28,6 +28,30 @@ beforeEach(() => {
   create.mockResolvedValue({ id: 'upload-a' });
 });
 
+describe('资产库删除', () => {
+  const remove = vi.fn();
+  const project = vi.fn();
+  const tx = { asset: { findUnique, delete: remove }, editorProject: { findFirst: project } };
+  const library = new AssetsService({ $transaction: (work: (db: typeof tx) => unknown) => work(tx) } as unknown as PrismaService);
+  const video = { type: 'video', storageKey: 'videos/upload-a.mp4' };
+  it('拦截项目引用、创作记录和非法路径', async () => {
+    findUnique.mockResolvedValueOnce(video).mockResolvedValueOnce({ ...video, generationTask: { turnId: 't' } })
+      .mockResolvedValueOnce({ ...video, storageKey: 'videos/../x.mp4' });
+    project.mockResolvedValueOnce({ name: '剪辑A' });
+    await expect(library.removeVideo('a')).rejects.toThrow('剪辑A');
+    await expect(library.removeVideo('b')).rejects.toThrow('创作记录');
+    await expect(library.removeVideo('c')).rejects.toThrow('路径');
+    expect(remove).not.toHaveBeenCalled();
+    expect(unlink).not.toHaveBeenCalled();
+  });
+  it('只清理选中且无引用的视频', async () => {
+    findUnique.mockResolvedValueOnce(video);
+    await expect(library.removeVideo('a')).resolves.toEqual({ id: 'a' });
+    expect(remove).toHaveBeenCalledExactlyOnceWith({ where: { id: 'a' } });
+    expect(unlink).toHaveBeenCalledOnce();
+  });
+});
+
 describe('首帧图片资产', () => {
   it.each([
     ['png', Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])],

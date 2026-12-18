@@ -1,9 +1,23 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import AppSidebar from '@/components/AppSidebar.vue'
-import { getAssetFileUrl, getAssetList, type AssetSummary } from '@/shared/api/assets'
+import { deleteVideoAsset, getAssetFileUrl, getAssetList, type AssetSummary } from '@/shared/api/assets'
 
 const assets = ref<AssetSummary[]>([])
+const deleting = ref('')
+async function removeVideo(asset: AssetSummary) {
+  if (deleting.value || !window.confirm(`永久删除「${asset.name}」及其视频文件？此操作无法撤销。`)) return
+  deleting.value = asset.id
+  try {
+    const warning = await deleteVideoAsset(asset.id)
+    assets.value = assets.value.filter(item => item.id !== asset.id)
+    if (warning) window.alert(warning)
+  } catch (error) {
+    window.alert(error instanceof Error ? error.message : '视频删除失败')
+  } finally {
+    deleting.value = ''
+  }
+}
 const errorMessage = ref('')
 const isLoading = ref(true)
 const mediaInfo = ref<Record<string, { width: number; height: number; duration: number }>>({})
@@ -84,6 +98,8 @@ onMounted(() => {
             ></video>
           </div>
           <div class="asset-info">
+            <button type="button" class="delete-video" :aria-label="`删除视频：${asset.name}`"
+              :disabled="!!deleting" @click="removeVideo(asset)">{{ deleting === asset.id ? '删除中…' : '删除' }}</button>
             <div class="asset-name" :title="asset.name">{{ asset.name }}</div>
             <div class="asset-meta">{{ describeVideo(asset) }}</div>
           </div>
@@ -94,6 +110,9 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.delete-video { float: right; padding: 4px 8px; color: #b53646; font-size: 12px; background: transparent; border: 0; border-radius: 5px; cursor: pointer; }
+.delete-video:hover { background: #fff0f1; }
+.delete-video:disabled { opacity: .5; cursor: wait; }
 .assets-layout {
   display: flex;
   min-height: 100vh;

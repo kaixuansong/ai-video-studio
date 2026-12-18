@@ -88,6 +88,18 @@ it('默认首页布局不变，紧凑版仍明确展示生成时长/比例/额�
   expect(wrapper.get('.reference-button').attributes('title')).toContain('参考图片可选')
 })
 
+it('时长和分辨率随本轮提交，之后改选不会改变已提交的参数', async () => {
+  wrapper = mount(InputComposer)
+  await wrapper.get('[aria-label="视频时长"]').setValue('10')
+  await wrapper.get('[aria-label="视频分辨率"]').setValue('720p')
+  await wrapper.get('textarea').setValue('小猫在客厅玩球')
+  await wrapper.get('textarea').trigger('keydown', { key: 'Enter' })
+  await wrapper.get('[aria-label="视频时长"]').setValue('4')
+  expect(wrapper.emitted('submit')![0]![0]).toMatchObject({
+    settings: { duration: 10, resolution: '720p' }, autonomyConsent: 'one_image_one_video_selected',
+  })
+})
+
 it('紧凑版仍走原提交入口，禁用时不能发送', async () => {
   wrapper = mount(InputComposer, { props: { compact: true, disabled: true } })
   await wrapper.get('textarea').setValue('小猫在客厅玩球')

@@ -24,8 +24,8 @@ export const creationRunSchema = z.object({
   turnId: z.string().min(1),
   sourceVideoContext: sourceVideoContextSchema.nullable().optional(),
   status: z.enum(['queued', 'running', 'awaiting_image_approval', 'waiting_video', 'needs_input', 'completed', 'failed', 'stopped', 'unconfirmed']),
-  // 旧历史仍可能保存5秒预算；新创作固定4秒，不重写历史。
-  policy: z.object({ maxImages: z.literal(1), maxVideos: z.literal(1), maxDecisions: z.literal(4), duration: z.union([z.literal(4), z.literal(5)]) }),
+  policy: z.object({ maxImages: z.literal(1), maxVideos: z.literal(1), maxDecisions: z.literal(4),
+    duration: z.number().int().min(4).max(15), resolution: z.enum(['480p', '720p']).optional() }),
   decisionCount: z.number().int().min(0).max(4), stopRequested: z.boolean(), message: z.string().nullable(),
   createdAt: z.string(), updatedAt: z.string(),
   steps: z.array(z.object({ id: z.string(), action: z.enum(['prepare_image', 'generate_video']), text: z.string(),

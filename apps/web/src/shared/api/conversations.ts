@@ -85,7 +85,8 @@ export type ConversationDetail = {
 }
 // 创建对话、追加轮次时提交的数据
 export type SaveConversationInput = {
-  autonomyConsent?: 'one_image_one_video_4s'
+  autonomyConsent?: 'one_image_one_video_4s' | 'one_image_one_video_selected'
+  settings?: import('./videoTasks').VideoSettings
   prompt: string
   firstFrameAssetId?: string | null
   sourceTaskId?: string // 只允许引用当前已有对话的成功视频。
@@ -220,6 +221,14 @@ export async function getConversationDetail(
     imageObservation: turn.imageObservation == null ? null : imageObservationSchema.parse(turn.imageObservation),
   })) }
 }
+export async function deleteConversation(id: string): Promise<void> {
+  const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  if (!response.ok) {
+    const error = await response.json().catch(() => null)
+    throw new Error(typeof error?.message === 'string' ? error.message : '删除创作记录失败，请稍后重试')
+  }
+}
+
 export async function deleteConversationTurn(conversationId:string,turnId:string):Promise<void>{
   // 这里返回 Promise<void>，是因为后端成功后返回的是 204 No Content，没有 JSON 数据需要解析。
   const response=await fetch(

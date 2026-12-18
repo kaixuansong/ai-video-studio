@@ -19,6 +19,13 @@ beforeEach(() => {
 })
 afterEach(() => { wrapper.unmount(); disposePinia(getActivePinia()!) })
 
+it('点击垃圾桶只请求删除对应对话，不切换对话', async () => {
+  wrapper = mount(CreationHistoryPanel)
+  await wrapper.get('[aria-label="删除创作记录：对话B"]').trigger('click')
+  expect(wrapper.emitted('delete-chat')).toEqual([['b']])
+  expect(wrapper.emitted('select-chat')).toBeUndefined()
+})
+
 it('按所属对话显示视频成功和失败提醒，标记不在标题滚动区域内', async () => {
   vi.mocked(getVideoTask).mockImplementation(async id => ({ taskId: id, status: id === 'a' ? 'succeeded' : 'failed',
     duration: 5, videoUrl: '/video.mp4', assetId: null, errorMessage: null }))

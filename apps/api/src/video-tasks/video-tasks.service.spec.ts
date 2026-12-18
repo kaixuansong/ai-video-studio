@@ -49,7 +49,27 @@ it('全局通知读取已保存的创作状态和版本，不需要视频任务�
   expect(create).not.toHaveBeenCalled();
 });
 
+it('观察创作轮次只读取已同步的视频进度，不重复查询厂商', async () => {
+  findUnique.mockResolvedValue({ run: { status: 'waiting_video', updatedAt: new Date() },
+    generationTasks: [{ id: 'video-1', status: 'running', duration: 5, videoUrl: null, asset: null, errorMessage: null }] });
+  const snapshot = await service.getRunTask('turn-1');
+  expect(snapshot.active).toBe(true);
+  expect(snapshot.task).toMatchObject({ taskId: 'video-1', status: 'running' });
+  expect(findUnique).toHaveBeenCalledOnce();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
 describe('Agent生成描述绑定', () => {
+  it('按选定时长和分辨率请求厂商并保存任务', async () => {
+    const settings = { duration: 15, resolution: '720p' } as const;
+    await service.create({ prompt: '猫在玩球', ratio: '16:9', settings });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toMatchObject(settings);
+    expect(create).toHaveBeenCalledWith({ data: expect.objectContaining(settings) });
+  });
+  it.each([3, 5.1, 16])('非法时长 %s 不请求厂商', async duration => {
+    await expect(service.create({ prompt: '猫', ratio: '1:1', settings: { duration, resolution: '480p' } })).rejects.toThrow('时长');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
   it('AI参考图方案确认后使用本轮产物，不用原始输入图片或正文猜地址', async () => {
     findUnique.mockResolvedValue({ id: 'turn-1', mode: 'agent', ratio: '16:9', generationPrompt: '猫在玩球', firstFrameAssetId: null,
       referenceImage: { status: 'succeeded', assetId: 'ai-image' } });

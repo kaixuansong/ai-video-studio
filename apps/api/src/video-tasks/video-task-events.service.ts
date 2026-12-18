@@ -1,4 +1,5 @@
 import { Injectable, type OnModuleDestroy } from '@nestjs/common';
+import { isDeepStrictEqual } from 'node:util';
 import { VideoTasksService } from './video-tasks.service.js';
 
 type TaskSnapshot = Awaited<ReturnType<VideoTasksService['get']>>;
@@ -7,6 +8,11 @@ type TaskEvent = { type: 'task'; task: TaskSnapshot }
   | { type: 'query_error'; taskId: string; message: string };
 type Listener = (event: TaskEvent) => void;
 type Watcher = { listeners: Set<Listener>; timer?: ReturnType<typeof setTimeout>; event?: TaskEvent };
+
+// 更新时间只用于客户端判断新旧，单独变化时不重复推送。
+function progress(event: TaskEvent) {
+  return event.type === 'run' ? { ...event, run: event.run?.status, summary: event.run?.summaryState } : event;
+}
 
 // 一个任务只保留一条查询循环；多个页面共用结果，不启动任何生成。
 @Injectable()
@@ -43,8 +49,8 @@ export class VideoTaskEventsService implements OnModuleDestroy {
 
   private async refresh(id: string, watcher: Watcher) {
     let active = true;
+    let event: TaskEvent;
     try {
-      let event: TaskEvent;
       if (id.startsWith('turn:')) {
         const result = await this.videos.getRunTask(id.slice(5));
         event = { type: 'run', turnId: id.slice(5), ...result };
@@ -55,13 +61,13 @@ export class VideoTaskEventsService implements OnModuleDestroy {
         event = { type: 'task', task };
         active = task.status === 'queued' || task.status === 'running';
       }
-      if (this.watchers.get(id) !== watcher) return;
-      watcher.event = event;
-      for (const send of watcher.listeners) send(event);
     } catch {
-      if (this.watchers.get(id) !== watcher) return;
-      for (const send of watcher.listeners) send({ type: 'query_error', taskId: id, message: '任务进度暂不可用，正在重新查询。' });
+      event = { type: 'query_error', taskId: id, message: '任务进度暂不可用，正在重新查询。' };
     }
+    if (this.watchers.get(id) !== watcher) return;
+    const changed = !watcher.event || !isDeepStrictEqual(progress(watcher.event), progress(event));
+    watcher.event = event;
+    if (changed) for (const send of watcher.listeners) send(event);
     // 浏览器断开只释放观察；已提交的远端生成及自主创作不受影响。
     if (active && this.watchers.get(id) === watcher) {
       watcher.timer = setTimeout(() => { void this.refresh(id, watcher); }, 3000);

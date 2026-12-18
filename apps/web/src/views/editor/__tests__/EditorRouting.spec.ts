@@ -3,9 +3,11 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { createPinia, setActivePinia } from 'pinia'
 import EditorPage from '../EditorPage.vue'
+import { readAssetMetadata } from '../assetMetadata'
 import { getVideoTask } from '@/shared/api/videoTasks'
 import { getEditorProject, getEditorProjectList, saveEditorProject } from '@/shared/api/editorProjects'
 vi.mock('@/shared/api/videoTasks', () => ({ getVideoTask: vi.fn<typeof getVideoTask>() }))
+vi.mock('../assetMetadata', () => ({ readAssetMetadata: vi.fn() }))
 vi.mock('@/shared/api/editorProjects', async original => ({
   ...await original<typeof import('@/shared/api/editorProjects')>(),
   getEditorProject: vi.fn<typeof getEditorProject>(), getEditorProjectList: vi.fn<typeof getEditorProjectList>(), saveEditorProject: vi.fn<typeof saveEditorProject>(),
@@ -14,12 +16,12 @@ let page: VueWrapper | undefined
 beforeEach(() => {
   setActivePinia(createPinia())
   vi.resetAllMocks()
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   vi.mocked(getEditorProjectList).mockResolvedValue([])
   vi.mocked(getVideoTask).mockResolvedValue({ taskId: 'task-a', assetId: 'asset-a', status: 'succeeded', duration: 5, videoUrl: null, errorMessage: null })
-  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
-  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+  vi.mocked(readAssetMetadata).mockResolvedValue({ duration: 5, width: 1280, height: 720 })
 })
-afterEach(() => { page?.unmount(); page = undefined; vi.restoreAllMocks() })
+afterEach(() => { page?.unmount(); page = undefined; vi.restoreAllMocks(); vi.unstubAllGlobals() })
 async function open(path: string) {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/editor', component: EditorPage },
@@ -27,7 +29,14 @@ async function open(path: string) {
     { path: '/projects/:projectId/editor', name: 'project-editor', component: EditorPage },
   ] })
   await router.push(path)
-  page = mount(RouterView, { global: { plugins: [router] } })
+  page = mount(RouterView, { global: { plugins: [router], stubs: {
+    AssetThumbnail: true, TimelineThumbnails: true,
+    LazyProjectPreview: {
+      template: '<div />',
+      methods: { pause() {} },
+      mounted() { this.$emit('status', { ready: true, playing: false, seeking: false, preparing: false }) },
+    },
+  } } })
   await flushPromises()
   return router
 }
@@ -63,10 +72,8 @@ describe('真实路由下的新建与保存地址切换', () => {
   })
   it('首次保存切换路由记录时不阻断自己，也不丢保存期间的新编辑', async () => {
     const router = await open('/editor/task-a')
-    // 素材卡片也有独立 video；元数据事件必须发给正式播放器。
-    const video = page!.get('.preview-video')
-    Object.defineProperty(video.element, 'duration', { value: 5 })
-    await video.trigger('loadedmetadata')
+    expect(readAssetMetadata).toHaveBeenCalledWith('asset-a', expect.any(AbortSignal))
+    expect(page!.findAll('.video-clip')).toHaveLength(1)
     let finish!: (value: Awaited<ReturnType<typeof saveEditorProject>>) => void
     vi.mocked(saveEditorProject).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     await page!.findAll('button').find(b => b.text() === '保存项目')!.trigger('click')

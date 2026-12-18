@@ -19,6 +19,7 @@ import {
 import { useClipReorder } from './useClipReorder'
 import EditorIcon from './EditorIcon.vue'
 import EditorMediaPanel from './EditorMediaPanel.vue'
+import { deleteEditorProject } from '@/shared/api/editorProjects'
 import EditorAgentPanel from './EditorAgentPanel.vue'
 import AssetPicker from './AssetPicker.vue'
 import EditorGenerations from './EditorGenerations.vue'
@@ -109,13 +110,15 @@ const agentPanel = ref<InstanceType<typeof EditorAgentPanel> | null>(null) // �
 // 只有明确的首次导入才允许元数据创建完整片段；空数组本身不是初始化指令。
 const initialAssetId = ref('')
 const projectError = ref('') // 保存或工程操作错误，与媒体播放错误分开。
-const projectList = ref<{ id: string; name: string }[]>([]) // “继续编辑”项目导航，不属于当前工程内容。
+type ProjectLink = Pick<EditorProject, 'id' | 'name' | 'version'>
+const projectList = ref<ProjectLink[]>([])
+const deletingProject = ref(false)
 const projectListError = ref('') // 导航列表读取失败，不阻塞当前工程编辑。
 // 剪辑记录是项目导航，不属于当前视频的空态；保存成功后当前项目也立即出现在这里。
 const availableProjects = computed(() => {
   const current = savedProject.value
   return current
-    ? [{ id: current.id, name: current.name }, ...projectList.value.filter(p => p.id !== current.id)]
+    ? [{ id: current.id, name: current.name, version: current.version }, ...projectList.value.filter(p => p.id !== current.id)]
     : projectList.value
 })
 const newDraftNumber = ref(0) // 同一路由中新建草稿时触发重新初始化。
@@ -445,6 +448,27 @@ function previewAsset(asset: ProjectAsset) {
   assetPreview.value = { asset, playhead: assetPreview.value?.playhead ?? playheadPercent.value }
 }
 
+function removeProjectAsset(id: string) {
+  if (!mediaPanelControls.value.removeAsset) return
+  const state = editorState.value
+  const asset = state.assets.find(item => item.id === id)
+  if (!asset) return
+  const count = state.clips.filter(clip => clip.assetId === id).length
+  if (count && !window.confirm(
+    `从当前项目移除「${asset.name}」？\n时间线上使用它的 ${count} 个视频片段也会移除，后续视频会前移。字幕和音乐位置不变，资产库原文件保留。`,
+  )) return
+
+  const next = copyEditorState(state)
+  next.assets = next.assets.filter(item => item.id !== id)
+  next.clips = next.clips.filter(clip => clip.assetId !== id)
+  if (selectedClip.value?.assetId === id) {
+    const following = state.clips.slice(selectedClipIndex.value + 1).find(clip => clip.assetId !== id)
+    next.selectedClipId = following?.id ?? next.clips[next.clips.length - 1]?.id ?? null
+  }
+  editorAgent.reset()
+  commitEditorChange(next)
+}
+
 async function addAssetClip(id: string) {
   // 加片段是编辑数据，不要求当前播放器有内容；删空后仍可从素材列表重新入轨。
   if (isLoading.value || isTimelineInteracting.value || editorState.value.clips.length >= 200 ||
@@ -518,6 +542,28 @@ async function loadSelectedAsset(id: string, preserveAgent = false) {
       videoError.value = error instanceof Error ? error.message : '读取素材失败'
       assetLoadState.value[id] = 'error'
     }
+  }
+}
+
+async function removeProject(id: string) {
+  const target = availableProjects.value.find(p => p.id === id)
+  if (!target || deletingProject.value || isLoading.value || isSaving.value || isTimelineInteracting.value) return
+  if (savedProject.value?.id === id && isDirty.value) {
+    window.alert('当前项目有未保存的修改，请先保存再删除。')
+    return
+  }
+  if (!window.confirm(`永久删除项目「${target.name}」及其编辑器创作记录？\n资产库中的视频会保留。此操作无法撤销。`)) return
+  deletingProject.value = true
+  const session = loadNumber
+  try {
+    await deleteEditorProject(id, target.version)
+    if (session !== loadNumber) return
+    projectList.value = projectList.value.filter(p => p.id !== id)
+    if (savedProject.value?.id === id) await router.replace('/editor')
+  } catch (error) {
+    window.alert(error instanceof Error ? error.message : '项目删除失败，请刷新重试')
+  } finally {
+    deletingProject.value = false
   }
 }
 
@@ -676,7 +722,7 @@ const displayedAudioClips = computed(() => editorState.value.audioClips.map(a =>
 const displayedAudio = computed(() => displayedAudioClips.value.find(a => a.id === selectedAudioId.value) ?? null)
 
 // 准备和播放锁定内容，失败不锁编辑：用户仍可修正/删除素材并保存工程。
-const isEditingBusy = computed(() => !!exportSnapshot.value || assetPickerOpen.value || !!trimDrag.value ||
+const isEditingBusy = computed(() => deletingProject.value || !!exportSnapshot.value || assetPickerOpen.value || !!trimDrag.value ||
   clipReorder.isPending || subtitleDrag.isPending || !!subtitlePositionDraft.value || audioDrag.isPending || isUploading.value || isAddingAsset.value)
 const isContentBusy = computed(() => isEditingBusy.value || scrubTime.value !== null ||
   (canvasPreviewStatus.value.preparing && canvasPreview.value?.kind !== 'trim') || canvasPreviewStatus.value.playing)
@@ -1860,6 +1906,8 @@ const mediaPanelControls = computed(() => {
     chooseAsset: canImportVideo,
     previewAsset: available,
     addAsset: available && !initialAssetPending && editorState.value.clips.length < 200,
+    removeAsset: available && !initialAssetPending,
+    deleteProject: available && !isSaving.value,
     uploadAudio: available && !isSaving.value && isMediaReady.value && !editorState.value.audioClips.length,
     selectAudio: !isTimelineInteracting.value,
   }
@@ -1910,7 +1958,7 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             maxlength="80"
             placeholder="项目名称"
             title="项目名称"
-            :disabled="isLoading"
+            :disabled="isLoading || deletingProject"
         /></label>
         <span class="save-status" :class="{ 'is-dirty': isDirty }"><i></i>{{ saveStatus }}</span>
         <span v-if="autosavePaused" class="save-warning">自动保存已暂停，请手动重试</span>
@@ -1983,7 +2031,8 @@ function updateInspectorRange(event: Event, edge: 'start' | 'end') {
             :controls="mediaPanelControls" :silent-loading="canvasPreviewStatus.preparing"
             @upload-video="uploadVideo" @upload-audio="uploadAudio"
             @choose-asset="openAssetPicker" @preview-asset="previewAsset"
-            @add-asset="addAssetClip" @select-audio="selectAudio"
+            @add-asset="addAssetClip" @remove-asset="removeProjectAsset" @select-audio="selectAudio"
+            @delete-project="removeProject"
           />
           <EditorAgentPanel v-show="activePanel === 'agent'" ref="agentPanel"
             :agent="editorAgent" :can-ask-agent="canAskAgent" :interacting="isTimelineInteracting"
