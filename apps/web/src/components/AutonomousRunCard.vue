@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { CreationRun, RunTextDraft } from '@/shared/api/creationRuns'
 import { getAssetFileUrl } from '@/shared/api/assets'
 import type { ReferenceImage, AgentResultState } from '@/shared/api/conversations'
@@ -21,12 +21,24 @@ const labels: Record<CreationRun['status'], string> = {
   queued: '等待开始', running: '正在创作', awaiting_image_approval: '等待采用参考图', waiting_video: '视频生成中', needs_input: '等待补充',
   completed: '已完成', failed: '执行未完成', stopped: '已停止', unconfirmed: '结果待确认',
 }
+const canConfirmImage = computed(() =>
+  props.run.status === 'awaiting_image_approval' && props.image?.status === 'succeeded' && Boolean(props.image.assetId),
+)
+const canStop = computed(() =>
+  ['queued', 'running', 'waiting_video', 'awaiting_image_approval'].includes(props.run.status)
+  || props.resultSummaryState === 'processing',
+)
+const canRefresh = computed(() =>
+  ['queued', 'running', 'waiting_video', 'unconfirmed'].includes(props.run.status)
+  || props.resultSummaryState === 'processing'
+  || Boolean(props.streamError),
+)
+const hasActions = computed(() => canConfirmImage.value || canStop.value || canRefresh.value)
 </script>
 
 <template>
   <section class="autonomous-run-card">
     <header><strong>自主创作</strong><span>{{ labels[run.status] }}</span></header>
-    <p class="run-policy">已授权：至多1张图片＋1个{{ run.policy.duration }}秒视频 · {{ run.policy.resolution ?? '480p' }} · 决策/理解调用（含确认识别/核对/收尾）{{ run.decisionCount }}/4 · 不自动付费重试</p>
     <details v-if="run.sourceVideoContext" class="source-video-context">
       <summary>引用视频的观察依据</summary>
       <p v-if="!run.sourceVideoContext.source">来源当前不可用，没有自动换用其他视频。</p>
@@ -67,15 +79,15 @@ const labels: Record<CreationRun['status'], string> = {
     <p v-if="resultSummaryError" class="run-error">{{ resultSummaryError }}</p>
     <p v-if="error" class="run-error">{{ error }}</p>
     <p v-if="streamError" class="run-policy">{{ streamError }}</p>
-    <div class="run-actions">
-      <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
+    <div v-if="hasActions" class="run-actions">
+      <button v-if="canConfirmImage && image?.assetId"
         :disabled="busy || canModify === false || run.stopRequested" @click="$emit('confirmImage', image.assetId)">{{ busy ? '正在继续…' : `用这张参考图继续生成${run.policy.duration}秒视频` }}</button>
-      <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
+      <button v-if="canConfirmImage"
         class="modify-image-button" :disabled="busy || canModify === false || run.stopRequested" @click="$emit('modifyImage')">修改这张图</button>
-      <button v-if="run.status === 'awaiting_image_approval' && image?.status === 'succeeded' && image.assetId"
+      <button v-if="canConfirmImage"
         class="reply-image-button" :disabled="busy || canModify === false || run.stopRequested" @click="$emit('replyImage')">用文字回复</button>
-      <button v-if="['queued', 'running', 'waiting_video', 'awaiting_image_approval'].includes(run.status) || resultSummaryState === 'processing'" :disabled="busy || run.stopRequested" @click="$emit('stop')">{{ run.stopRequested ? '已请求停止' : '停止后续步骤' }}</button>
-      <button :disabled="busy" @click="$emit('refresh')">刷新进度（不重新生成）</button>
+      <button v-if="canStop" :disabled="busy || run.stopRequested" @click="$emit('stop')">{{ run.stopRequested ? '已请求停止' : '停止后续步骤' }}</button>
+      <button v-if="canRefresh" :disabled="busy" @click="$emit('refresh')">刷新进度（不重新生成）</button>
     </div>
     <p v-if="run.stopRequested" class="run-policy">已提交的生成可能继续，不承诺取消或退款；不会开始后续步骤。</p>
   </section>

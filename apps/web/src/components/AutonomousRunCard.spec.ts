@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import AutonomousRunCard from './AutonomousRunCard.vue'
-import { requestCreationRun } from '@/shared/api/creationRuns'
+import { requestCreationRun, type CreationRun } from '@/shared/api/creationRuns'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -76,4 +76,32 @@ it('旧快照的需求记忆被忽略，不再展示额外要求面板，历史�
   expect(fetchMock.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true)
   expect(reopened.emitted('confirmImage')).toBeUndefined()
   reopened.unmount()
+})
+
+it('不展示授权策略行；等待补充或终态隐藏刷新进度按钮，运行中或待确认保留刷新进度', async () => {
+  const baseRun: CreationRun = {
+    turnId: 't',
+    status: 'needs_input',
+    policy: { maxImages: 1, maxVideos: 1, maxDecisions: 4, duration: 4, resolution: '480p' },
+    steps: [],
+    decisionCount: 1,
+    stopRequested: false,
+    message: '已整理方案',
+    createdAt: '2026-12-24',
+    updatedAt: '2026-12-24',
+  }
+  const wrapper = mount(AutonomousRunCard, { props: { run: baseRun } })
+  expect(wrapper.text()).not.toContain('已授权：')
+  expect(wrapper.text()).not.toContain('刷新进度')
+  expect(wrapper.find('.run-actions').exists()).toBe(false)
+
+  await wrapper.setProps({ run: { ...baseRun, status: 'completed' } })
+  expect(wrapper.text()).not.toContain('刷新进度')
+
+  await wrapper.setProps({ run: { ...baseRun, status: 'waiting_video' } })
+  expect(wrapper.text()).toContain('刷新进度（不重新生成）')
+
+  await wrapper.setProps({ run: { ...baseRun, status: 'unconfirmed' } })
+  expect(wrapper.text()).toContain('刷新进度（不重新生成）')
+  wrapper.unmount()
 })

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { creationRunSchema, observeCreationRunText } from '../creationRuns'
+import { setUnauthorizedHandler } from '../auth'
 
 it('兼容历史预算并校验新规格范围', () => {
   const sample = { turnId: 't', status: 'queued', decisionCount: 0, stopRequested: false, message: null,
@@ -95,4 +96,23 @@ it('缓存过期快照可重置较小游标，新流继续追加而不混入旧�
   await observeCreationRunText('c', 't', { signal: connection.signal, onEvent, onConnectionError: () => connection.abort() })
   expect(content).toBe('新文字')
   expect(onEvent).toHaveBeenCalledTimes(5)
+})
+
+it('收到 401 登录失效时立即停止 SSE 订阅并通知登出，不再退避重连', async () => {
+  vi.useFakeTimers()
+  const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ message: '请先登录' }), { status: 401 }))
+  vi.stubGlobal('fetch', fetchMock)
+  const onUnauthorized = vi.fn()
+  const onConnectionError = vi.fn()
+  setUnauthorizedHandler(onUnauthorized)
+  try {
+    const connection = new AbortController()
+    await observeCreationRunText('c', 't', { signal: connection.signal, onEvent: vi.fn(), onConnectionError })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(onUnauthorized).toHaveBeenCalledOnce()
+    expect(onConnectionError).toHaveBeenCalledOnce()
+  } finally {
+    setUnauthorizedHandler(null)
+  }
 })

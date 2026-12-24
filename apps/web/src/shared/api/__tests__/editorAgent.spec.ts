@@ -155,7 +155,7 @@ describe('编辑器Agent接口边界', () => {
         },
       }),
     )
-    await expect(requestEditorProposal(input, new AbortController().signal)).rejects.toThrow(/Invalid option/)
+    await expect(requestEditorProposal(input, new AbortController().signal)).rejects.toThrow(/模型编辑区间无效或工具参数不一致/)
   })
 
   it('普通澄清允许proposal为空，不伪造参数', async () => {

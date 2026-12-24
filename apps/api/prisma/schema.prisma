@@ -36,6 +36,9 @@ enum CreationMode {
 }
 
 model GenerationTask {
+  ownerId String @default("bootstrap-admin")
+  owner User @relation(fields: [ownerId], references: [id])
+  @@index([ownerId])
   id             String               @id @default(cuid())
   providerTaskId String?              @unique
   prompt         String               @db.Text
@@ -59,6 +62,9 @@ model GenerationTask {
 }
 
 model Conversation {
+  ownerId String @default("bootstrap-admin")
+  owner User @relation(fields: [ownerId], references: [id])
+  @@index([ownerId])
   id        String         @id @default(cuid())
   title     String
   turns     CreationTurn[]
@@ -187,6 +193,9 @@ model ReferenceImage {
 }
 
 model Asset {
+  ownerId String @default("bootstrap-admin")
+  owner User @relation(fields: [ownerId], references: [id])
+  @@index([ownerId])
   id               String          @id @default(cuid())
   name             String
   type             AssetType       @default(video)
@@ -207,6 +216,9 @@ model Asset {
 
 // 项目保存编辑参数，不复制视频文件，也不绑定某次生成任务。
 model EditorProject {
+  ownerId String @default("bootstrap-admin")
+  owner User @relation(fields: [ownerId], references: [id])
+  @@index([ownerId])
   id        String   @id @default(cuid())
   name      String
   snapshot  Json
@@ -216,4 +228,34 @@ model EditorProject {
   creationConversation Conversation?
 
   @@map("editor_projects")
+}
+
+model User {
+  conversations Conversation[]
+  assets Asset[]
+  projects EditorProject[]
+  tasks GenerationTask[]
+  role String @default("USER")
+  videoCredits Int @default(1)
+  modelCredits Int @default(20)
+  imageCredits Int @default(1)
+  sessionVersion Int @default(0)
+  id           String   @id @default(cuid())
+  username     String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@map("users")
+}
+
+model UsageBudget {
+  id String @id
+  remaining Int
+  @@map("usage_budgets")
+}
+model AuthLimit {
+  id String @id
+  attempts Int @default(0)
+  @@map("auth_limits")
 }

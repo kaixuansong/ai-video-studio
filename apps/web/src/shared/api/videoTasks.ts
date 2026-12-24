@@ -1,3 +1,4 @@
+import { authenticatedFetch } from './auth'
 import { z } from 'zod'
 import { creationRunSchema } from './creationRuns'
 export type VideoRatio = '16:9' | '9:16' | '1:1'
@@ -56,7 +57,12 @@ export function observeVideoTasks(taskIds: string[], handlers: {
   if (turnIds.length) query.set('turns', turnIds.join(','))
   const stream = new EventSource(`/api/video-tasks/events?${query}`)
   stream.onopen = handlers.onOpen
-  stream.onerror = () => handlers.onError('任务通知连接已断开，正在重连。')
+  stream.onerror = () => {
+    handlers.onError('任务通知连接已断开，正在重连。')
+    void fetchCurrentUser().then(user => {
+      if (!user) { stream.close(); notifyUnauthorized() }
+    }).catch(() => undefined)
+  }
   stream.addEventListener('task', event => {
     let data: z.infer<typeof taskEventSchema>
     try { data = taskEventSchema.parse(JSON.parse(event.data)) }
@@ -69,7 +75,7 @@ export function observeVideoTasks(taskIds: string[], handlers: {
 }
 
 export async function createVideoTask(input: CreateVideoTaskInput): Promise<CreateVideoTaskResponse> {
-    const response=await fetch('/api/video-tasks',{
+    const response=await authenticatedFetch('/api/video-tasks',{
         method:'POST',
         headers:{
            'Content-Type': 'application/json',
@@ -90,7 +96,7 @@ export async function createVideoTask(input: CreateVideoTaskInput): Promise<Crea
 export async function getVideoTask(
   taskId: string,
 ): Promise<GetVideoTaskResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/video-tasks/${encodeURIComponent(taskId)}`,
   )
 
@@ -108,7 +114,7 @@ export async function getVideoTask(
 export async function cancelVideoTask(
   taskId: string,
 ): Promise<CancelVideoTaskResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/video-tasks/${encodeURIComponent(taskId)}/cancel`,
     {
       method: 'POST',
@@ -128,3 +134,4 @@ export async function cancelVideoTask(
     await response.json()
   ) as CancelVideoTaskResponse
 }
+import { fetchCurrentUser, notifyUnauthorized } from './auth'

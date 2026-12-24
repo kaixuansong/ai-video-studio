@@ -110,6 +110,9 @@ export class AssetsService {
     const existingAsset = await this.prisma.asset.findUnique({
       where: {
         generationTaskId: input.generationTaskId,
+        ownerId: (await this.prisma.generationTask.findUniqueOrThrow({
+          where: { id: input.generationTaskId }, select: { ownerId: true },
+        })).ownerId,
       },
     });
 

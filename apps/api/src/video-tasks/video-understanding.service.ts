@@ -1,5 +1,6 @@
 import { BadGatewayException, BadRequestException, ConflictException, Injectable, InternalServerErrorException, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { spendCredit } from '../auth/credits.js';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -233,6 +234,7 @@ export class VideoUnderstandingService {
         ? '只转写视频原声中实际可辨认的人声，尽量保持原话并分句。不要把画面描述、环境音或猜测写成讲话。没有可辨认的人声就明确说没有；听不清处标注听不清。不生成虚假的精确字幕时间戳。'
         : '根据视频真实画面和原声，用中文简要说明主体、场景、动作变化，以及是否有可辨认的人声、音乐或环境音。可列出少量事件的大致原视频秒数，但明确时间仅供参考。看不清或听不清就说明，不猜测。';
       let response: Response;
+      await spendCredit('model');
       try {
         response = await fetch(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {
           method: 'POST',

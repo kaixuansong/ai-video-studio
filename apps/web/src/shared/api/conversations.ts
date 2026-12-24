@@ -1,3 +1,4 @@
+import { authenticatedFetch } from './auth'
 import type {
   VideoRatio,
   VideoTaskStatus,
@@ -130,7 +131,10 @@ export type AddConversationTurnResponse = {
 
 // 场景：创建页打开或刷新时，读取左侧历史列表
 export async function getConversationList():Promise<ConversationSummary[]>{
-    const response = await fetch('/api/conversations')
+    const response = await authenticatedFetch('/api/conversations')
+    if (response.status === 401) {
+      throw new Error('登录已过期，请重新登录')
+    }
     if (!response.ok) {
     const errorText = await response.text()
 
@@ -147,13 +151,17 @@ export async function getConversationList():Promise<ConversationSummary[]>{
 export async function createConversation(
   input: SaveConversationInput,
 ): Promise<CreateConversationResponse> {
-  const response = await fetch('/api/conversations', {
+  const response = await authenticatedFetch('/api/conversations', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(input),
   })
+
+  if (response.status === 401) {
+    throw new Error('登录已过期，请重新登录')
+  }
 
   if (!response.ok) {
     const errorText = await response.text()
@@ -174,7 +182,7 @@ export async function addConversationTurn(
   conversationId: string,
   input: SaveConversationInput,
 ): Promise<AddConversationTurnResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
     {
       method: 'POST',
@@ -184,6 +192,10 @@ export async function addConversationTurn(
       body: JSON.stringify(input),
     },
   )
+
+  if (response.status === 401) {
+    throw new Error('登录已过期，请重新登录')
+  }
 
   if (!response.ok) {
     const errorText = await response.text()
@@ -202,7 +214,7 @@ export async function addConversationTurn(
 export async function getConversationDetail(
   conversationId: string,
 ): Promise<ConversationDetail>{
-    const response = await fetch(
+    const response = await authenticatedFetch(
     `/api/conversations/${encodeURIComponent(conversationId)}`,
   )
   if (!response.ok) {
@@ -222,7 +234,7 @@ export async function getConversationDetail(
   })) }
 }
 export async function deleteConversation(id: string): Promise<void> {
-  const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  const response = await authenticatedFetch(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' })
   if (!response.ok) {
     const error = await response.json().catch(() => null)
     throw new Error(typeof error?.message === 'string' ? error.message : '删除创作记录失败，请稍后重试')
@@ -231,7 +243,7 @@ export async function deleteConversation(id: string): Promise<void> {
 
 export async function deleteConversationTurn(conversationId:string,turnId:string):Promise<void>{
   // 这里返回 Promise<void>，是因为后端成功后返回的是 204 No Content，没有 JSON 数据需要解析。
-  const response=await fetch(
+  const response=await authenticatedFetch(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}`,
     {
       method:'DELETE'
@@ -309,7 +321,7 @@ function parseReferenceImage(value: unknown, turnId: string): ReferenceImage {
 
 // POST是一次生图许可；GET仅重读，不允许网络恢复时自动重发付费请求。
 export async function requestReferenceImage(conversationId: string, turnId: string, method: 'GET' | 'POST', signal?: AbortSignal): Promise<ReferenceImage | null> {
-  const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/image`, { method, signal })
+  const response = await authenticatedFetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/image`, { method, signal })
   const data: unknown = await response.json()
   if (!response.ok) {
     const message = data && typeof data === 'object' && 'message' in data ? data.message : null
@@ -320,7 +332,7 @@ export async function requestReferenceImage(conversationId: string, turnId: stri
 
 // 请求Agent总结真实终态。POST会调用文本模型，但绝不创建/重试视频任务。
 export async function requestAgentResult(conversationId: string, turnId: string): Promise<ConversationReply> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/result`,
     { method: 'POST' },
   )
@@ -330,7 +342,7 @@ export async function requestAgentResult(conversationId: string, turnId: string)
 
 // 仅用户点击确认时POST；读取历史和收到done不会调用此方法。
 export async function confirmAgentGeneration(conversationId: string, turnId: string): Promise<ConversationReply> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/generate`,
     { method: 'POST' },
   )
@@ -347,7 +359,7 @@ export async function requestConversationReply(
     onDelta: (text: string) => void
   },
 ): Promise<ConversationReply> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/reply`,
     {
       method: 'POST',

@@ -6,6 +6,8 @@ import type { GenerationTask } from '../generated/prisma/client.js'
 import { VideoSubmissionError } from './video-submission-error.js'
 import { readToolRecord } from '../conversations/agent-tools.js'
 import { videoSettings, type VideoSettings } from './video-settings.js'
+import { spendCredit } from '../auth/credits.js'
+import { requestUser } from '../auth/request-user.js'
 
 type VideoRatio = '16:9' | '9:16' | '1:1'
 export type CreateVideoTaskInput={
@@ -50,6 +52,7 @@ export class VideoTasksService{
     async create(input:CreateVideoTaskInput, options?: { agentExecution: boolean }){
         const settings = videoSettings(input.settings)
         let firstFrameAssetId: string | null = null
+        let ownerId = requestUser.getStore()?.id
         if(!input.prompt?.trim()){
             throw new BadRequestException('视频描述不能为空')
         }
@@ -70,6 +73,7 @@ export class VideoTasksService{
                     generationPrompt: true,
                     firstFrameAssetId: true,
                     referenceImage: { select: { status: true, assetId: true } },
+                    conversation: { select: { ownerId: true } },
                 },
         })
 
@@ -78,6 +82,7 @@ export class VideoTasksService{
             }
             // 图片只能来自已保存的本轮输入，不能由工具或调用者临时替换。
             firstFrameAssetId = turn.firstFrameAssetId
+            ownerId = turn.conversation?.ownerId ?? ownerId
             if (turn.referenceImage) {
                 if (turn.referenceImage.status !== 'succeeded' || !turn.referenceImage.assetId) {
                     throw new BadRequestException('参考图尚未就绪，不能生成视频')
@@ -99,6 +104,7 @@ export class VideoTasksService{
             }
         }
         const provider=this.configService.get<string>('VIDEO_PROVIDER')||'mock'
+        await spendCredit('video', ownerId)
 
         if(provider==='mock'){
             return this.createMockTask(input, settings)

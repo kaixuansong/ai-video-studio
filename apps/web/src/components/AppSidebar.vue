@@ -12,13 +12,6 @@
           <span>首页</span>
         </RouterLink>
 
-        <RouterLink class="nav-link" exact-active-class="nav-link--active" to="/explore">
-          <svg class="nav-icon" viewBox="0 0 24 24">
-            <path d="m12 3 2.1 5.2L19 10l-4.9 1.8L12 17l-2.1-5.2L5 10l4.9-1.8z" />
-          </svg>
-          <span>灵感</span>
-        </RouterLink>
-
         <RouterLink class="nav-link" exact-active-class="nav-link--active" to="/create">
           <svg class="nav-icon" viewBox="0 0 24 24">
             <path d="M12 3 9.8 9.8 3 12l6.8 2.2L12 21l2.2-6.8L21 12l-6.8-2.2z" />
@@ -41,15 +34,73 @@
       </nav>
 
       <div class="sidebar-footer">
-        <button class="avatar-button" type="button">
-          <span class="avatar">访</span>
+        <div v-if="menuOpen && auth.user" class="account-popover">
+          <div class="account-name" :title="auth.user.username">{{ auth.user.username }}</div>
+          <button class="logout-button" type="button" @click="handleLogout">退出登录</button>
+        </div>
+        <button
+          class="avatar-button"
+          type="button"
+          :title="auth.user ? `${auth.user.username}（点击展开菜单）` : '点击登录'"
+          @click="handleAvatarClick"
+        >
+          <span class="avatar">{{ avatarLabel }}</span>
         </button>
       </div>
     </aside>
 </template>
 
 <script setup lang="ts">
- 
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
+
+const auth = useAuthStore()
+const router = useRouter()
+const route = useRoute()
+const menuOpen = ref(false)
+
+const avatarLabel = computed(() => {
+  const name = auth.user?.username.trim()
+  return name ? name.slice(0, 1).toUpperCase() : '登'
+})
+
+function handleAvatarClick() {
+  if (!auth.user) {
+    void router.push({ name: 'login', query: route.fullPath !== '/' ? { redirect: route.fullPath } : undefined })
+    return
+  }
+  menuOpen.value = !menuOpen.value
+}
+
+async function handleLogout() {
+  menuOpen.value = false
+  try {
+    await auth.logout()
+  } catch {
+    window.alert('退出登录失败，请检查网络后重试')
+    return
+  }
+  if (route.meta.requiresAuth) {
+    await router.replace({ name: 'login' })
+  }
+}
+
+function closeMenuOnOutsideClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  if (!target?.closest('.sidebar-footer')) {
+    menuOpen.value = false
+  }
+}
+
+onMounted(() => {
+  void auth.ensureInitialized()
+  window.addEventListener('click', closeMenuOnOutsideClick)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('click', closeMenuOnOutsideClick)
+})
 </script>
 
 <style scoped>
@@ -131,9 +182,49 @@
 }
 
 .sidebar-footer {
+  position: relative;
   display: flex;
   flex: 1;
   align-items: flex-end;
+}
+
+.account-popover {
+  position: absolute;
+  left: 62px;
+  bottom: 0;
+  z-index: 30;
+  min-width: 136px;
+  padding: 10px 12px;
+  background: #ffffff;
+  border: 1px solid #e3eaf2;
+  border-radius: 12px;
+  box-shadow: 0 10px 24px rgb(20 35 60 / 12%);
+}
+
+.account-name {
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #182334;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.logout-button {
+  width: 100%;
+  height: 30px;
+  border: 1px solid #e4e9f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  color: #cf1322;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.logout-button:hover {
+  background: #fff2f0;
+  border-color: #ffccc7;
 }
 
 .avatar-button {
@@ -142,6 +233,7 @@
   background: transparent;
   border: 0;
   border-radius: 50%;
+  cursor: pointer;
 }
 
 .avatar-button:hover {

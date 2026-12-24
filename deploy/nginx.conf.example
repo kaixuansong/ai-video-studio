@@ -1,0 +1,63 @@
+# 生产环境同域 Nginx 反向代理配置示例
+# 用途：托管 apps/web/dist 静态资源，并将 /api/ 转发至本机 NestJS API（127.0.0.1:3000）。
+# 配套 apps/api/.env 关键配置：
+#   NODE_ENV=production
+#   PUBLIC_ORIGIN=https://your-domain.example
+#   TRUST_PROXY=1
+#   AUTH_JWT_SECRET=<至少 32 字节随机值>
+
+server {
+    listen 80;
+    server_name your-domain.example;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name your-domain.example;
+
+    # 替换为实际 HTTPS 证书路径（例如 Let's Encrypt / 云厂商证书）
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+
+    # 支持后端 100MB 视频上传（留出 multipart 头部余量）
+    client_max_body_size 110m;
+
+    # 基础安全响应头
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    # 前端构建产物目录（apps/web/dist）
+    root /var/www/ai-video-studio/dist;
+    index index.html;
+
+    # Vite 带内容哈希的构建资源可长期缓存
+    location /assets/ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+        try_files $uri =404;
+    }
+
+    # 后端 API 与 SSE 流式接口（去掉 /api 前缀，与本地 Vite 代理保持一致）
+    location /api/ {
+        proxy_pass http://127.0.0.1:3000/;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # 关闭代理缓冲，避免 SSE 增量文字流被积压或截断
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+    }
+
+    # Vue Router History 模式回退
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

@@ -3,7 +3,7 @@ import { createFrameTextBuffer } from '../frameTextBuffer'
 
 afterEach(() => vi.useRealTimers())
 
-it('同一帧合并，多帧高频输入按间隔刷新，保持顺序', () => {
+it('同一帧合并，下一帧继续提交，不额外等待固定间隔', () => {
   vi.useFakeTimers()
   const append = vi.fn()
   const buffer = createFrameTextBuffer(append)
@@ -13,10 +13,10 @@ it('同一帧合并，多帧高频输入按间隔刷新，保持顺序', () => {
   expect(append.mock.calls).toEqual([['一只小狗']])
   buffer.push('追')
   vi.advanceTimersToNextFrame()
-  expect(append).toHaveBeenCalledOnce()
+  expect(append.mock.calls).toEqual([['一只小狗'], ['追']])
   buffer.push('球')
   vi.advanceTimersToNextFrame()
-  expect(append.mock.calls).toEqual([['一只小狗'], ['追球']])
+  expect(append.mock.calls).toEqual([['一只小狗'], ['追'], ['球']])
 })
 
 it('断流冲刷尾部，快照替换或离页取消待写内容', () => {

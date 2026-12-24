@@ -1,3 +1,4 @@
+import { authenticatedFetch } from './auth'
 import { z } from 'zod'
 import type { VideoSettings } from './videoTasks'
 
@@ -17,7 +18,7 @@ export type EditorGenerationSource = Pick<EditorGeneration, 'id' | 'prompt' | 'r
 
 // GET只恢复项目内的建议和结果；只有确认按钮才POST，不在读取失败后重发创建。
 export async function requestEditorGenerations(projectId: string, signal: AbortSignal, turnId?: string, settings?: VideoSettings) {
-  const response = await fetch(`/api/editor-agent/projects/${encodeURIComponent(projectId)}/generations${turnId ? `/${encodeURIComponent(turnId)}` : ''}`, {
+  const response = await authenticatedFetch(`/api/editor-agent/projects/${encodeURIComponent(projectId)}/generations${turnId ? `/${encodeURIComponent(turnId)}` : ''}`, {
     signal, ...(turnId ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settings ? { consent: 'single_video_selected', settings } : { consent: 'single_video_4s' }) } : {}),
   })

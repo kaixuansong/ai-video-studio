@@ -1,3 +1,4 @@
+import { authenticatedFetch } from './auth'
 import { z } from 'zod'
 
 const id = z.string().min(1).max(200)
@@ -106,7 +107,10 @@ export type EditorProject = z.infer<typeof editorProjectSchema>
 export type ProjectInput = { name: string; snapshot: ProjectSnapshot }
 
 async function request(path: string, init?: RequestInit): Promise<unknown> {
-  const response = await fetch(`/api/projects${path}`, init)
+  const response = await authenticatedFetch(`/api/projects${path}`, init)
+  if (response.status === 401) {
+    throw new Error('登录已过期，请重新登录后保存')
+  }
   const data: unknown = await response.json()
   if (!response.ok) {
     const message = data && typeof data === 'object' && 'message' in data ? data.message : null

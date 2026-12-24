@@ -1,4 +1,5 @@
 import { BadGatewayException } from '@nestjs/common';
+import { spendCredit } from '../auth/credits.js';
 import { EventSourceParserStream } from 'eventsource-parser/stream';
 import { AGENT_TOOLS, type AgentChatMessage, type AgentToolCall, type AgentToolDefinition } from './agent-tools.js';
 import { readToolTextDraft } from './tool-text-draft.js';
@@ -23,6 +24,7 @@ export async function requestAgentModel(
     throw new ContextBudgetError('模型输入超过当前型号的可用额度，本次未请求模型。');
   }
   let response: Response;
+  await spendCredit('model');
   try {
     response = await fetch(`${config.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',

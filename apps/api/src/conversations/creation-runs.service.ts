@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, HttpException, Injectable, NotFoundException, type OnModuleInit, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { requestUser } from '../auth/request-user.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { VideoTasksService } from '../video-tasks/video-tasks.service.js';
@@ -89,7 +90,7 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
   // 由已授权的创建或采用图片POST启动；GET快照不会调用此方法。
   start(turnId: string) {
     if (this.closing || this.active.has(turnId)) return;
-    const execution = this.advance(turnId).finally(() => this.text.end(turnId, 'planning')).catch(async reason => {
+    const execution = this.advanceOwned(turnId).finally(() => this.text.end(turnId, 'planning')).catch(async reason => {
       if (this.closing) return;
       const run = await this.prisma.creationRun.findUniqueOrThrow({ where: { turnId } });
       const steps = run.steps as unknown as RunStep[];
@@ -102,6 +103,14 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
       } });
     }).finally(() => { this.active.delete(turnId); });
     this.active.set(turnId, execution);
+  }
+
+  private async advanceOwned(turnId: string) {
+    if (requestUser.getStore() || process.env.NODE_ENV === 'test') return this.advance(turnId);
+    const turn = await this.prisma.creationTurn.findUniqueOrThrow({
+      where: { id: turnId }, select: { conversation: { select: { ownerId: true } } },
+    });
+    return requestUser.run({ id: turn.conversation.ownerId }, () => this.advance(turnId));
   }
 
   async snapshot(conversationId: string, turnId: string) {
@@ -482,7 +491,13 @@ export class CreationRunsService implements OnModuleInit, OnModuleDestroy {
     }, delay));
   }
 
-  private async pollVideo(turnId: string) {
+  private async pollVideo(turnId: string): Promise<void> {
+    if (!requestUser.getStore() && process.env.NODE_ENV !== 'test') {
+      const source = await this.prisma.creationTurn.findUnique({ where: { id: turnId },
+        select: { conversation: { select: { ownerId: true } } } });
+      if (!source) return;
+      return requestUser.run({ id: source.conversation.ownerId }, () => this.pollVideo(turnId));
+    }
     const run = await this.prisma.creationRun.findUnique({ where: { turnId },
       include: { turn: { include: { generationTasks: { take: 1 } } } } });
     if (!run) return; // 用户删除已停止的内容后，不再安排查询。

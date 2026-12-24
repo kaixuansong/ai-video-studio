@@ -246,6 +246,13 @@ export const useVideoTasksStore = defineStore('video-tasks', () => {
     for (const task of list.value) task.isChecking = false
   }
   onScopeDispose(stopAll)
+  function reset() {
+    stopAll()
+    tasks.value = {}
+    pendingRuns.value = {}
+    runNotices.value = {}
+    readRunVersions.clear()
+  }
   return { tasks, runNotices, completedConversations, conversationNotices, track, trackRun, refresh, acceptCancellation, forgetTurn,
-    forgetConversation, markRunRead, markConversationRead, stopAll }
+    forgetConversation, markRunRead, markConversationRead, stopAll, reset }
 })

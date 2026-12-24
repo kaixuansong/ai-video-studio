@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AssetsService } from '../assets/assets.service.js';
 import { readStoredDecision } from './agent-decision.js';
+import { spendCredit } from '../auth/credits.js';
 
 // 返回界面需要的执行状态，不返回密钥、Base64、存储路径或完整Provider响应。
 export const REFERENCE_IMAGE_SELECT = { turnId: true, status: true, assetId: true, errorMessage: true } as const;
@@ -46,6 +47,7 @@ export class ReferenceImagesService {
     if (claimed.count === 0) return this.get(conversationId, turnId);
     let response: Response | undefined;
     try {
+      await spendCredit('image');
       response = await fetch(`${baseUrl.replace(/\/+$/, '')}/images/generations`, {
         method: 'POST', headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, prompt: decision.imagePrompt, ...(sourceImage ? { image: sourceImage } : {}), size, stream: false,

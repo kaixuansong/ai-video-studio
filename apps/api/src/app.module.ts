@@ -7,6 +7,7 @@ import { PrismaModule } from './prisma/prisma.module.js'
 import { ConversationsModule } from './conversations/conversations.module.js'
 import { EditorAgentModule } from './editor-agent/editor-agent.module.js';
 import { ProjectsModule } from './projects/projects.module.js';
+import { AuthModule } from './auth/auth.module.js';
 
 @Module({
   imports: [
@@ -15,6 +16,7 @@ import { ProjectsModule } from './projects/projects.module.js';
       envFilePath:'.env'
     }),
     PrismaModule,
+    AuthModule,
     VideoTasksModule,
     ConversationsModule,
     EditorAgentModule,

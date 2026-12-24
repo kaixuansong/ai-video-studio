@@ -1,3 +1,4 @@
+import { authenticatedFetch } from './auth'
 import { z } from 'zod'
 import type { Subtitle } from './editorProjects'
 
@@ -105,7 +106,7 @@ export function sameSnapshot(a: EditorContext, b: EditorContext) {
 }
 
 async function postEditorAgent(path: string, body: unknown, signal: AbortSignal): Promise<unknown> {
-  const response = await fetch(`/api/editor-agent/${path}`, {
+  const response = await authenticatedFetch(`/api/editor-agent/${path}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),

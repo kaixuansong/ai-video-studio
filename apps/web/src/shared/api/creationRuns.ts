@@ -1,3 +1,4 @@
+import { authenticatedFetch } from './auth'
 import { z } from 'zod'
 import { imageObservationSchema } from './imageObservation'
 import { EventSourceParserStream } from 'eventsource-parser/stream'
@@ -50,9 +51,12 @@ export type CreationRunAction = 'refresh' | 'stop' | { confirmImageAssetId: stri
 export async function requestCreationRun(conversationId: string, turnId: string, action: CreationRunAction = 'refresh', signal?: AbortSignal) {
   const confirming = typeof action === 'object'
   const suffix = confirming ? '/confirm-image' : action === 'stop' ? '/stop' : ''
-  const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/run${suffix}`,
+  const response = await authenticatedFetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/run${suffix}`,
     { method: action === 'refresh' ? 'GET' : 'POST', signal,
       ...(confirming ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ assetId: action.confirmImageAssetId }) } : {}) })
+  if (response.status === 401) {
+    throw new Error('登录已过期，请重新登录')
+  }
   if (!response.ok) throw new Error(await response.text() || '读取自主创作进度失败')
   const snapshot = snapshotSchema.parse(await response.json())
   if (snapshot.run.turnId !== turnId) throw new Error('自主创作轮次不匹配')
@@ -69,8 +73,13 @@ export async function observeCreationRunText(conversationId: string, turnId: str
     try {
       const headers: Record<string, string> = { Accept: 'text/event-stream' }
       if (cursor !== undefined) headers['Last-Event-ID'] = String(cursor)
-      const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/run/events`,
+      const response = await authenticatedFetch(`/api/conversations/${encodeURIComponent(conversationId)}/turns/${encodeURIComponent(turnId)}/run/events`,
         { headers, signal: options.signal })
+      if (response.status === 401) {
+        await response.body?.cancel()
+        options.onConnectionError?.('登录状态已失效，请重新登录。')
+        return
+      }
       if (!response.ok || !response.body || !response.headers.get('content-type')?.includes('text/event-stream')) {
         await response.body?.cancel()
         throw new Error('实时文字连接不可用')
